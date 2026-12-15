@@ -1,0 +1,68 @@
+# Build custom sm_121a CUDA/C++ kernels & io_uring UMA reader for DeepSeek-V4.1-Flash-1214 (2x DGX Spark)
+
+CXX      ?= g++
+CUDA_DIR ?= $(shell if [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda; elif [ -x /usr/local/cuda-13.0/bin/nvcc ]; then echo /usr/local/cuda-13.0; else dirname $$(dirname $$(which nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)); fi)
+NVCC     ?= $(CUDA_DIR)/bin/nvcc
+CUDA_ARCH ?= sm_121a
+
+BUILD_DIR := build
+CXXFLAGS  := -O3 -std=c++17 -fPIC -Wall -Wextra -pthread
+LDFLAGS   := -pthread -ldl
+
+# Auto-detect liburing; zero-dependency raw Linux io_uring syscalls are used automatically when absent.
+HAS_LIBURING := $(shell printf '#include <liburing.h>\nint main(){return 0;}\n' | $(CXX) -x c++ - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAS_LIBURING),1)
+    URING_FLAGS := -DDS41_HAVE_LIBURING=1
+    URING_LIBS  := -luring
+else
+    URING_FLAGS := -DDS41_HAVE_LIBURING=0
+    URING_LIBS  :=
+endif
+
+NVCCFLAGS := -O3 -std=c++17 -arch=$(CUDA_ARCH) --use_fast_math -Xcompiler -fPIC,-Wall
+
+.PHONY: all clean io-only info viterbi libe8m0_lut_unpack.so liburing_expert_io.so libfused_hadamard_mxfp8.so
+
+all: $(BUILD_DIR)/libe8m0_lut_unpack.so $(BUILD_DIR)/liburing_expert_io.so $(BUILD_DIR)/libfused_hadamard_mxfp8.so $(BUILD_DIR)/bench_kernels $(BUILD_DIR)/bench_trellismx_fusion
+
+io-only: $(BUILD_DIR)/liburing_expert_io.so
+libe8m0_lut_unpack.so: $(BUILD_DIR)/libe8m0_lut_unpack.so
+liburing_expert_io.so: $(BUILD_DIR)/liburing_expert_io.so
+libfused_hadamard_mxfp8.so: $(BUILD_DIR)/libfused_hadamard_mxfp8.so
+viterbi: $(BUILD_DIR)/libtrellismx_viterbi.so
+
+info:
+	@echo "CXX=$(CXX) NVCC=$(NVCC) CUDA_ARCH=$(CUDA_ARCH) HAS_LIBURING=$(HAS_LIBURING)"
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/libe8m0_lut_unpack.so: e8m0_lut_unpack.cu e8m0_lut_unpack.h ds41epk2_format.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) --shared e8m0_lut_unpack.cu -o $@
+
+$(BUILD_DIR)/liburing_expert_io.so: uring_expert_io.cpp uring_expert_io.h ds41epk2_format.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(URING_FLAGS) -shared uring_expert_io.cpp -o $@ $(LDFLAGS) $(URING_LIBS)
+
+$(BUILD_DIR)/uring_expert_io.o: uring_expert_io.cpp uring_expert_io.h ds41epk2_format.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(URING_FLAGS) -c uring_expert_io.cpp -o $@
+
+$(BUILD_DIR)/e8m0_lut_unpack.o: e8m0_lut_unpack.cu e8m0_lut_unpack.h ds41epk2_format.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c e8m0_lut_unpack.cu -o $@
+
+$(BUILD_DIR)/bench_kernels: bench_kernels.cu $(BUILD_DIR)/e8m0_lut_unpack.o $(BUILD_DIR)/uring_expert_io.o ds41epk2_format.h e8m0_lut_unpack.h uring_expert_io.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) bench_kernels.cu $(BUILD_DIR)/e8m0_lut_unpack.o $(BUILD_DIR)/uring_expert_io.o -o $@ -Xcompiler -pthread -Xlinker -export-dynamic -ldl $(URING_LIBS)
+
+$(BUILD_DIR)/libfused_hadamard_mxfp8.so: fused_hadamard_mxfp8.cu fused_hadamard_mxfp8.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) --shared fused_hadamard_mxfp8.cu -o $@
+
+$(BUILD_DIR)/fused_hadamard_mxfp8.o: fused_hadamard_mxfp8.cu fused_hadamard_mxfp8.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c fused_hadamard_mxfp8.cu -o $@
+
+$(BUILD_DIR)/bench_trellismx_fusion: bench_trellismx_fusion.cu $(BUILD_DIR)/fused_hadamard_mxfp8.o fused_hadamard_mxfp8.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) bench_trellismx_fusion.cu $(BUILD_DIR)/fused_hadamard_mxfp8.o -o $@
+
+$(BUILD_DIR)/libtrellismx_viterbi.so: trellismx_viterbi.cu trellismx_viterbi.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) --shared trellismx_viterbi.cu -o $@
+
+clean:
+	rm -rf $(BUILD_DIR)

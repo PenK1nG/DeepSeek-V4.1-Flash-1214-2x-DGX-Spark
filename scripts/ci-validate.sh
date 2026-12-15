@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+# CPU-only CI validation & regression guards for deepseek-v4.1-flash-2x-spark.
+# Identical gate executed by .github/workflows/validate.yml (runs cleanly on macOS & Linux).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${ROOT}"
+fail=0
+
+ok()  { printf '  ok   %s\n' "$*"; }
+bad() { printf '  FAIL %s\n' "$*" >&2; fail=1; }
+
+echo "== 1. Shell syntax checks (bash -n) =="
+for f in start.sh scripts/ci-validate.sh; do
+  if [[ -f "${f}" ]]; then
+    if bash -n "${f}"; then
+      ok "bash -n ${f}"
+    else
+      bad "bash -n ${f}"
+    fi
+  else
+    bad "missing required script ${f}"
+  fi
+done
+
+echo "== 2. Python syntax compile (py_compile) =="
+py_files=()
+while IFS= read -r pyf; do
+  [[ -n "${pyf}" ]] && py_files+=("${pyf}")
+done < <(find tools scripts evals patches tests -maxdepth 3 -name '*.py' -not -path '*/__pycache__/*' 2>/dev/null | sort)
+
+if [[ "${#py_files[@]}" -eq 0 ]]; then
+  bad "no python files discovered"
+else
+  if python3 -m py_compile "${py_files[@]}"; then
+    ok "py_compile (${#py_files[@]} files)"
+  else
+    bad "py_compile failed"
+  fi
+fi
+
+echo "== 3. DRY_RUN=1 ./start.sh operational CLI & Dual-Profile checks =="
+for sub in doctor download quantize pack serve stop status logs smoke bench eval --help; do
+  if DRY_RUN=1 ./start.sh "${sub}" >/dev/null 2>&1; then
+    ok "DRY_RUN=1 ./start.sh ${sub}"
+  else
+    bad "DRY_RUN=1 ./start.sh ${sub} failed"
+  fi
+done
+
+# 3a. Default primary profile: PROFILE=ram-3.04bpw (Uniform 40L TrellisMX K=3 + FULL 3L 5-token DSpark)
+# Note: bash 3.2's `printf %q` backslash-escapes commas; strip backslashes when grepping dry-run output.
+serve_304="$(DRY_RUN=1 ./start.sh serve 2>&1 | tr -d '\\' || true)"
+for required_flag in \
+  "PROFILE=ram-3.04bpw" \
+  "--memory 112g" \
+  "--memory-swap 112g" \
+  "--security-opt seccomp=unconfined" \
+  "--ulimit memlock=-1" \
+  "--cap-add IPC_LOCK" \
+  "--device /dev/infiniband" \
+  "vllm serve /models/raw" \
+  "--load-format direct" \
+  "--dtype bfloat16" \
+  "--attention-backend TILELANG" \
+  "--linear-backend tilelang" \
+  "--moe-backend tilelang" \
+  "--block-size 256" \
+  "--async-scheduling" \
+  "--no-scheduler-reserve-full-isl" \
+  "--no-enable-flashinfer-autotune" \
+  "--mm-processor-cache-gb 0" \
+  "--renderer-num-workers 1" \
+  "--generation-config vllm" \
+  "--jit-monitor-mode off" \
+  "TRANSPORT_MODE=roce" \
+  "NCCL_IB_DISABLE=0" \
+  "NCCL_IB_ADDR_FAMILY=AF_INET" \
+  "NCCL_IB_MERGE_NICS=1" \
+  "NCCL_IB_SUBNET_AWARE_ROUTING=1" \
+  "NCCL_NET=IB" \
+  "NCCL_BUFFSIZE=4194304" \
+  "NCCL_PROXY_CPUSET=0-4" \
+  "--cpuset-cpus 0-9,15-19" \
+  "SPARKNET_ROCE_TOPOLOGY=direct" \
+  "SPARKNET_ROCE_HCA=rocep1s0f1,roceP2p1s0f1" \
+  "SPARKNET_ROCE_HCA=rocep1s0f0,roceP2p1s0f0" \
+  'SPARKNET_ROCE_SUBNETS={"rocep1s0f1":"10.10.23.0/24","roceP2p1s0f1":"10.10.24.0/24"}' \
+  'SPARKNET_ROCE_SUBNETS={"rocep1s0f0":"10.10.23.0/24","roceP2p1s0f0":"10.10.24.0/24"}' \
+  "SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES=2097152" \
+  "SPARKNET_ROCE_PROXY_CPU=big" \
+  "VLLM_L2_PREFETCH_KERNELS=tilelang" \
+  "SPARK_DS41F_DSPARK_MAIN_PROJ_TP=1" \
+  "SPARK_DS41F_DSPARK_VOCAB_PARALLEL=1" \
+  "PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.6" \
+  "MALLOC_ARENA_MAX=2" \
+  "TORCH_CUDA_ARCH_LIST=12.1a" \
+  "FLASHINFER_CUDA_ARCH_LIST=12.1a" \
+  "NCCL_NVLS_ENABLE=0" \
+  "NCCL_CUMEM_ENABLE=0" \
+  "VLLM_DS41_EXPERT_SLOTS=0" \
+  "VLLM_USE_BREAKABLE_CUDAGRAPH=0" \
+  "VLLM_DS41_PACKED_BF16_LM_HEAD=0" \
+  "SPARK_DS41F_ENGRAM_PACKED_DIR=" \
+  "VLLM_CUDA_PREALLOC_POOL_MIB=0" \
+  "MAX_CUDAGRAPH_CAPTURE_SIZE=60" \
+  "--headless" \
+  "--language-model-only" \
+  "--max-model-len 524288" \
+  "--max-num-seqs 32" \
+  "--max-num-batched-tokens 4096" \
+  "--kv-cache-memory-bytes 1181116006" \
+  "--prefill-yield short" \
+  "--prefill-yield-limit-s 10" \
+  "MemAvailable < 1200 MiB (poll 0.25s)" \
+  "GB10 PMU latch check" \
+  '"table_memory":"disk"' \
+  '"draft_tensor_parallel_size":2' \
+  '"attention_backend":"TILELANG"' \
+  '"draft_sample_method":"greedy"' \
+  '"rejection_sample_method":"block"' \
+  '"enable_adaptive_verification":true' \
+  '"cudagraph_mode":"FULL_DECODE_ONLY"' \
+  '"cudagraph_capture_sizes":[1,2,4,6,8,12,16,18,24,30,36,42,48,54,60]' \
+  "ADAPTIVE_VERIFICATION_ROW_COST=0.035" \
+  "COPY_DRAFTS_MAX_DRAFTS=7" \
+  "SPARK_TRELLISMX_MTP=auto" \
+  "SPARK_TRELLISMX_CSF_INLINE_SCALES=auto" \
+  "SPARK_TRELLISMX_GROUPED_TILE_M=32" \
+  "SPARK_TRELLISMX_PREFILL_CHUNK=0" \
+  "SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS=16" \
+  "TILELANG_CACHE_DIR=/cache/jit/tilelang" \
+  "CUDA_CACHE_PATH=/cache/jit/cuda" \
+  "VLLM_CACHE_DIR=/cache/jit/vllm" \
+  "XDG_CACHE_HOME=/cache/jit/xdg" \
+  ":/cache/jit" \
+  "ENABLE_1214_ENCODING_PATCH=1" \
+  "VLLM_DSV41_STRUCTURAL_DSML=1" \
+  "FLASHINFER_DISABLE_TRTLLM_SPARSE_SM121=1" \
+  "SPARK_TRELLISMX_DIR=/models/trellismx" \
+  "--trellismx-dir /models/trellismx" \
+  "DeepSeek-V4.1-Flash-1214" \
+  "DeepSeek-V4.1-Flash-1017" \
+  "DeepSeek-V4.1-Flash-TF" \
+  "deepseek-v4.1-flash" \
+  "deepseek-v4.1-flash-1017" \
+  "deepseek-flash" \
+  "NVME_URING_QD=4"
+do
+  if printf '%s\n' "${serve_304}" | grep -Fq -- "${required_flag}"; then
+    ok "ram-3.04bpw default serve plan includes ${required_flag}"
+  else
+    bad "ram-3.04bpw default serve plan missing mandatory flag: ${required_flag}"
+  fi
+done
+if printf '%s\n' "${serve_304}" | grep -Fq -- "--disable-custom-all-reduce"; then
+  bad "roce serve plan unexpectedly passed --disable-custom-all-reduce"
+else
+  ok "roce serve plan preserves sparknet custom AllReduce"
+fi
+for rejected_ds41f in "--kv-cache-dtype" "--max-parallel-prefills" "max_decode_cudagraph_capture_requests" "FLASHINFER_MLA_SPARSE_DSV41" "SPARKNET_RDMA_DEVICES=" "SPARKNET_IFACES=" "SPARKNET_GID_INDEX=" "SPARKNET_ROCE_GID_INDEX=" "VLLM_IDLE_BURST_COALESCE_MS=" "VLLM_IDLE_BURST_QUIET_MS=" "VLLM_USE_V2_MODEL_RUNNER="; do
+  if printf '%s\n' "${serve_304}" | grep -Fq -- "${rejected_ds41f}"; then
+    bad "serve plan passed unsupported/conflicting spark-ds41f/sparknet flag: ${rejected_ds41f}"
+  else
+    ok "serve plan cleanly omits unsupported/conflicting flag ${rejected_ds41f}"
+  fi
+done
+serve_par4="$(DRY_RUN=1 MAX_PARALLEL_PREFILLS=4 ./start.sh serve 2>&1 | tr -d '\\' || true)"
+if printf '%s\n' "${serve_par4}" | grep -Fq -- "--max-parallel-prefills 4" \
+   && ! printf '%s\n' "${serve_par4}" | grep -Fq -- "--prefill-yield"; then
+  ok "MAX_PARALLEL_PREFILLS=4 switches cleanly to --max-parallel-prefills 4 (omits --prefill-yield)"
+else
+  bad "MAX_PARALLEL_PREFILLS=4 failed mutual-exclusion guard with --prefill-yield"
+fi
+stop_plan="$(DRY_RUN=1 ./start.sh stop 2>&1 || true)"
+if printf '%s\n' "${stop_plan}" | grep -Fq "memguard"; then
+  ok "stop plan cleans up host memguard watchdogs"
+else
+  bad "stop plan missing memguard teardown"
+fi
+
+# 3b. Max-SQNR Hybrid RAM-resident profile: PROFILE=ram-3.14bpw (36L TrellisMX + 4L Native MXFP4, DSPARK=off default)
+serve_314="$(DRY_RUN=1 PROFILE=ram-3.14bpw ./start.sh serve 2>&1 | tr -d '\\' || true)"
+for required_flag in \
+  "PROFILE=ram-3.14bpw" \
+  "--memory 112g" \
+  "--memory-swap 112g" \
+  "NATIVE_MXFP4_LAYERS=0,1,20,39" \
+  "DSPARK_MODE=off" \
+  "VLLM_DS41_EXPERT_SLOTS=0" \
+  "VLLM_USE_BREAKABLE_CUDAGRAPH=0" \
+  "--trellismx-dir /models/trellismx" \
+  "FULL_DECODE_ONLY"
+do
+  if printf '%s\n' "${serve_314}" | grep -Fq -- "${required_flag}"; then
+    ok "ram-3.14bpw serve plan includes ${required_flag}"
+  else
+    bad "ram-3.14bpw serve plan missing mandatory flag: ${required_flag}"
+  fi
+done
+
+# 3c. Zero-quantization archival profile: PROFILE=native-4.25bpw (DS41EPK2 + PIECEWISE)
+serve_425="$(DRY_RUN=1 PROFILE=native-4.25bpw ./start.sh serve 2>&1 || true)"
+for required_flag in \
+  "PROFILE=native-4.25bpw" \
+  "--memory 112g" \
+  "--memory-swap 112g" \
+  "VLLM_USE_BREAKABLE_CUDAGRAPH=1" \
+  "PIECEWISE" \
+  "--expert-pack-dir /models/epk2" \
+  "ENC_PIN_RATIO=1.0" \
+  "ENABLE_E8M0_LUT2=1" \
+  "ENABLE_TWO_WAVE_MOE=1" \
+  "ENABLE_L1_STREAM_RING=1"
+do
+  if printf '%s\n' "${serve_425}" | grep -Fq -- "${required_flag}"; then
+    ok "native-4.25bpw serve plan includes ${required_flag}"
+  else
+    bad "native-4.25bpw serve plan missing mandatory flag: ${required_flag}"
+  fi
+done
+
+# 3d. ./start.sh quantize dry-run checks (default ram-3.04bpw includes --include-mtp; ram-3.14bpw keeps 4 native layers)
+quant_plan_304="$(DRY_RUN=1 ./start.sh quantize 2>&1 || true)"
+for qflag in "tools/quantize_trellismx.py" "--include-mtp" "--resume" "--world-size 2" "--exclude manifest.json" "manifest-worker-"; do
+  if printf '%s\n' "${quant_plan_304}" | grep -Fq -- "${qflag}"; then
+    ok "ram-3.04bpw quantize plan includes ${qflag}"
+  else
+    bad "ram-3.04bpw quantize plan missing ${qflag}"
+  fi
+done
+quant_plan_314="$(DRY_RUN=1 PROFILE=ram-3.14bpw ./start.sh quantize 2>&1 || true)"
+for qflag in "tools/quantize_trellismx.py" "--native-layers 0,1,20,39" "--resume" "--world-size 2"; do
+  if printf '%s\n' "${quant_plan_314}" | grep -Fq -- "${qflag}"; then
+    ok "ram-3.14bpw quantize plan includes ${qflag}"
+  else
+    bad "ram-3.14bpw quantize plan missing ${qflag}"
+  fi
+done
+
+# 3e. Routed L3 200GbE TCP-Ring transport mode (`TRANSPORT_MODE=tcp-ring`) + empty Rail-1 override
+serve_tcp="$(DRY_RUN=1 PROFILE=ram-3.04bpw TRANSPORT_MODE=tcp-ring HEAD_CX7_IP=10.10.23.2 WORKER_CX7_IP=10.10.23.3 HEAD_CX7_IF=enp1s0f0np0 WORKER_CX7_IF=enp1s0f1np1 ./start.sh serve 2>&1 | tr -d '\\' || true)"
+for required_flag in \
+  "TRANSPORT_MODE=tcp-ring" \
+  "--disable-custom-all-reduce" \
+  "--memory 112g" \
+  "--memory-swap 112g" \
+  "NCCL_IB_DISABLE=1" \
+  "NCCL_NET=Socket" \
+  "NCCL_NET_PLUGIN=none" \
+  "NCCL_RUNTIME_CONNECT=0" \
+  "NCCL_ALGO=Ring" \
+  "NCCL_PROTO=^LL128" \
+  "NCCL_MIN_NCHANNELS=1" \
+  "NCCL_MAX_NCHANNELS=4" \
+  "NCCL_BUFFSIZE=2097152" \
+  "NCCL_SOCKET_NTHREADS=1" \
+  "NCCL_NSOCKS_PERTHREAD=2" \
+  "VLLM_SHARE_PYNCCL_COMMS=1" \
+  "VLLM_ENABLE_ROCE_ALLREDUCE=0" \
+  "NCCL_SOCKET_IFNAME=enp1s0f0np0" \
+  "NCCL_SOCKET_IFNAME=enp1s0f1np1" \
+  "GLOO_SOCKET_IFNAME=enp1s0f0np0" \
+  "GLOO_SOCKET_IFNAME=enp1s0f1np1" \
+  "TP_SOCKET_IFNAME=enp1s0f0np0" \
+  "TP_SOCKET_IFNAME=enp1s0f1np1" \
+  "ping -M do -s 1472"
+do
+  if printf '%s\n' "${serve_tcp}" | grep -Fq -- "${required_flag}"; then
+    ok "tcp-ring serve plan includes ${required_flag}"
+  else
+    bad "tcp-ring serve plan missing required flag: ${required_flag}"
+  fi
+done
+for forbidden_tcp in \
+  "--device /dev/infiniband" \
+  "NCCL_IB_HCA=" \
+  "SPARKNET_ROCE_HCA=" \
+  "SPARKNET_ROCE_SUBNETS=" \
+  "SPARKNET_ROCE_TOPOLOGY=" \
+  "SPARKNET_ROCE_TIMEOUT_MS=" \
+  "NCCL_NET=IB" \
+  "10.10.24.2" \
+  "10.10.24.3"
+do
+  if printf '%s\n' "${serve_tcp}" | grep -Fq -- "${forbidden_tcp}"; then
+    bad "tcp-ring serve plan leaked RoCE/Rail-1 flag: ${forbidden_tcp}"
+  else
+    ok "tcp-ring serve plan cleanly omits ${forbidden_tcp}"
+  fi
+done
+
+# 3f. Single-rail RoCE empty Rail-1 override (`HEAD_CX7_IP_RAIL1=` must NOT fall back to 10.10.24.2)
+doctor_single="$(DRY_RUN=1 TRANSPORT_MODE=roce HEAD_CX7_IP_RAIL1= WORKER_CX7_IP_RAIL1= ./start.sh serve 2>&1 | tr -d '\\' || true)"
+for forbidden_r1 in "10.10.24.2" "10.10.24.3" "10.10.24.0/24" "roceP2p1s0f1" "enP2p1s0f1np1"; do
+  if printf '%s\n' "${doctor_single}" | grep -Fq -- "${forbidden_r1}"; then
+    bad "empty Rail-1 override leaked default Rail-1 value: ${forbidden_r1}"
+  else
+    ok "empty Rail-1 override cleanly suppressed ${forbidden_r1}"
+  fi
+done
+if printf '%s\n' "${doctor_single}" | grep -Fq -- 'SPARKNET_ROCE_SUBNETS={"rocep1s0f1":"10.10.23.0/24"}'; then
+  ok "single-rail RoCE emits 1-key SPARKNET_ROCE_SUBNETS JSON"
+else
+  bad "single-rail RoCE missing 1-key SPARKNET_ROCE_SUBNETS JSON"
+fi
+
+# 3g. `cp .env.example .env` + inline override parity (`MAX_CUDAGRAPH_CAPTURE_SIZE=128`, `PROFILE=native-4.25bpw`, `CSF_INLINE_SCALES=1/0`)
+env_tmp="$(mktemp -d)"
+cp start.sh "${env_tmp}/start.sh"
+cp .env.example "${env_tmp}/.env"
+chmod +x "${env_tmp}/start.sh"
+env_def="$(DRY_RUN=1 "${env_tmp}/start.sh" serve 2>&1 | tr -d '\\' || true)"
+if printf '%s\n' "${env_def}" | grep -Fq '${HOME}'; then
+  bad "cp .env.example .env failed to expand \${HOME}"
+else
+  ok "cp .env.example .env cleanly expanded \${HOME}"
+fi
+env_cg128="$(DRY_RUN=1 MAX_CUDAGRAPH_CAPTURE_SIZE=128 "${env_tmp}/start.sh" serve 2>&1 | tr -d '\\' || true)"
+if printf '%s\n' "${env_cg128}" | grep -Fq '"max_cudagraph_capture_size":128'; then
+  ok "cp .env.example .env + inline MAX_CUDAGRAPH_CAPTURE_SIZE=128 passed"
+else
+  bad "cp .env.example .env + inline MAX_CUDAGRAPH_CAPTURE_SIZE=128 failed"
+fi
+env_425="$(DRY_RUN=1 PROFILE=native-4.25bpw "${env_tmp}/start.sh" serve 2>&1 | tr -d '\\' || true)"
+if printf '%s\n' "${env_425}" | grep -Fq -- "--max-num-seqs 64" \
+   && printf '%s\n' "${env_425}" | grep -Fq -- "--gpu-memory-utilization 0.84" \
+   && ! printf '%s\n' "${env_425}" | grep -Fq -- "--kv-cache-memory-bytes" \
+   && ! printf '%s\n' "${env_425}" | grep -Fq -- "cudagraph_capture_sizes"; then
+  ok "cp .env.example .env + PROFILE=native-4.25bpw cleanly inherits archival defaults"
+else
+  bad "cp .env.example .env + PROFILE=native-4.25bpw leaked ram-* KV/CG defaults"
+fi
+if DRY_RUN=1 SPARK_TRELLISMX_CSF_INLINE_SCALES=1 SPARK_TRELLISMX_MTP=on "${env_tmp}/start.sh" doctor >/dev/null 2>&1 \
+   && DRY_RUN=1 SPARK_TRELLISMX_CSF_INLINE_SCALES=0 SPARK_TRELLISMX_MTP=off "${env_tmp}/start.sh" doctor >/dev/null 2>&1; then
+  ok "SPARK_TRELLISMX_CSF_INLINE_SCALES & SPARK_TRELLISMX_MTP accept 0/1/on/off"
+else
+  bad "SPARK_TRELLISMX_CSF_INLINE_SCALES or SPARK_TRELLISMX_MTP rejected valid config.py value"
+fi
+rm -rf "${env_tmp}"
+
+echo "== 4. GB10 / SM121 negative safety guards (must reject unsafe flags) =="
+check_rejected() {
+  local label="$1"
+  shift
+  if env "$@" DRY_RUN=1 ./start.sh doctor >/dev/null 2>&1; then
+    bad "start.sh FAILED to reject unsafe config: ${label}"
+  else
+    ok "start.sh rejected unsafe config: ${label}"
+  fi
+}
+
+check_rejected "expandable_segments:True" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+check_rejected "--load-format dummy" EXTRA_ARGS="--load-format dummy"
+check_rejected "TRT-LLM sparse decode on SM121" EXTRA_ARGS="--attention-backend trtllm"
+check_rejected "VLLM_USE_BREAKABLE_CUDAGRAPH=1 on ram-3.14bpw" PROFILE=ram-3.14bpw VLLM_USE_BREAKABLE_CUDAGRAPH=1
+check_rejected "VLLM_DS41_EXPERT_SLOTS=64 on ram-3.14bpw" PROFILE=ram-3.14bpw VLLM_DS41_EXPERT_SLOTS=64
+check_rejected "CUDAGRAPH_MODE=PIECEWISE on ram-3.04bpw" PROFILE=ram-3.04bpw CUDAGRAPH_MODE=PIECEWISE
+check_rejected "invalid PROFILE=bogus" PROFILE=bogus
+check_rejected "invalid TRANSPORT_MODE=bogus" TRANSPORT_MODE=bogus
+check_rejected "NCCL_SOCKET_NTHREADS out of range" TRANSPORT_MODE=tcp-ring NCCL_SOCKET_NTHREADS=99
+check_rejected "TORCH_CUDA_ARCH_LIST=12.0 (missing 12.1a)" TORCH_CUDA_ARCH_LIST=12.0
+check_rejected "NCCL_NVLS_ENABLE=1" NCCL_NVLS_ENABLE=1
+check_rejected "NCCL_CUMEM_ENABLE=1" NCCL_CUMEM_ENABLE=1
+check_rejected "invalid DSPARK_MODE=bogus" DSPARK_MODE=bogus
+check_rejected "invalid SPARK_TRELLISMX_CSF_INLINE_SCALES=bogus" SPARK_TRELLISMX_CSF_INLINE_SCALES=bogus
+check_rejected "invalid SPARK_TRELLISMX_MTP=bogus" SPARK_TRELLISMX_MTP=bogus
+check_rejected "invalid SPARK_TRELLISMX_GROUPED_TILE_M=128" SPARK_TRELLISMX_GROUPED_TILE_M=128
+check_rejected "SPARK_TRELLISMX_PREFILL_CHUNK not multiple of 64" SPARK_TRELLISMX_PREFILL_CHUNK=100
+check_rejected "SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS > 192" SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS=256
+check_rejected "ENC_PIN_RATIO out of range" ENC_PIN_RATIO=1.5
+check_rejected "DOCKER_MEMORY_LIMIT > 116g (swap-wedge risk)" DOCKER_MEMORY_LIMIT=120g
+check_rejected "DOCKER_MEMORY_LIMIT=unlimited (swap-wedge risk)" DOCKER_MEMORY_LIMIT=unlimited
+check_rejected "MEMGUARD_MIN_AVAIL_MIB=128 (unsafe low floor)" MEMGUARD_MIN_AVAIL_MIB=128
+check_rejected "MEMGUARD_POLL_SEC=10 (too slow for GB10 swap-wedge)" MEMGUARD_POLL_SEC=10
+check_rejected "VLLM_DS41_PACKED_BF16_LM_HEAD=1 with DSpark" PROFILE=ram-3.04bpw VLLM_DS41_PACKED_BF16_LM_HEAD=1
+check_rejected "MAX_PARALLEL_PREFILLS=0" MAX_PARALLEL_PREFILLS=0
+check_rejected "KV_CACHE_GIB=0.1 (too small)" KV_CACHE_GIB=0.1
+check_rejected "mismatched CUDAGRAPH_CAPTURE_SIZES vs MAX_CUDAGRAPH_CAPTURE_SIZE" CUDAGRAPH_CAPTURE_SIZES=1,2,4 MAX_CUDAGRAPH_CAPTURE_SIZE=64
+
+echo "== 5. Static config & regression guards =="
+env_non_comment="$(grep -vE '^[[:space:]]*#' .env.example || true)"
+for forbidden in \
+  "expandable_segments:True" \
+  "--load-format dummy" \
+  "VLLM_USE_BREAKABLE_CUDAGRAPH=1" \
+  "NCCL_NVLS_ENABLE=1" \
+  "NCCL_CUMEM_ENABLE=1" \
+  "trtllm" \
+  "use_mmap=true" \
+  "LOAD_FORMAT=mmap" \
+  "USE_HOST_NCCL=1" \
+  "VLLM_DS41_PACKED_BF16_LM_HEAD=1"
+do
+  if printf '%s\n' "${env_non_comment}" | grep -Fq -- "${forbidden}"; then
+    bad ".env.example contains forbidden GB10 setting: ${forbidden}"
+  else
+    ok ".env.example free of forbidden setting: ${forbidden}"
+  fi
+done
+
+# Open-source hygiene guard: scan the ENTIRE repo (excluding .git, __pycache__, and this guard script)
+if grep -rnI --exclude-dir=.git --exclude-dir=__pycache__ --exclude=ci-validate.sh \
+  -E 'voltaai|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|192\.168\.|10\.10\.1\.|10\.10\.23\.127|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
+  . >/dev/null 2>&1; then
+  bad "open-source hygiene guard found private host/user/IP leak in repo"
+else
+  ok "open-source hygiene guard clean across entire repo (zero private hosts/users/IPs/tags)"
+fi
+
+if grep -nE '(--load-format[= ]+mmap|safetensors.*mmap=True)' start.sh >/dev/null 2>&1; then
+  bad "start.sh enables buffered mmap weight loading (risks GB10 page-cache OOM)"
+else
+  ok "start.sh avoids buffered mmap weight loading"
+fi
+
+if grep -q 'os\.fdatasync' tools/ring_download.py && grep -q 'POSIX_FADV_DONTNEED' tools/ring_download.py; then
+  ok "tools/ring_download.py enforces fdatasync + POSIX_FADV_DONTNEED"
+else
+  bad "tools/ring_download.py missing fdatasync or POSIX_FADV_DONTNEED"
+fi
+
+echo "== 6. Offline self-tests & unit tests (no GPU) =="
+if python3 scripts/benchmark_1214.py --offline-self-test; then
+  ok "benchmark_1214.py --offline-self-test"
+else
+  bad "benchmark_1214.py --offline-self-test failed"
+fi
+
+if python3 evals/eval_1214.py --offline-self-test; then
+  ok "eval_1214.py --offline-self-test"
+else
+  bad "eval_1214.py --offline-self-test failed"
+fi
+
+if python3 -m unittest discover -s tests -p "test_repo_offline.py" -v; then
+  ok "tests/test_repo_offline.py"
+else
+  bad "tests/test_repo_offline.py failed"
+fi
+
+if [[ -f tests/test_1214_encoding_patch.py ]]; then
+  if python3 -m unittest discover -s tests -p "test_1214_encoding_patch.py" -v; then
+    ok "tests/test_1214_encoding_patch.py"
+  else
+    bad "tests/test_1214_encoding_patch.py failed"
+  fi
+fi
+
+if [[ -f tests/test_trellismx_integration.py ]]; then
+  if python3 -m unittest discover -s tests -p "test_trellismx_integration.py" -v; then
+    ok "tests/test_trellismx_integration.py"
+  else
+    bad "tests/test_trellismx_integration.py failed"
+  fi
+fi
+
+if [[ -f tests/test_trellismx_quantizer.py ]] && python3 -c "import numpy" >/dev/null 2>&1; then
+  if python3 -m unittest discover -s tests -p "test_trellismx_quantizer.py" -v; then
+    ok "tests/test_trellismx_quantizer.py"
+  else
+    bad "tests/test_trellismx_quantizer.py failed"
+  fi
+fi
+
+if [[ -f tests/kernels/test_pack_expert_store.py ]] && python3 -c "import numpy" >/dev/null 2>&1; then
+  if python3 tests/kernels/test_pack_expert_store.py; then
+    ok "tests/kernels/test_pack_expert_store.py"
+  else
+    bad "tests/kernels/test_pack_expert_store.py failed"
+  fi
+fi
+
+if [[ "${fail}" -ne 0 ]]; then
+  echo "CI validate FAILED" >&2
+  exit 1
+fi
+echo ""
+echo "CI validate PASSED (all CPU-only syntax, Dual-Profile DRY_RUN, safety guard, and offline unit gates passed)."

@@ -1,0 +1,774 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Integrated DeepSeek-V4.1-Flash-1214 container for 2x NVIDIA DGX Spark (GB10, sm_121a).
+#
+# Combines:
+#   1. Canonical ARM64 vLLM cu135 base (CUDA 13.5.37, Python 3.14.10, PyTorch 2.16, CuTe DSL 4.8)
+#   2. spark-ds41f-1209 stack:
+#        - vllm@de7cf7f8 + 19 candidate-81 integration seam patches (prebuilt native .so preserved)
+#        - NCCL v2.32.3-1 + 4 candidate-81 SM121 IB-fence/switchless-ring patches
+#        - TileLang v0.1.16 + 14 candidate-81 SM120/SM121 patches + DeepSeek TileKernels 2.0.0 (+ 1 patch)
+#        - spark_ds41 runtime wheel + liburing-dev (direct_io, engram_rows, expert_slots prebuilt)
+#        - sparknet v0.6.0 (dgx-spark-networking) + 2 candidate-81 patches (RoCE C proxy prebuilt)
+#   3. b12x TrellisMX P8 kernels (local-inference-lab/flashinfer main @ 9c1dd0ac88f2):
+#        - Preserves b12x* (explicitly OMITS spark-ds41f's b12x deletion step)
+#        - Installs flashinfer/experimental/b12x + b12x compat alias for CuTe DSL 4.8 P8NativeTPMoE
+#   4. DeepSeek-V4.1-Flash-1214 repository patches:
+#        - Boundary-safe <|DSML|> encoding + multimodal role="tool" content_blocks patch
+#        - SparkTrellisMXHybridMoEMethod + TrellisMXTileLangHybridExperts hybrid MoE plugin
+#          (Hybrid 3.14 bpw default / Uniform 3.04 bpw / Native 4.25 bpw fallback)
+#        - --trellismx-dir CLI arg hook + vllm.general_plugins auto-registration
+#
+# Expected build contexts (passed via --build-context name=dir):
+#   vllm-source, vllm-deletions, nccl-source, tilelang-source, tile_kernels-source,
+#   sparknet-source, spark_ds41-source, b12x-source, repo-patches
+
+ARG BASE_IMAGE=vllm-openai:cu135-de7cf7f8
+ARG FINAL_STAGE=runtime-1214-trellismx
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG NCCL_COMPILE_JOBS=16
+ARG TILELANG_COMPILE_JOBS=16
+ARG NCCL_VERSION_CODE=23203
+ARG SPARK_DS41_VERSION=0.1.0
+ARG TILELANG_VERSION=0.1.16+snapshot.b3c346747ec63de0886d906edb2b761e77de68b9
+ARG TILE_KERNELS_VERSION=2.0.0
+ARG SPARKNET_VERSION=0.6.0
+
+# ---------------------------------------------------------------------------
+# Stage 1: Base image alias
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS base
+
+# ---------------------------------------------------------------------------
+# Stage 2: Patched NCCL v2.32.3-1 for SM121 (GB10)
+# ---------------------------------------------------------------------------
+FROM base AS nccl-builder
+
+USER root
+COPY --from=nccl-source . /workspace/nccl/
+ARG NCCL_COMPILE_JOBS=16
+RUN set -eux; \
+    make -C /workspace/nccl -j${NCCL_COMPILE_JOBS} src.build \
+      CUDA_HOME=/usr/local/cuda \
+      NVCC_GENCODE="-gencode=arch=compute_121,code=sm_121"; \
+    mkdir -p /opt/nccl; \
+    cp -L /workspace/nccl/build/lib/libnccl.so.2 /opt/nccl/libnccl.so.2; \
+    sha256sum /opt/nccl/libnccl.so.2 | cut -d" " -f1 > /opt/nccl/libnccl.so.2.sha256
+
+# ---------------------------------------------------------------------------
+# Stage 3: Patched TileLang v0.1.16 + DeepSeek TileKernels 2.0.0 wheels
+# ---------------------------------------------------------------------------
+FROM base AS tilelang-builder
+
+USER root
+COPY --from=tilelang-source . /workspace/tilelang/
+COPY --from=tile_kernels-source . /workspace/tile_kernels/
+ARG TILELANG_COMPILE_JOBS=16
+ARG TILE_KERNELS_VERSION=2.0.0
+RUN set -eux; \
+    z3=$(python3 -c 'import importlib.metadata as m; print(m.version("z3-solver"))'); \
+    printf 'z3-solver==%s\n' "$z3" > /tmp/tilelang-build-constraints.txt; \
+    export PIP_CONSTRAINT=/tmp/tilelang-build-constraints.txt; \
+    export PIP_BUILD_CONSTRAINT=/tmp/tilelang-build-constraints.txt; \
+    CMAKE_BUILD_PARALLEL_LEVEL=${TILELANG_COMPILE_JOBS} \
+    CMAKE_ARGS="-DUSE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc" \
+    NO_VERSION_LABEL=1 \
+      python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/tilelang \
+        /workspace/tilelang; \
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_TILE_KERNELS=${TILE_KERNELS_VERSION} \
+      python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/tilelang \
+        /workspace/tile_kernels; \
+    ls -lh /opt/tilelang/tilelang-*.whl /opt/tilelang/tile_kernels-*.whl
+
+# ---------------------------------------------------------------------------
+# Stage 4: sparknet (dgx-spark-networking v0.6.0 + 2 patches) wheel
+# ---------------------------------------------------------------------------
+FROM base AS sparknet-builder
+
+USER root
+COPY --from=sparknet-source . /workspace/sparknet/
+RUN python3 -m pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /opt/sparknet /workspace/sparknet && \
+    ls -lh /opt/sparknet/dgx_spark_networking-*.whl
+
+# ---------------------------------------------------------------------------
+# Stage 5: spark_ds41 standalone runtime wheel
+# ---------------------------------------------------------------------------
+FROM base AS spark-ds41-builder
+
+USER root
+COPY --from=spark_ds41-source . /workspace/spark_ds41/
+RUN python3 -m pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /opt/spark_ds41 /workspace/spark_ds41 && \
+    ls -lh /opt/spark_ds41/spark_ds41-*.whl
+
+# ---------------------------------------------------------------------------
+# Stage 6: Canonical spark-ds41f runtime (WITHOUT deleting b12x!)
+# ---------------------------------------------------------------------------
+FROM base AS runtime-core-canonical
+
+ENV VLLM_NO_USAGE_STATS=1 \
+    DO_NOT_TRACK=1 \
+    TORCH_CUDA_ARCH_LIST=12.1a \
+    FLASHINFER_CUDA_ARCH_LIST=12.1a
+
+ARG NCCL_VERSION_CODE=23203
+ARG SPARK_DS41_VERSION=0.1.0
+
+USER root
+
+COPY --from=vllm-source . /opt/spark-ds41f/candidate/vllm/
+COPY --from=spark_ds41-source . /opt/spark-ds41f/candidate/spark_ds41/
+COPY --from=nccl-builder /opt/nccl/ /opt/spark-ds41f/nccl/
+
+RUN set -eux; \
+    target=$(python3 -c 'from pathlib import Path; import nvidia.nccl; print(Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2")'); \
+    test -f "$target"; \
+    install -m 0755 /opt/spark-ds41f/nccl/libnccl.so.2 "$target"; \
+    rm /opt/spark-ds41f/nccl/libnccl.so.2
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      liburing-dev liburing2 pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=vllm-deletions deleted.txt /tmp/vllm-deleted.txt
+RUN set -eux; \
+    installed=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent)'); \
+    cp -a --no-clobber "$installed"/. /opt/spark-ds41f/candidate/vllm/vllm/; \
+    while read -r relative; do \
+      [ -n "$relative" ] || continue; \
+      rm -f "/opt/spark-ds41f/candidate/vllm/vllm/$relative"; \
+    done < /tmp/vllm-deleted.txt; \
+    rm -f /tmp/vllm-deleted.txt
+
+RUN --mount=type=bind,from=spark-ds41-builder,source=/opt/spark_ds41,target=/tmp/spark-ds41-wheels \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+      /tmp/spark-ds41-wheels/spark_ds41-*.whl
+
+ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm
+ENV VLLM_NATIVE_CACHE_DIR=/opt/spark-ds41f/native
+
+# Verify NCCL SM121, CuTe DSL 4.8, prebuilt vLLM C++ ABI, and prebuild all 3 io_uring extensions
+RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+    NCCL_VERSION_CODE=${NCCL_VERSION_CODE} \
+    SPARK_DS41_VERSION=${SPARK_DS41_VERSION} \
+    python3 - <<'PY'
+import ctypes
+import hashlib
+import importlib.metadata as metadata
+import os
+import subprocess
+from pathlib import Path
+
+import cutlass.base_dsl.enums  # noqa: F401
+import nvidia.nccl
+import torch
+
+assert metadata.version("spark-ds41") == os.environ["SPARK_DS41_VERSION"]
+nccl = str(Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2")
+code = int(os.environ["NCCL_VERSION_CODE"])
+version = ctypes.c_int()
+assert ctypes.CDLL(nccl).ncclGetVersion(ctypes.byref(version)) == 0
+assert version.value == code, (version.value, code)
+with open(nccl, "rb") as handle:
+    built = Path("/opt/spark-ds41f/nccl/libnccl.so.2.sha256").read_text().strip()
+    assert hashlib.sha256(handle.read()).hexdigest() == built, "NCCL mismatch"
+for name in ("_C_stable_libtorch", "_moe_C_stable_libtorch"):
+    with open(f"/opt/spark-ds41f/candidate/vllm/vllm/{name}.abi3.so", "rb") as handle:
+        assert handle.read(4) == b"\x7fELF"
+
+from spark_ds41.direct_io import _native as direct_native
+from spark_ds41.engram_rows import _native as engram_native
+from spark_ds41.expert_slots import _native as expert_slots_native
+
+for label, mod in (
+    ("direct_io", direct_native),
+    ("engram_rows", engram_native),
+    ("expert_slots", expert_slots_native),
+):
+    builder = getattr(mod, "prebuild", mod._build)
+    native_path = builder()
+    linked = subprocess.check_output(["ldd", str(native_path)], text=True)
+    assert "liburing.so" in linked, f"{label} built without io_uring"
+print("Stage 6 (canonical + io_uring + NCCL sm_121) passed")
+PY
+
+# ---------------------------------------------------------------------------
+# Stage 7: TileLang v0.1.16 + TileKernels 2.0.0 + sparknet v0.6.0
+# ---------------------------------------------------------------------------
+FROM runtime-core-canonical AS runtime-tilelang-sparknet
+
+ARG TILELANG_VERSION=0.1.16+snapshot.b3c346747ec63de0886d906edb2b761e77de68b9
+ARG TILE_KERNELS_VERSION=2.0.0
+ARG SPARKNET_VERSION=0.6.0
+
+ENV TORCH_DISABLE_NATIVE_JIT=1 \
+    SPARKNET_ROCE_CACHE_DIR=/opt/sparknet/roce
+
+RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+      /tmp/tilelang-wheels/tilelang-*.whl /tmp/tilelang-wheels/tile_kernels-*.whl
+
+RUN --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+      /tmp/sparknet-wheels/dgx_spark_networking-*.whl
+
+RUN TILELANG_VERSION=${TILELANG_VERSION} \
+    TILE_KERNELS_VERSION=${TILE_KERNELS_VERSION} \
+    SPARKNET_VERSION=${SPARKNET_VERSION} \
+    python3 - <<'PY'
+import importlib.metadata as metadata
+import os
+
+assert metadata.version("tilelang") == os.environ["TILELANG_VERSION"]
+assert metadata.version("tile-kernels") == os.environ["TILE_KERNELS_VERSION"]
+assert metadata.version("dgx-spark-networking") == os.environ["SPARKNET_VERSION"]
+import tilelang  # noqa: F401
+import tile_kernels  # noqa: F401
+from sparknet.oneshot._proxy import load
+
+print("sparknet proxy ABI:", load().roce_abi_version())
+print("Stage 7 (TileLang + TileKernels + sparknet) passed")
+PY
+
+# ---------------------------------------------------------------------------
+# Stage 8: Final DeepSeek-V4.1-Flash-1214 + b12x TrellisMX P8 runtime
+# ---------------------------------------------------------------------------
+FROM runtime-tilelang-sparknet AS runtime-1214-trellismx
+
+LABEL org.opencontainers.image.title="deepseek-v41-1214-spark" \
+      org.opencontainers.image.description="DeepSeek-V4.1-Flash-1214 on 2x DGX Spark (vLLM + spark-ds41f + TileLang + sparknet + b12x TrellisMX P8)"
+
+# Install b12x (pure Python + CuTe DSL 4.8) from local-inference-lab/flashinfer
+# cleanly alongside the base image's flashinfer-python without overwriting C++ libs.
+COPY --from=b12x-source flashinfer/experimental/b12x /tmp/b12x-src/b12x/
+COPY --from=b12x-source flashinfer/experimental/__init__.py /tmp/b12x-src/experimental_init.py
+COPY --from=b12x-source _flashinfer_filelock.py /tmp/b12x-src/_flashinfer_filelock.py
+COPY --from=b12x-source _flashinfer_device_constants.py /tmp/b12x-src/_flashinfer_device_constants.py
+RUN python3 - <<'PY'
+import importlib.util
+import shutil
+import sysconfig
+from pathlib import Path
+
+pure = Path(sysconfig.get_paths()["purelib"])
+fi_spec = importlib.util.find_spec("flashinfer")
+assert fi_spec is not None and fi_spec.origin is not None, "flashinfer must be installed in base image"
+fi_root = Path(fi_spec.origin).resolve().parent
+
+exp_dir = fi_root / "experimental"
+exp_dir.mkdir(parents=True, exist_ok=True)
+exp_init = exp_dir / "__init__.py"
+if not exp_init.exists():
+    shutil.copy2("/tmp/b12x-src/experimental_init.py", exp_init)
+
+b12x_dst = exp_dir / "b12x"
+if b12x_dst.exists():
+    shutil.rmtree(b12x_dst)
+shutil.copytree("/tmp/b12x-src/b12x", b12x_dst)
+
+# Install top-level `b12x` compat package aliasing `flashinfer.experimental.b12x`
+# plus the root helper modules imported by b12x compiler/cache/device_constants.
+compat_dst = pure / "b12x"
+if compat_dst.exists():
+    shutil.rmtree(compat_dst)
+compat_dst.mkdir(parents=True, exist_ok=True)
+shutil.copy2(b12x_dst / "_compat" / "b12x" / "__init__.py", compat_dst / "__init__.py")
+for helper in ("_flashinfer_filelock.py", "_flashinfer_device_constants.py"):
+    shutil.copy2(f"/tmp/b12x-src/{helper}", pure / helper)
+shutil.rmtree("/tmp/b12x-src", ignore_errors=True)
+print("Installed b12x at:", b12x_dst, "and compat package at:", compat_dst)
+PY
+
+# Install DeepSeek-V4.1-Flash-1214 encoding patch + spark_ds41_trellismx hybrid MoE plugin
+COPY --from=repo-patches deepseek_v41_1214_encoding.py /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py
+COPY --from=repo-patches spark_ds41_trellismx /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/
+RUN python3 - <<'PY'
+import sysconfig
+from pathlib import Path
+
+pure = Path(sysconfig.get_paths()["purelib"])
+pkg_root = Path("/opt/deepseek-v41-1214/patches")
+
+# Register /opt/deepseek-v41-1214/patches on sys.path via .pth
+(pure / "deepseek_v41_1214_patches.pth").write_text(
+    f"{pkg_root}\n", encoding="utf-8"
+)
+
+# Register vllm.general_plugins entry point via dist-info metadata
+dist_info = pure / "deepseek_v41_1214_spark-0.1.0.dist-info"
+dist_info.mkdir(parents=True, exist_ok=True)
+(dist_info / "METADATA").write_text(
+    "Metadata-Version: 2.1\n"
+    "Name: deepseek-v41-1214-spark\n"
+    "Version: 0.1.0\n"
+    "Summary: DeepSeek-V4.1-Flash-1214 encoding and TrellisMX P8 hybrid MoE plugin for spark-ds41f\n",
+    encoding="utf-8",
+)
+(dist_info / "entry_points.txt").write_text(
+    "[vllm.general_plugins]\n"
+    "deepseek_v41_1214 = spark_ds41_trellismx.plugin_hook:register_1214_stack\n",
+    encoding="utf-8",
+)
+(dist_info / "INSTALLER").write_text("docker\n", encoding="utf-8")
+
+# Zero-cost lazy import watcher so --trellismx-dir / --expert-pack-dir are registered
+# the instant vllm.engine.arg_utils is imported (never imports vllm/torch on non-vllm Python calls).
+hook_path = pure / "spark_ds41_1214_autoload.pth"
+hook_path.write_text(
+    "import os; "
+    "os.environ.get('DISABLE_1214_AUTOLOAD') or "
+    "__import__('spark_ds41_trellismx.plugin_hook', fromlist=['install_lazy_cli_import_hook']).install_lazy_cli_import_hook()\n",
+    encoding="utf-8",
+)
+print("Registered deepseek-v41-1214-spark plugin + CLI hook cleanly")
+PY
+
+ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/deepseek-v41-1214/patches \
+    ENABLE_1214_ENCODING_PATCH=1 \
+    VLLM_DSV41_STRUCTURAL_DSML=1
+
+# Clear upstream vllm-openai's `ENTRYPOINT ["vllm", "serve"]` so both
+# runtime-1214-trellismx and runtime-1214-ngc2607 accept the identical
+# `docker run IMAGE vllm serve /models/raw ...` CLI contract from start.sh.
+ENTRYPOINT []
+
+# Final build-time import & integration self-verification (CPU-safe, no GPU required)
+RUN python3 - <<'PY'
+import sys
+assert "torch" not in sys.modules, "autoload .pth must not eagerly import torch"
+import argparse
+import importlib.metadata as metadata
+import cutlass.cute  # noqa: F401
+import tilelang  # noqa: F401
+import tile_kernels  # noqa: F401
+import spark_ds41  # noqa: F401
+import sparknet  # noqa: F401
+import b12x  # noqa: F401
+from b12x.moe.fused_moe import trellismx_p8  # noqa: F401
+from b12x.moe.fused_moe.trellismx_p8_runtime import (
+    P8NativeTPMoE,
+    compile_p8_programs,
+    in_tree_p8_backend,
+)
+from b12x.testing.reference import trellismx_moe  # noqa: F401
+import deepseek_v41_1214_encoding  # noqa: F401
+import spark_ds41_trellismx  # noqa: F401
+from vllm.engine.arg_utils import EngineArgs
+
+# Verify in-tree P8 backend file hashes cleanly
+backend = in_tree_p8_backend()
+assert len(backend.files) > 0, "b12x in-tree P8 backend has no files"
+
+# Verify vllm.general_plugins exposes both spark_ds41 and deepseek_v41_1214
+eps = {ep.name: ep.value for ep in metadata.entry_points(group="vllm.general_plugins")}
+assert "spark_ds41" in eps, f"missing spark_ds41 entry point: {eps}"
+assert "deepseek_v41_1214" in eps, f"missing deepseek_v41_1214 entry point: {eps}"
+
+# Verify --trellismx-dir CLI flag is accepted by EngineArgs (set device_type during GPU-less build)
+import vllm.platforms as _vp
+if not getattr(_vp.current_platform, "device_type", ""):
+    _vp.current_platform.device_type = "cuda"
+
+parser = argparse.ArgumentParser()
+EngineArgs.add_cli_args(parser)
+parsed = parser.parse_args(["--trellismx-dir", "/models/trellismx"])
+assert parsed.trellismx_dir == "/models/trellismx"
+
+# Verify full 1214 plugin registration succeeds idempotently (6 CPU-safe hooks
+# are True during GPU-less docker build; sink_merge_slice_hook and
+# post_load_trim_hook require CUDA runtime and are asserted 8/8 True on GB10 GPU).
+res = spark_ds41_trellismx.register_1214_stack()
+print("1214 plugin registration:", res)
+expected_hooks = {
+    "cli_hook",
+    "encoding_hook",
+    "quant_hook",
+    "loader_hook",
+    "pynccl_uint32_hook",
+    "engram_pin_scales_hook",
+    "sink_merge_slice_hook",
+    "post_load_trim_hook",
+}
+assert expected_hooks <= set(res), (expected_hooks - set(res), res)
+assert (
+    res["cli_hook"]
+    and res["encoding_hook"]
+    and res["quant_hook"]
+    and res["loader_hook"]
+    and res["pynccl_uint32_hook"]
+    and res["engram_pin_scales_hook"]
+), res
+print("ALL Stage 8 build checks PASSED!")
+PY
+
+# ---------------------------------------------------------------------------
+# Alternative Self-Contained Build Target on Local NGC PyTorch 26.07 Base
+# (--target runtime-1214-ngc2607 --build-arg BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3)
+#
+# Reuses locally cached nvcr.io/nvidia/pytorch:26.07-py3 (CUDA 13.3 sm_121a,
+# Python 3.12, PyTorch 2.13 w/ float8_e8m0fnu, Triton 3.7.1) + pre-fetched
+# wheelhouse context (nvidia-cutlass-dsl[cu13]==4.8.0, flashinfer-python==0.7.4,
+# quack-kernels==0.6.5, z3-solver, vllm cp38-abi3 + deps) to avoid a 10.78 GiB
+# Docker Hub pull and save ~25 GiB disk on nodes that already cache NGC 26.07.
+# ---------------------------------------------------------------------------
+FROM base AS ngc2607-python-base
+
+USER root
+ENV PIP_NO_CACHE_DIR=1 \
+    TORCH_CUDA_ARCH_LIST=12.1a \
+    FLASHINFER_CUDA_ARCH_LIST=12.1a
+
+RUN env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+      apt-get update \
+    && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      liburing-dev liburing2 pkg-config libnuma-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install pre-fetched wheelhouse (CuTe DSL 4.8.0, FlashInfer 0.7.4, QuACK, z3-solver, vLLM + runtime deps)
+# without downgrading or replacing NGC's native PyTorch 2.13 / CUDA 13.3 build.
+RUN --mount=type=bind,from=wheelhouse,target=/tmp/wheelhouse \
+    set -eux; \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+      /tmp/wheelhouse/nvidia_cutlass_dsl*.whl \
+      /tmp/wheelhouse/flashinfer_python*.whl \
+      /tmp/wheelhouse/quack_kernels*.whl \
+      /tmp/wheelhouse/z3_solver*.whl \
+      /tmp/wheelhouse/vllm-*.whl; \
+    for whl in /tmp/wheelhouse/*.whl; do \
+      case "$(basename "$whl")" in \
+        torch-*|torchvision-*|torchaudio-*|triton-*|nvidia_nccl*|nvidia_cutlass_dsl*|flashinfer_python*|quack_kernels*|z3_solver*|vllm-*) continue ;; \
+      esac; \
+      python3 -m pip install --no-cache-dir --no-deps "$whl" || true; \
+    done
+
+FROM base AS tilelang-builder-ngc2607
+
+USER root
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN --mount=type=bind,from=wheelhouse,target=/tmp/wheelhouse \
+    python3 -m pip install --no-cache-dir --no-deps /tmp/wheelhouse/z3_solver*.whl && \
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+      python3 -m pip install --no-cache-dir \
+        --index-url "${PIP_INDEX_URL}" \
+        "cython>=3.1.0" "scikit-build-core" "patchelf>=0.17.2" "setuptools-scm>=8"
+COPY --from=tilelang-source . /workspace/tilelang/
+COPY --from=tile_kernels-source . /workspace/tile_kernels/
+ARG TILELANG_COMPILE_JOBS=16
+ARG TILE_KERNELS_VERSION=2.0.0
+RUN set -eux; \
+    CMAKE_BUILD_PARALLEL_LEVEL=${TILELANG_COMPILE_JOBS} \
+    CMAKE_ARGS="-DUSE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc" \
+    NO_VERSION_LABEL=1 \
+      python3 -m pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /opt/tilelang \
+        /workspace/tilelang; \
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_TILE_KERNELS=${TILE_KERNELS_VERSION} \
+      python3 -m pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /opt/tilelang \
+        /workspace/tile_kernels; \
+    ls -lh /opt/tilelang/tilelang-*.whl /opt/tilelang/tile_kernels-*.whl
+
+FROM ngc2607-python-base AS runtime-1214-ngc2607
+
+LABEL org.opencontainers.image.title="deepseek-v41-1214-spark" \
+      org.opencontainers.image.description="DeepSeek-V4.1-Flash-1214 on 2x DGX Spark (NGC 26.07 + vLLM@de7cf7f8 + spark-ds41f + TileLang + sparknet + b12x TrellisMX P8)"
+
+ENV VLLM_NO_USAGE_STATS=1 \
+    DO_NOT_TRACK=1 \
+    TORCH_CUDA_ARCH_LIST=12.1a \
+    FLASHINFER_CUDA_ARCH_LIST=12.1a \
+    TORCH_DISABLE_NATIVE_JIT=1 \
+    VLLM_NATIVE_CACHE_DIR=/opt/spark-ds41f/native \
+    SPARKNET_ROCE_CACHE_DIR=/opt/sparknet/roce \
+    ENABLE_1214_ENCODING_PATCH=1 \
+    VLLM_DSV41_STRUCTURAL_DSML=1
+
+COPY --from=vllm-source . /opt/spark-ds41f/candidate/vllm/
+COPY --from=spark_ds41-source . /opt/spark-ds41f/candidate/spark_ds41/
+COPY --from=nccl-builder /opt/nccl/ /opt/spark-ds41f/nccl/
+COPY --from=vllm-deletions deleted.txt /tmp/vllm-deleted.txt
+
+# Replace system/wheel libnccl.so.2 with patched SM121 NCCL v2.32.3-1
+RUN python3 - <<'PY'
+from pathlib import Path
+import shutil
+
+src = Path("/opt/spark-ds41f/nccl/libnccl.so.2")
+sys_dst = Path("/usr/lib/aarch64-linux-gnu/libnccl.so.2")
+if sys_dst.exists():
+    shutil.copy2(src, sys_dst)
+    sys_dst.chmod(0o755)
+try:
+    import nvidia.nccl
+    t = Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2"
+    if t.exists():
+        shutil.copy2(src, t)
+        t.chmod(0o755)
+except ImportError:
+    pass
+src.unlink(missing_ok=True)
+PY
+
+# Preserve prebuilt vLLM .abi3.so binaries alongside patched vllm@de7cf7f8 Python tree
+RUN set -eux; \
+    installed=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent)'); \
+    cp -a --no-clobber "$installed"/. /opt/spark-ds41f/candidate/vllm/vllm/; \
+    while read -r relative; do \
+      [ -n "$relative" ] || continue; \
+      rm -f "/opt/spark-ds41f/candidate/vllm/vllm/$relative"; \
+    done < /tmp/vllm-deleted.txt; \
+    rm -f /tmp/vllm-deleted.txt
+
+# Install spark_ds41, TileLang v0.1.16, TileKernels 2.0.0, sparknet v0.6.0
+RUN --mount=type=bind,from=spark-ds41-builder,source=/opt/spark_ds41,target=/tmp/spark-ds41-wheels \
+    --mount=type=bind,from=tilelang-builder-ngc2607,source=/opt/tilelang,target=/tmp/tilelang-wheels \
+    --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+      /tmp/spark-ds41-wheels/spark_ds41-*.whl \
+      /tmp/tilelang-wheels/tilelang-*.whl \
+      /tmp/tilelang-wheels/tile_kernels-*.whl \
+      /tmp/sparknet-wheels/dgx_spark_networking-*.whl
+
+# Install b12x (pure Python + CuTe DSL 4.8) cleanly alongside flashinfer-python
+COPY --from=b12x-source flashinfer/experimental/b12x /tmp/b12x-src/b12x/
+COPY --from=b12x-source flashinfer/experimental/__init__.py /tmp/b12x-src/experimental_init.py
+COPY --from=b12x-source _flashinfer_filelock.py /tmp/b12x-src/_flashinfer_filelock.py
+COPY --from=b12x-source _flashinfer_device_constants.py /tmp/b12x-src/_flashinfer_device_constants.py
+RUN python3 - <<'PY'
+import importlib.util
+import shutil
+import sysconfig
+from pathlib import Path
+
+pure = Path(sysconfig.get_paths()["purelib"])
+fi_spec = importlib.util.find_spec("flashinfer")
+assert fi_spec is not None and fi_spec.origin is not None
+fi_root = Path(fi_spec.origin).resolve().parent
+exp_dir = fi_root / "experimental"
+exp_dir.mkdir(parents=True, exist_ok=True)
+if not (exp_dir / "__init__.py").exists():
+    shutil.copy2("/tmp/b12x-src/experimental_init.py", exp_dir / "__init__.py")
+b12x_dst = exp_dir / "b12x"
+if b12x_dst.exists():
+    shutil.rmtree(b12x_dst)
+shutil.copytree("/tmp/b12x-src/b12x", b12x_dst)
+compat_dst = pure / "b12x"
+if compat_dst.exists():
+    shutil.rmtree(compat_dst)
+compat_dst.mkdir(parents=True, exist_ok=True)
+shutil.copy2(b12x_dst / "_compat" / "b12x" / "__init__.py", compat_dst / "__init__.py")
+for helper in ("_flashinfer_filelock.py", "_flashinfer_device_constants.py"):
+    shutil.copy2(f"/tmp/b12x-src/{helper}", pure / helper)
+shutil.rmtree("/tmp/b12x-src", ignore_errors=True)
+PY
+
+# Install lightweight transitive Python runtime deps needed by the --no-deps wheelhouse
+# while strictly pinning NGC PyTorch / Triton / CUDA / vLLM / TileLang / FlashInfer.
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN python3 - <<'PY' > /tmp/ngc-pin-constraints.txt
+import importlib.metadata as m
+protected = (
+    "torch", "torchvision", "torchaudio", "triton", "numpy", "scipy",
+    "vllm", "transformers", "huggingface-hub", "tokenizers", "safetensors",
+    "flashinfer-python", "apache-tvm-ffi", "tilelang", "tile-kernels",
+    "spark-ds41", "dgx-spark-networking", "nvidia-cutlass-dsl",
+    "nvidia-cutlass-dsl-libs-base", "nvidia-cutlass-dsl-libs-core",
+    "nvidia-cutlass-dsl-libs-cu13", "quack-kernels", "z3-solver",
+    "numba", "aiohttp", "fastapi", "starlette", "uvicorn", "openai",
+    "anthropic", "mcp", "rich", "mistral-common", "xgrammar", "outlines-core",
+)
+for dist in m.distributions():
+    name = (dist.metadata.get("Name") or "").lower().replace("_", "-")
+    if name in protected or name.startswith(("nvidia-", "cuda-")):
+        print(f"{name}=={dist.version}")
+PY
+RUN set -eux; \
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+      python3 -m pip install --no-cache-dir --prefer-binary \
+        --index-url "${PIP_INDEX_URL}" \
+        -c /tmp/ngc-pin-constraints.txt \
+        "httpx2>=2.0.0,<3" \
+        "httpx" \
+        "anyio>=4.10.0,<5" \
+        "httpcore" \
+        "h11>=0.8" \
+        "sniffio" \
+        "jiter>=0.16.0,<1" \
+        "distro" \
+        "uvloop" \
+        "httptools" \
+        "annotated-doc>=0.0.2" \
+        "typing-inspection>=0.4.2" \
+        "pydantic>=2.12.0,<3" \
+        "pydantic-extra-types" \
+        "pydantic-settings" \
+        "pycountry" \
+        "aiohappyeyeballs>=2.5.0" \
+        "aiosignal>=1.4.0" \
+        "attrs>=17.3.0" \
+        "frozenlist>=1.1.1" \
+        "multidict>=6.9.1,<8.0" \
+        "propcache>=0.2.0" \
+        "yarl>=1.25.1,<2.0" \
+        "llvmlite>=0.47.0,<0.48" \
+        "llguidance>=1.7.0,<1.8.0" \
+        "prometheus-client>=0.18.0" \
+        "jsonschema>=4.23.0" \
+        "regex>=2025.10.22" \
+        "typer" \
+        "hf-xet>=1.8.0,<2.0.0" \
+        "filelock>=4.2.4" \
+        "markdown-it-py>=2.2.0" \
+        "pygments>=2.13.0,<3.0.0" \
+        "tabulate" \
+        "einops" \
+        "click>=8.4.2,<9.0.0" \
+        "dill" \
+        "astor" \
+        "diskcache" \
+        "python-multipart" \
+        "email-validator" \
+        "sse-starlette" \
+        "typing-extensions>=4.14,<5"; \
+    rm -f /tmp/ngc-pin-constraints.txt
+
+RUN env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+      python3 -m pip install --no-cache-dir --prefer-binary --ignore-installed --no-deps \
+        --index-url "${PIP_INDEX_URL}" \
+        "pyyaml>=6.0" && \
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+      python3 -m pip install --no-cache-dir --prefer-binary \
+        --index-url "${PIP_INDEX_URL}" \
+        "fsspec>=2023.5.0" "six>=1.16.0" "psutil" \
+        "requests>=2.32.0" "certifi" "tqdm>=4.60" "packaging>=24.2" \
+        "protobuf>=5.29.6" "pillow>=11.0.0" \
+        "loguru" "jmespath" "pyjwt" "opentelemetry-semantic-conventions"
+
+# Install DeepSeek-V4.1-Flash-1214 patches & plugin entry points
+COPY --from=repo-patches deepseek_v41_1214_encoding.py /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py
+COPY --from=repo-patches spark_ds41_trellismx /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/
+RUN python3 - <<'PY'
+import sysconfig
+from pathlib import Path
+
+pure = Path(sysconfig.get_paths()["purelib"])
+pkg_root = Path("/opt/deepseek-v41-1214/patches")
+(pure / "deepseek_v41_1214_patches.pth").write_text(f"{pkg_root}\n", encoding="utf-8")
+
+dist_info = pure / "deepseek_v41_1214_spark-0.1.0.dist-info"
+dist_info.mkdir(parents=True, exist_ok=True)
+(dist_info / "METADATA").write_text(
+    "Metadata-Version: 2.1\nName: deepseek-v41-1214-spark\nVersion: 0.1.0\n",
+    encoding="utf-8",
+)
+(dist_info / "entry_points.txt").write_text(
+    "[vllm.general_plugins]\n"
+    "deepseek_v41_1214 = spark_ds41_trellismx.plugin_hook:register_1214_stack\n",
+    encoding="utf-8",
+)
+(dist_info / "INSTALLER").write_text("docker\n", encoding="utf-8")
+(pure / "spark_ds41_1214_autoload.pth").write_text(
+    "import os; "
+    "os.environ.get('DISABLE_1214_AUTOLOAD') or "
+    "__import__('spark_ds41_trellismx.plugin_hook', fromlist=['install_lazy_cli_import_hook']).install_lazy_cli_import_hook()\n",
+    encoding="utf-8",
+)
+PY
+
+ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/deepseek-v41-1214/patches \
+    ENABLE_1214_ENCODING_PATCH=1 \
+    VLLM_DSV41_STRUCTURAL_DSML=1
+
+# Preserve NGC's `/opt/nvidia/nvidia_entrypoint.sh` (enables CUDA Forward
+# Compatibility on GB10 host drivers and execs `"$@"` directly, matching
+# `docker run IMAGE vllm serve /models/raw ...`).
+# Prebuild all 3 io_uring native extensions + sparknet RoCE C proxy + verify imports
+ARG NCCL_VERSION_CODE=23203
+RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+    NCCL_VERSION_CODE=${NCCL_VERSION_CODE} \
+    python3 - <<'PY'
+import sys
+assert "torch" not in sys.modules, "autoload .pth must not eagerly import torch"
+import argparse
+import ctypes
+import importlib.metadata as metadata
+import os
+import subprocess
+
+import cutlass.cute  # noqa: F401
+import tilelang  # noqa: F401
+import tile_kernels  # noqa: F401
+import spark_ds41  # noqa: F401
+import sparknet  # noqa: F401
+import b12x  # noqa: F401
+from b12x.moe.fused_moe import trellismx_p8  # noqa: F401
+from b12x.moe.fused_moe.trellismx_p8_runtime import P8NativeTPMoE, in_tree_p8_backend
+from sparknet.oneshot._proxy import load as load_sparknet_proxy
+from spark_ds41.direct_io import _native as direct_native
+from spark_ds41.engram_rows import _native as engram_native
+from spark_ds41.expert_slots import _native as expert_slots_native
+import deepseek_v41_1214_encoding  # noqa: F401
+import spark_ds41_trellismx  # noqa: F401
+import transformers  # noqa: F401
+import huggingface_hub  # noqa: F401
+import huggingface_hub.file_download  # noqa: F401
+import yaml  # noqa: F401
+import compressed_tensors  # noqa: F401
+import loguru  # noqa: F401
+
+for label, mod in (
+    ("direct_io", direct_native),
+    ("engram_rows", engram_native),
+    ("expert_slots", expert_slots_native),
+):
+    builder = getattr(mod, "prebuild", mod._build)
+    native_path = builder()
+    linked = subprocess.check_output(["ldd", str(native_path)], text=True)
+    assert "liburing.so" in linked, f"{label} built without io_uring"
+
+print("sparknet proxy ABI:", load_sparknet_proxy().roce_abi_version())
+print("b12x in-tree P8 backend files:", len(in_tree_p8_backend().files))
+
+nccl_ver = ctypes.c_int()
+assert ctypes.CDLL("/usr/lib/aarch64-linux-gnu/libnccl.so.2").ncclGetVersion(ctypes.byref(nccl_ver)) == 0
+expected_nccl = int(os.environ["NCCL_VERSION_CODE"])
+assert nccl_ver.value == expected_nccl, (nccl_ver.value, expected_nccl)
+print("NCCL version code:", nccl_ver.value)
+
+import vllm.platforms as _vp
+if not getattr(_vp.current_platform, "device_type", ""):
+    _vp.current_platform.device_type = "cuda"
+
+from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
+for cls in (EngineArgs, AsyncEngineArgs):
+    parser = argparse.ArgumentParser()
+    cls.add_cli_args(parser)
+    parsed = parser.parse_args(["--trellismx-dir", "/models/trellismx", "--expert-pack-dir", "/models/epk2"])
+    assert parsed.trellismx_dir == "/models/trellismx"
+    assert parsed.expert_pack_dir == "/models/epk2"
+
+res = spark_ds41_trellismx.register_1214_stack()
+print("1214 plugin registration:", res)
+expected_hooks = {
+    "cli_hook",
+    "encoding_hook",
+    "quant_hook",
+    "loader_hook",
+    "pynccl_uint32_hook",
+    "engram_pin_scales_hook",
+    "sink_merge_slice_hook",
+    "post_load_trim_hook",
+}
+assert expected_hooks <= set(res), (expected_hooks - set(res), res)
+assert (
+    res["cli_hook"]
+    and res["encoding_hook"]
+    and res["quant_hook"]
+    and res["loader_hook"]
+    and res["pynccl_uint32_hook"]
+    and res["engram_pin_scales_hook"]
+), res
+print("ALL NGC 26.07 Stage checks PASSED!")
+PY
+
+FROM ${FINAL_STAGE}
+

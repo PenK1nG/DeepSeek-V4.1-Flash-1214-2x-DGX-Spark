@@ -1,0 +1,43 @@
+# Local configuration & secrets
+.env
+.env.local
+*.env.bak
+
+# Logs & runtime state
+.serve.log
+.vllm-head.log
+.vllm-worker.log
+.vllm.pid
+.memguard-*.pid
+.memguard-*.log
+.quantize-worker.log
+.cache/
+.patch/
+.dl-state-*/
+logs/
+
+# Python / C++ / CUDA build artifacts
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.a
+*.cubin
+*.ptx
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Local weight & packed expert caches (hundreds of GiB)
+models/
+weights/
+expert_pack/
+*.safetensors
+*.epk2
+*.part
+
+# Temporary & OS files
+.DS_Store
+*.tmp
+*.swp

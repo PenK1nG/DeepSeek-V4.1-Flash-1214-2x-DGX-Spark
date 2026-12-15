@@ -1,0 +1,1413 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Hybrid TrellisMX P8 + Native MXFP4 TileLang MoE backend for spark-ds41f.
+
+Architecture:
+- Layers in ``NATIVE_MXFP4_LAYERS`` (e.g. ``0,1,20,39`` for Hybrid 3.14 bpw)
+  execute via stock ``spark_ds41.model.quant_config.SparkMxfp4MoEMethod``
+  (TileLang MXFP4). Draft/MTP layers (layer_idx >= 40, ``mtp.0..2``) default to
+  ``SPARK_TRELLISMX_MTP=auto``: they use TrellisMX P8 K=3 when
+  ``mtp_{00..02}_rank{0,1}.safetensors`` exist, else fall back to TileLang MXFP4.
+- All remaining backbone layers (36 layers for Hybrid 3.14 bpw; 40 layers for
+  Uniform 3.04 bpw) execute via ``b12x`` ``P8NativeTPMoE`` (CuTe DSL 4.8 sm_121a
+  procedural-NPK TrellisMX K=3 kernels with fused coupled H512/H128/SwiGLU/MXFP8).
+- A single process-wide 16-byte-aligned CUDA scratch arena is shared across all
+  TrellisMX layers (since decoder layers execute sequentially on the compute
+  stream), avoiding 36x duplicate scratch allocation and preserving 100% FULL
+  CUDA Graph capture compatibility (zero runtime allocations in ``apply``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import ctypes
+import gc
+import json
+import logging
+import os
+from pathlib import Path
+import struct
+import time
+from typing import Any
+
+from .config import (
+    DEFAULT_ENCODER_TRANSFORM_SHA256,
+    DS41_NUM_BACKBONE_LAYERS,
+    DS41_SWIGLU_LIMIT,
+    TrellisMXHybridConfig,
+    extract_layer_index_from_prefix,
+    extract_mtp_index_from_prefix,
+)
+
+try:
+    from vllm.logger import init_logger as _vllm_init_logger
+
+    logger = _vllm_init_logger(__name__)
+except ImportError:
+    logger = logging.getLogger(__name__)
+
+# Optional runtime dependencies (vLLM + torch + b12x) — guarded so offline unit
+# tests on macOS / CPU CI can import and validate routing & lifecycle logic cleanly.
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU CI without torch
+    torch = None  # type: ignore[assignment]
+
+try:
+    import vllm.model_executor.layers.fused_moe.modular_kernel as _vllm_mk
+    from vllm.model_executor.layers.fused_moe.activation import (
+        MoEActivation as _VllmMoEActivation,
+    )
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig as _VllmParallelConfig,
+        FusedMoEQuantConfig as _VllmQuantConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+        TopKWeightAndReduceNoOP as _VllmTopKNoOP,
+    )
+
+    _FusedMoEExpertsBase = _vllm_mk.FusedMoEExpertsModular
+    _HAS_VLLM_MODULAR = True
+except ImportError:
+    _vllm_mk = None
+    _VllmMoEActivation = None
+    _VllmParallelConfig = None
+    _VllmQuantConfig = None
+    _VllmTopKNoOP = None
+    _HAS_VLLM_MODULAR = False
+
+    class _FusedMoEExpertsBase:  # type: ignore[no-redef]
+        """Lightweight offline stand-in when vLLM is not installed."""
+
+        def __init__(self, moe_config: Any, quant_config: Any) -> None:
+            self.moe_config = moe_config
+            self.quant_config = quant_config
+
+
+# ---------------------------------------------------------------------------
+# Process-wide shared scratch arena & staging buffers (zero-alloc CUDA graphs)
+# ---------------------------------------------------------------------------
+class _SharedP8WorkspacePool:
+    """Shares one 16-byte-aligned scratch arena and staging buffers per device.
+
+    Because MoE layers execute sequentially on the compute stream, sharing a single
+    arena across all 36 (or 40) TrellisMX layers saves ~35x scratch memory while
+    remaining 100% safe for FULL CUDA Graph capture and replay.
+
+    CUDA Graph safety invariant: once a pool tensor is allocated for graph-captured
+    capacities (``m <= max_tokens``), it is NEVER freed or dropped — if a buffer
+    ever grows, the previous tensor is retained in ``self._retired`` so no captured
+    CUDA Graph can suffer a use-after-free. For eager prefill exceeding
+    ``prepared_max_tokens``, callers pass ``ephemeral=True`` to receive a transient
+    allocation without disturbing captured graph buffer addresses.
+    """
+
+    def __init__(self) -> None:
+        self._arenas: dict[str, Any] = {}
+        self._bf16_out: dict[str, Any] = {}
+        self._bf16_in: dict[str, Any] = {}
+        self._i32_ids: dict[str, Any] = {}
+        self._f32_weights: dict[str, Any] = {}
+        self._retired: list[Any] = []
+
+    def ensure_arena(
+        self, device: Any, min_nbytes: int, *, ephemeral: bool = False
+    ) -> Any:
+        aligned_bytes = ((int(min_nbytes) + 255) // 256) * 256
+        if ephemeral:
+            return torch.empty((aligned_bytes,), dtype=torch.uint8, device=device)
+        key = str(device)
+        cur = self._arenas.get(key)
+        if cur is None or int(cur.numel()) < aligned_bytes:
+            if cur is not None:
+                self._retired.append(cur)
+            cur = torch.empty((aligned_bytes,), dtype=torch.uint8, device=device)
+            self._arenas[key] = cur
+        return cur
+
+    def ensure_bf16_out(
+        self, device: Any, max_tokens: int, hidden: int, *, ephemeral: bool = False
+    ) -> Any:
+        if ephemeral:
+            return torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
+        key = f"{device}:{hidden}"
+        cur = self._bf16_out.get(key)
+        if cur is None or int(cur.shape[0]) < max_tokens:
+            if cur is not None:
+                self._retired.append(cur)
+            cur = torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
+            self._bf16_out[key] = cur
+        return cur
+
+    def ensure_bf16_in(
+        self, device: Any, max_tokens: int, hidden: int, *, ephemeral: bool = False
+    ) -> Any:
+        if ephemeral:
+            return torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
+        key = f"{device}:{hidden}"
+        cur = self._bf16_in.get(key)
+        if cur is None or int(cur.shape[0]) < max_tokens:
+            if cur is not None:
+                self._retired.append(cur)
+            cur = torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
+            self._bf16_in[key] = cur
+        return cur
+
+    def ensure_i32_ids(
+        self, device: Any, max_tokens: int, topk: int, *, ephemeral: bool = False
+    ) -> Any:
+        if ephemeral:
+            return torch.empty((max_tokens, topk), dtype=torch.int32, device=device)
+        key = f"{device}:{topk}"
+        cur = self._i32_ids.get(key)
+        if cur is None or int(cur.shape[0]) < max_tokens:
+            if cur is not None:
+                self._retired.append(cur)
+            cur = torch.empty((max_tokens, topk), dtype=torch.int32, device=device)
+            self._i32_ids[key] = cur
+        return cur
+
+    def ensure_f32_weights(
+        self, device: Any, max_tokens: int, topk: int, *, ephemeral: bool = False
+    ) -> Any:
+        if ephemeral:
+            return torch.empty((max_tokens, topk), dtype=torch.float32, device=device)
+        key = f"{device}:{topk}"
+        cur = self._f32_weights.get(key)
+        if cur is None or int(cur.shape[0]) < max_tokens:
+            if cur is not None:
+                self._retired.append(cur)
+            cur = torch.empty((max_tokens, topk), dtype=torch.float32, device=device)
+            self._f32_weights[key] = cur
+        return cur
+
+    def reset(self) -> None:
+        self._arenas.clear()
+        self._bf16_out.clear()
+        self._bf16_in.clear()
+        self._i32_ids.clear()
+        self._f32_weights.clear()
+        self._retired.clear()
+
+
+_GLOBAL_WORKSPACE_POOL = _SharedP8WorkspacePool()
+
+
+def get_shared_p8_workspace_pool() -> _SharedP8WorkspacePool:
+    return _GLOBAL_WORKSPACE_POOL
+
+
+def _import_b12x_p8():
+    """Import b12x P8 runtime primitives cleanly (supporting both b12x and flashinfer paths)."""
+    try:
+        from b12x.moe.fused_moe.trellismx_p8_runtime import (
+            P8NativeTPMoE,
+            P8RuntimeOptions,
+            P8TensorSource,
+            compile_p8_programs,
+            in_tree_p8_backend,
+        )
+        from b12x.moe._shared.p8.launch import P8LaunchConfig
+    except ImportError:
+        from flashinfer.experimental.b12x.moe.fused_moe.trellismx_p8_runtime import (
+            P8NativeTPMoE,
+            P8RuntimeOptions,
+            P8TensorSource,
+            compile_p8_programs,
+            in_tree_p8_backend,
+        )
+        from flashinfer.experimental.b12x.moe._shared.p8.launch import P8LaunchConfig
+    return (
+        P8NativeTPMoE,
+        P8RuntimeOptions,
+        P8TensorSource,
+        compile_p8_programs,
+        in_tree_p8_backend,
+        P8LaunchConfig,
+    )
+
+
+def _dequant_mxfp8_to_bf16(values: Any, scales: Any, m: int, hidden: int) -> Any:
+    """Dequantize TileLang ``MXFP8Rows`` (E4M3 values + UE8M0 block-32 scales) to BF16.
+
+    ``spark_ds41.model.sp_prefill.SPRows.gather_mxfp8`` all-gathers only the compact
+    MXFP8 ``(values, scales)`` across TP ranks and leaves ``MXFP8Rows.rows`` as an
+    uninitialized ``torch.empty((T, hidden), bf16)`` shape carrier.  Because BF16
+    shares IEEE-754's exact 8-bit exponent (bias 127) with UE8M0, shifting each
+    UE8M0 byte left by 7 bits into ``int16`` and viewing as ``bfloat16`` produces
+    exact powers of two ``2^(e - 127)`` (and exact ``+0.0`` for ``e == 0``) with
+    zero FP32 intermediate memory.
+    """
+    if hidden % 32 != 0:
+        raise ValueError(f"MXFP8 block-32 dequant requires hidden % 32 == 0, got {hidden}")
+    sf_blocks = hidden // 32
+    vals_bf16 = values[:m].to(torch.bfloat16).view(m, sf_blocks, 32)
+    scales_bf16 = (scales[:m, :sf_blocks].to(torch.int16) << 7).view(torch.bfloat16)
+    return (vals_bf16 * scales_bf16.unsqueeze(-1)).reshape(m, hidden).contiguous()
+
+
+def _maybe_resolve_sp_prefill_mxfp8(hidden_states: Any, m: int, hidden: int) -> Any:
+    """When DeepSeek-V4.1 prefill sequence parallelism (``T >= 205``) is active,
+    ``hidden_states`` is an uninitialized ``MXFP8Rows.rows`` shell; dequantize the
+    gathered ``provide_mxfp8`` payload on GPU so TrellisMX P8 receives real BF16 rows.
+
+    Returns ``None`` outside SP prefill (zero overhead during decode & CUDA graphs).
+    """
+    try:
+        from spark_ds41.model import sp_prefill as _sp_prefill
+        if _sp_prefill.current() is None:
+            return None
+        from spark_ds41.tilelang.linear import optional_provided_mxfp8
+    except Exception:
+        return None
+    mxfp8_q = optional_provided_mxfp8(hidden_states)
+    if mxfp8_q is None:
+        return None
+    return _dequant_mxfp8_to_bf16(mxfp8_q.values, mxfp8_q.scales, m, hidden)
+
+
+_COMPILED_P8_PROGRAM_CACHE: dict[tuple[Any, int, int], Any] = {}
+
+
+def _read_self_rss_anon_mib() -> float:
+    """Return current process ``RssAnon`` in MiB on Linux (0.0 on other OSes)."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 0.0
+
+
+def _release_cpu_scale_component_buffers(runtime: Any) -> int:
+    """Drop redundant CPU tensor copies held on ``runtime.scale_component`` after
+    ``P8NativeTPMoE.__init__`` has uploaded ``runtime.scale_component_packed`` to GPU.
+
+    ``b12x`` ``p8_native_kernel.py`` only inspects ``self.scale_component is not None``
+    at runtime (never reading CPU tensor fields after ``__init__``), so replacing the
+    CPU tensor fields with 0-byte placeholders reclaims ~2.53 MiB/layer (~104 MiB
+    across 40 backbone + 3 MTP layers) while preserving exact runtime behavior.
+    """
+    if os.environ.get("SPARK_TRELLISMX_RELEASE_CPU_SCALES", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return 0
+    sc = getattr(runtime, "scale_component", None)
+    if sc is None or getattr(runtime, "scale_component_packed", None) is None:
+        return 0
+
+    reclaimed_bytes = 0
+    empty_cpu = (
+        torch.empty((0,), dtype=torch.float16) if torch is not None else ()
+    )
+    for attr in ("intermediate_scales", "gate_up_suh", "down_svh", "coupled_signs"):
+        val = getattr(sc, attr, None)
+        if val is None:
+            continue
+        nbytes = 0
+        if torch is not None and isinstance(val, torch.Tensor):
+            if val.is_cuda:
+                continue
+            try:
+                nbytes = int(val.untyped_storage().nbytes())
+            except Exception:
+                nbytes = int(val.numel() * val.element_size())
+        elif hasattr(val, "nbytes"):
+            nbytes = int(val.nbytes)
+        if nbytes <= 0:
+            continue
+        try:
+            object.__setattr__(sc, attr, empty_cpu)
+            reclaimed_bytes += nbytes
+        except Exception:
+            pass
+    return reclaimed_bytes
+
+
+def reclaim_post_load_host_memory(
+    *, clear_program_cache: bool = True
+) -> dict[str, Any]:
+    """Reclaim transient build-time host & CUDA cache memory after all MoE layers load.
+
+    Safe for FULL CUDA Graph capture and replay:
+    - Each loaded ``P8NativeTPMoE`` retains direct references to its installed
+      compiled executables, so clearing ``_COMPILED_P8_PROGRAM_CACHE`` only drops
+      duplicate preparation-cache references.
+    - ``b12x._lib.compile_plan.evict_planning_artifacts()`` only removes uncompiled
+      deferred planning artifacts and never evicts live loaded executables.
+    - ``malloc_trim(0)`` returns freed glibc heap arenas directly to Linux UMA.
+    """
+    rss_before = _read_self_rss_anon_mib()
+
+    cleared_entries = 0
+    if clear_program_cache:
+        cleared_entries = len(_COMPILED_P8_PROGRAM_CACHE)
+        _COMPILED_P8_PROGRAM_CACHE.clear()
+
+    evicted_planning = 0
+    for mod_name in (
+        "b12x._lib.compile_plan",
+        "flashinfer.experimental.b12x._lib.compile_plan",
+    ):
+        try:
+            cp_mod = __import__(mod_name, fromlist=["evict_planning_artifacts"])
+            fn = getattr(cp_mod, "evict_planning_artifacts", None)
+            if callable(fn):
+                evicted_planning += int(fn() or 0)
+            break
+        except Exception:
+            continue
+
+    gc.collect()
+    gc.collect()
+    if torch is not None and getattr(torch, "cuda", None) is not None:
+        try:
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    malloc_trimmed = False
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        if hasattr(libc, "malloc_trim"):
+            libc.malloc_trim(0)
+            malloc_trimmed = True
+    except Exception:
+        pass
+
+    rss_after = _read_self_rss_anon_mib()
+    result = {
+        "cleared_p8_cache_entries": cleared_entries,
+        "evicted_planning_artifacts": evicted_planning,
+        "malloc_trimmed": malloc_trimmed,
+        "rss_anon_before_mib": round(rss_before, 1),
+        "rss_anon_after_mib": round(rss_after, 1),
+        "reclaimed_mib": round(max(0.0, rss_before - rss_after), 1),
+    }
+    logger.info(
+        "Post-load TrellisMX UMA trim: cleared_p8_cache=%d evicted_planning=%d "
+        "malloc_trim=%s RssAnon=%.1f->%.1f MiB (reclaimed %.1f MiB)",
+        cleared_entries,
+        evicted_planning,
+        malloc_trimmed,
+        rss_before,
+        rss_after,
+        result["reclaimed_mib"],
+    )
+    return result
+
+
+def _read_safetensors_header(path: Path | str) -> dict[str, Any]:
+    """Read only the JSON header of a safetensors file without mmap'ing its payload."""
+    with open(str(path), "rb") as fh:
+        hdr_len = struct.unpack("<Q", fh.read(8))[0]
+        return json.loads(fh.read(hdr_len).decode("utf-8"))
+
+
+def _safetensors_dtype_to_torch(dtype_name: str) -> Any:
+    mapping = {
+        "BOOL": torch.bool,
+        "U8": torch.uint8,
+        "I8": torch.int8,
+        "I16": torch.int16,
+        "I32": torch.int32,
+        "I64": torch.int64,
+        "F16": torch.float16,
+        "BF16": torch.bfloat16,
+        "F32": torch.float32,
+        "F64": torch.float64,
+    }
+    for st_name, attr_name in (
+        ("U16", "uint16"),
+        ("U32", "uint32"),
+        ("U64", "uint64"),
+        ("F8_E4M3", "float8_e4m3fn"),
+        ("F8_E8M0", "float8_e8m0fnu"),
+    ):
+        if hasattr(torch, attr_name):
+            mapping[st_name] = getattr(torch, attr_name)
+    if dtype_name not in mapping:
+        raise ValueError(f"Unsupported safetensors dtype {dtype_name!r}")
+    return mapping[dtype_name]
+
+
+def _load_sidecar_direct_p8_source(
+    sidecar_path: Path | str,
+    device: Any,
+    p8_tensor_source_cls: Any,
+    chunk_bytes: int = 32 * 1024 * 1024,
+) -> tuple[Any, dict[str, Any]]:
+    """Stream a safetensors sidecar into GPU/CPU tensors with ZERO mmap retention.
+
+    Why this exists: ``safetensors.safe_open(..., device="cpu")`` creates a
+    private ``mmap`` over the full 2.404 GiB file and keeps the entire VMA alive
+    in ``RssAnon`` as long as ANY slice (even a 2 MiB scale tensor inside
+    ``P8NativeTPMoE.scale_component``) remains referenced, doubling GB10 UMA
+    usage from 2.404 GiB/layer to 4.82 GiB/layer (+86.5 GiB across 36 layers)
+    and causing slow 4 KiB page-fault stalls (~16 s/layer vs ~2.3 s/layer).
+
+    Streaming via unbuffered sequential ``readinto`` into a transient pinned
+    chunk buffer eliminates the mmap entirely (~7x faster load, 0 GiB CPU leak)
+    and immediately evicts the file from Linux page cache via
+    ``posix_fadvise(POSIX_FADV_DONTNEED)``.
+    """
+    tensors: dict[str, Any] = {}
+    with open(str(sidecar_path), "rb", buffering=0) as fh:
+        hdr_len = struct.unpack("<Q", fh.read(8))[0]
+        hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+        data_start = 8 + hdr_len
+        metadata = dict(hdr.get("__metadata__") or {})
+
+        # Sort tensor reads by file offset for optimal sequential NVMe throughput
+        entries = [
+            (name, info)
+            for name, info in hdr.items()
+            if name != "__metadata__" and isinstance(info, dict)
+        ]
+        entries.sort(key=lambda item: int(item[1]["data_offsets"][0]))
+
+        pinned_buf = torch.empty((chunk_bytes,), dtype=torch.uint8, pin_memory=True)
+        pinned_mv = memoryview(pinned_buf.numpy())
+        try:
+            for name, info in entries:
+                s0, s1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+                nbytes = s1 - s0
+                dtype = _safetensors_dtype_to_torch(str(info["dtype"]))
+                shape = tuple(int(d) for d in info["shape"])
+                fh.seek(data_start + s0)
+
+                if "trellis" in name:
+                    dst = torch.empty((nbytes,), dtype=torch.uint8, device=device)
+                    off = 0
+                    while off < nbytes:
+                        want = min(nbytes - off, chunk_bytes)
+                        got = fh.readinto(pinned_mv[:want])
+                        if not got:
+                            raise EOFError(
+                                f"Unexpected EOF reading {name} from {sidecar_path}"
+                            )
+                        dst[off : off + got].copy_(pinned_buf[:got], non_blocking=True)
+                        off += got
+                    torch.cuda.synchronize(device)
+                    tensors[name] = dst.view(dtype).reshape(shape)
+                else:
+                    cpu_raw = torch.empty((nbytes,), dtype=torch.uint8)
+                    cpu_mv = memoryview(cpu_raw.numpy())
+                    off = 0
+                    while off < nbytes:
+                        got = fh.readinto(cpu_mv[off:])
+                        if not got:
+                            raise EOFError(
+                                f"Unexpected EOF reading {name} from {sidecar_path}"
+                            )
+                        off += got
+                    tensors[name] = cpu_raw.view(dtype).reshape(shape)
+        finally:
+            del pinned_mv, pinned_buf
+
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            try:
+                os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+
+    return p8_tensor_source_cls(tensors, metadata), tensors
+
+
+def _sidecar_has_csf_scales(sidecar: Path | Any) -> bool:
+    """Return True if ``sidecar`` stores row-base CSF compressed weight scales."""
+    if isinstance(sidecar, (str, Path)):
+        try:
+            return "w13_scale_csf_base" in _read_safetensors_header(sidecar)
+        except Exception:
+            return False
+    keys_fn = getattr(sidecar, "keys", None)
+    if callable(keys_fn):
+        try:
+            return "w13_scale_csf_base" in set(keys_fn())
+        except Exception:
+            return False
+    return False
+
+
+def _sidecar_has_per_expert_rates(sidecar: Path | Any) -> bool:
+    """Return True if a sidecar carries per-expert variable-rate tables (>1 rate)."""
+    keys: set[str] = set()
+    if isinstance(sidecar, (str, Path)):
+        try:
+            keys = {
+                k for k in _read_safetensors_header(sidecar).keys() if k != "__metadata__"
+            }
+        except Exception:
+            return False
+    else:
+        keys_fn = getattr(sidecar, "keys", None)
+        if callable(keys_fn):
+            try:
+                keys = set(keys_fn())
+            except Exception:
+                return False
+    return any("rate" in k for k in keys)
+
+
+def _read_sidecar_metadata(sidecar: Path | Any) -> dict[str, str]:
+    """Read safetensors ``__metadata__`` (or ``P8TensorSource.metadata()``) safely."""
+    if isinstance(sidecar, (str, Path)):
+        try:
+            hdr = _read_safetensors_header(sidecar)
+            return dict(hdr.get("__metadata__") or {})
+        except Exception:
+            return {}
+    meta_fn = getattr(sidecar, "metadata", None)
+    if callable(meta_fn):
+        try:
+            return dict(meta_fn() or {})
+        except Exception:
+            return {}
+    return {}
+
+
+def _resolve_expected_transform_sha256(
+    sidecar: Path | Any,
+    explicit: str | None = None,
+) -> str:
+    """Resolve the pinned 64-hex ``encoder_transform_sha256`` required by ``P8NativeTPMoE``.
+
+    Precedence:
+    1. Explicit caller / ``SPARK_TRELLISMX_TRANSFORM_SHA256`` override
+    2. Sibling ``manifest.json`` ``encoder_transform_sha256`` (if sidecar is a Path)
+    3. Sidecar ``__metadata__["encoder_transform_sha256"]`` (verified 64-hex)
+    4. Repo-pinned ``DEFAULT_ENCODER_TRANSFORM_SHA256``
+    """
+    if explicit and len(explicit) == 64:
+        return explicit
+    if isinstance(sidecar, (str, Path)):
+        manifest_path = Path(sidecar).parent / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                import json
+
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                m_sha = manifest.get("encoder_transform_sha256")
+                if isinstance(m_sha, str) and len(m_sha) == 64:
+                    return m_sha
+            except Exception:
+                pass
+    meta = _read_sidecar_metadata(sidecar)
+    s_sha = meta.get("encoder_transform_sha256")
+    if isinstance(s_sha, str) and len(s_sha) == 64:
+        return s_sha
+    return DEFAULT_ENCODER_TRANSFORM_SHA256
+
+
+def build_p8_runtime_from_sidecar(
+    sidecar: Path | Any,
+    *,
+    device: Any,
+    layer_idx: int,
+    tp_rank: int,
+    world_size: int,
+    hidden_size: int,
+    intermediate_size: int,
+    topk: int = 6,
+    swiglu_limit: float = DS41_SWIGLU_LIMIT,
+    max_tokens: int = 512,
+    compact_storage: bool = True,
+    csf_inline_scales: str | bool = "auto",
+    grouped_tile_m: int = 32,
+    prefill_chunk_tokens: int = 0,
+    rp2_direct_max_tokens: int = 16,
+    mac_override: int | None = None,
+    expected_transform_sha256: str | None = None,
+    expected_design_sha256: str | None = None,
+    compile_token_counts: tuple[int, ...] | None = None,
+) -> tuple[Any, Any, int]:
+    """Instantiate, compile, and warm up a ``P8NativeTPMoE`` runtime for one layer.
+
+    Returns ``(runtime, launch_config, max_scratch_nbytes)``.
+    """
+    (
+        P8NativeTPMoE,
+        P8RuntimeOptions,
+        _P8TensorSource,
+        compile_p8_programs,
+        _in_tree_p8_backend,
+        P8LaunchConfig,
+    ) = _import_b12x_p8()
+
+    if isinstance(csf_inline_scales, bool):
+        use_csf_inline = csf_inline_scales
+    elif str(csf_inline_scales).lower() == "auto":
+        use_csf_inline = _sidecar_has_csf_scales(sidecar)
+    else:
+        use_csf_inline = str(csf_inline_scales).lower() in ("1", "true", "yes", "on")
+
+    resolved_xform = _resolve_expected_transform_sha256(
+        sidecar, explicit=expected_transform_sha256
+    )
+
+    # b12x P8ProgramSpec (plan.py:164) forbids grouped_tile_m=32 with csf_inline_scales=True
+    # on uniform-rate sidecars (len(rate_set) == 1, e.g. uniform K=3); the M16 1-plane CSF
+    # path requires per-expert multi-rate tables. Automatically defer to grouped_tile_m=0
+    # (auto M64 CSF-capable policy) so CSF inline scales work seamlessly out of the box.
+    effective_grouped_tile_m = int(grouped_tile_m)
+    if (
+        use_csf_inline
+        and effective_grouped_tile_m == 32
+        and not _sidecar_has_per_expert_rates(sidecar)
+    ):
+        logger.info(
+            "Layer %d: sidecar uses uniform-rate CSF scales; falling back "
+            "grouped_tile_m=32 -> 0 (b12x plan.py requires per-expert rates for "
+            "grouped_tile_m=32 + csf_inline_scales=True)",
+            layer_idx,
+        )
+        effective_grouped_tile_m = 0
+
+    options = P8RuntimeOptions(
+        compact_scale_storage=compact_storage,
+        compact_input_storage=compact_storage,
+        csf_inline_scales=use_csf_inline,
+        grouped_tile_m=effective_grouped_tile_m,
+        prefill_chunk_tokens=prefill_chunk_tokens,
+        rp2_direct_max_tokens=rp2_direct_max_tokens,
+        mac_override=mac_override,
+    )
+    t_load0 = time.perf_counter()
+    owned_tensors: dict[str, Any] | None = None
+    p8_input: Any = sidecar
+    if isinstance(sidecar, (str, Path)):
+        p8_input, owned_tensors = _load_sidecar_direct_p8_source(
+            sidecar, device, _P8TensorSource
+        )
+    # Match b12x p8_coupled_scales metadata["layer"] validation cleanly for both
+    # dspark.py's 40/41/42 convention (primary) and legacy 0/1/2 MTP metadata.
+    effective_layer = int(layer_idx)
+    if effective_layer >= DS41_NUM_BACKBONE_LAYERS:
+        meta_layer = _read_sidecar_metadata(p8_input).get("layer")
+        if meta_layer is not None:
+            try:
+                if int(meta_layer) == effective_layer - DS41_NUM_BACKBONE_LAYERS:
+                    effective_layer = int(meta_layer)
+            except (TypeError, ValueError):
+                pass
+    try:
+        runtime = P8NativeTPMoE(
+            p8_input,
+            device=device,
+            tp_rank=tp_rank,
+            layer=effective_layer,
+            expected_design_sha256=expected_design_sha256,
+            expected_transform_sha256=resolved_xform,
+            topk=topk,
+            hidden=hidden_size,
+            intermediate=intermediate_size,
+            swiglu_limit=swiglu_limit,
+            world_size=world_size,
+            options=options,
+        )
+    finally:
+        if owned_tensors is not None:
+            owned_tensors.clear()
+            if hasattr(p8_input, "_tensors") and isinstance(p8_input._tensors, dict):
+                p8_input._tensors.clear()
+
+    _release_cpu_scale_component_buffers(runtime)
+
+    launch_config = P8LaunchConfig.serving()
+
+    # Compile and install all P8 arms (direct small-M + grouped M32/M64 + coupled reducer)
+    # up front BEFORE any CUDA graph capture begins, caching compiled programs across
+    # identical-spec layers so layers 2..40 install in <1 ms instead of recompiling.
+    # b12x compile_p8_programs(spec, tokens, ordinal) requires the 3rd positional arg `ordinal`.
+    ordinal = (
+        int(device.index)
+        if hasattr(device, "index") and device.index is not None
+        else 0
+    )
+    token_buckets = compile_token_counts or _default_compile_buckets(max_tokens)
+    max_scratch_nbytes = 0
+    for tokens in token_buckets:
+        cache_key = (runtime.program_spec, int(tokens), ordinal)
+        programs = _COMPILED_P8_PROGRAM_CACHE.get(cache_key)
+        if programs is None:
+            programs = compile_p8_programs(runtime.program_spec, tokens, ordinal)
+            _COMPILED_P8_PROGRAM_CACHE[cache_key] = programs
+        runtime.install_compiled_programs(programs, tokens, config=launch_config)
+        specs = runtime.scratch_specs(device, tokens, launch_config)
+        needed = sum(int(spec.nbytes) for spec in specs)
+        if needed > max_scratch_nbytes:
+            max_scratch_nbytes = needed
+
+    gc.collect()
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    logger.info(
+        "Built TrellisMX P8 runtime L%02d (tp_rank=%d/%d) in %.2fs | cuda_alloc=%.2f GiB",
+        layer_idx,
+        tp_rank,
+        world_size,
+        time.perf_counter() - t_load0,
+        (
+            torch.cuda.memory_allocated(device) / (1024**3)
+            if torch is not None and torch.cuda.is_available()
+            else 0.0
+        ),
+    )
+
+    return runtime, launch_config, max_scratch_nbytes
+
+
+def _default_compile_buckets(max_tokens: int) -> tuple[int, ...]:
+    """Select representative token counts covering direct small-M, M32, and M64 arms."""
+    buckets = {1, 2, 16, 17, 32, 64, 128, int(max_tokens)}
+    capped = sorted(t for t in buckets if 1 <= t <= max(1, int(max_tokens)))
+    if not capped:
+        return (1,)
+    return tuple(capped)
+
+
+class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
+    """FusedMoEExpertsModular adapter running ``b12x`` ``P8NativeTPMoE`` inside spark-ds41f.
+
+    Implements the full ``TileLangExperts`` runner interface so ``spark_ds41``'s
+    ``MoERunner``, shared-expert folding (``fold_shared`` / ``combine_addend``),
+    SP deferred combine (``defer_combine`` / ``deferred_combine``), and FULL CUDA
+    Graph capture operate transparently across hybrid TrellisMX + Native MXFP4 layers.
+    """
+
+    # spark-ds41f MoERunner shared-expert & deferred-combine interface flags
+    fold_shared: bool = False
+    combine_addend: Any = None
+    folds_deferred_shared_output: bool = True
+    defer_combine: bool = False
+    deferred_combine: Callable[[int, int, Any], None] | None = None
+    _is_zero_shard: bool = False
+    _slot_cache: Any = None
+    _next_lookahead: Any = None
+
+    def __init__(
+        self,
+        moe_config: Any,
+        quant_config: Any = None,
+        *,
+        layer_idx: int,
+        sidecar_path: Path | Any,
+        tp_rank: int = 0,
+        world_size: int = 2,
+        hybrid_config: TrellisMXHybridConfig | None = None,
+        runtime: Any | None = None,
+        launch_config: Any | None = None,
+        workspace_pool: _SharedP8WorkspacePool | None = None,
+    ) -> None:
+        if quant_config is None and _VllmQuantConfig is not None:
+            quant_config = _VllmQuantConfig.make(
+                quant_dtype=None,
+                per_act_token_quant=False,
+                per_out_ch_quant=False,
+            )
+        super().__init__(moe_config, quant_config)
+        self.layer_idx = int(layer_idx)
+        self.sidecar_path = sidecar_path
+        self.tp_rank = int(tp_rank)
+        self.world_size = int(world_size)
+        self.hybrid_config = hybrid_config or TrellisMXHybridConfig.from_env()
+        self._runtime = runtime
+        self._launch_config = launch_config
+        self._workspace_pool = workspace_pool or _GLOBAL_WORKSPACE_POOL
+        self._max_scratch_nbytes = 0
+        self._prepared_max_tokens = int(self.hybrid_config.max_tokens)
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        return True
+
+    def supports_expert_map(self) -> bool:
+        return False
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        return bool(torch is not None and torch.cuda.is_available())
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_quant_scheme(weight_key: Any, activation_key: Any) -> bool:
+        return True
+
+    @staticmethod
+    def _supports_activation(activation: Any) -> bool:
+        if _VllmMoEActivation is not None:
+            return activation == _VllmMoEActivation.SILU
+        return True
+
+    @staticmethod
+    def _supports_parallel_config(moe_parallel_config: Any) -> bool:
+        if moe_parallel_config is None:
+            return True
+        return (
+            not getattr(moe_parallel_config, "use_ep", False)
+            and getattr(moe_parallel_config, "ep_size", 1) == 1
+            and not getattr(moe_parallel_config, "use_all2all_kernels", False)
+            and not getattr(moe_parallel_config, "enable_eplb", False)
+        )
+
+    def finalize_weight_and_reduce_impl(self) -> Any:
+        if _VllmTopKNoOP is not None:
+            return _VllmTopKNoOP()
+        return None
+
+    @property
+    def folds_shared_output(self) -> bool:
+        return True
+
+    @property
+    def output_dtype(self) -> Any:
+        if self.moe_config is not None and hasattr(self.moe_config, "in_dtype"):
+            return self.moe_config.in_dtype
+        return torch.bfloat16 if torch is not None else None
+
+    @staticmethod
+    def activation_format() -> Any:
+        if _vllm_mk is not None:
+            return _vllm_mk.FusedMoEActivationFormat.Standard
+        return "Standard"
+
+    def workspace_shapes(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_tokens_meta: Any,
+        activation: Any,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        """Report minimal vLLM modular workspace shapes (P8 uses its own 16B-aligned pool)."""
+        return (0,), (1,), (M, K)
+
+    def process_weights_after_loading(self, layer: Any) -> None:
+        """Load the P8 sidecar onto GPU, compile arms, and size the shared scratch pool."""
+        if self._runtime is not None:
+            return
+        if torch is None:
+            raise RuntimeError("torch is required to initialize P8NativeTPMoE")
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        hidden = int(getattr(self.moe_config, "hidden_dim", 5120))
+        intermediate = int(
+            getattr(self.moe_config, "intermediate_size_per_partition", 1152)
+        )
+        topk = int(getattr(self.moe_config, "experts_per_token", 6))
+
+        runtime, launch_cfg, scratch_nbytes = build_p8_runtime_from_sidecar(
+            self.sidecar_path,
+            device=device,
+            layer_idx=self.layer_idx,
+            tp_rank=self.tp_rank,
+            world_size=self.world_size,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            topk=topk,
+            swiglu_limit=DS41_SWIGLU_LIMIT,
+            max_tokens=self._prepared_max_tokens,
+            compact_storage=self.hybrid_config.compact_storage,
+            csf_inline_scales=self.hybrid_config.csf_inline_scales,
+            grouped_tile_m=self.hybrid_config.grouped_tile_m,
+            prefill_chunk_tokens=self.hybrid_config.prefill_chunk_tokens,
+            rp2_direct_max_tokens=self.hybrid_config.rp2_direct_max_tokens,
+            mac_override=self.hybrid_config.mac_override,
+            expected_transform_sha256=self.hybrid_config.expected_transform_sha256,
+        )
+        self._runtime = runtime
+        self._launch_config = launch_cfg
+        self._max_scratch_nbytes = scratch_nbytes
+
+        # Pre-allocate shared arena + staging buffers up front (zero alloc during graphs)
+        self._workspace_pool.ensure_arena(device, scratch_nbytes)
+        self._workspace_pool.ensure_bf16_out(device, self._prepared_max_tokens, hidden)
+        self._workspace_pool.ensure_bf16_in(device, self._prepared_max_tokens, hidden)
+        self._workspace_pool.ensure_i32_ids(device, self._prepared_max_tokens, topk)
+        self._workspace_pool.ensure_f32_weights(device, self._prepared_max_tokens, topk)
+
+        # Preserve 3-D shapes on device="meta" (0 bytes VRAM) so vLLM FusedMoEModularKernel
+        # shape inspection (w1.shape -> E, 2I, H/2) remains intact; if any parameter was
+        # allocated on CPU/CUDA by a custom loader, move it to meta while keeping its shape.
+        for attr in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+            param = getattr(layer, attr, None)
+            if param is not None and not getattr(param, "is_meta", True):
+                try:
+                    meta_p = torch.nn.Parameter(
+                        torch.empty(tuple(param.shape), dtype=param.dtype, device="meta"),
+                        requires_grad=False,
+                    )
+                    setattr(layer, attr, meta_p)
+                except Exception:
+                    pass
+
+        logger.info(
+            "Loaded TrellisMX P8 layer %d (tp_rank=%d/%d, sidecar=%s, scratch=%.2f MiB)",
+            self.layer_idx,
+            self.tp_rank,
+            self.world_size,
+            self.sidecar_path,
+            scratch_nbytes / (1024 * 1024),
+        )
+
+    def apply(
+        self,
+        output: Any,
+        hidden_states: Any,
+        w1: Any = None,
+        w2: Any = None,
+        topk_weights: Any = None,
+        topk_ids: Any = None,
+        activation: Any = None,
+        global_num_experts: int = -1,
+        expert_map: Any = None,
+        a1q_scale: Any = None,
+        a2_scale: Any = None,
+        workspace13: Any = None,
+        workspace2: Any = None,
+        expert_tokens_meta: Any = None,
+        apply_router_weight_on_input: bool = False,
+    ) -> None:
+        """Execute one MoE layer via ``b12x`` ``P8NativeTPMoE`` (FULL CUDA Graph safe)."""
+        if expert_map is not None:
+            raise ValueError("TrellisMX P8 TP MoE does not support expert_map")
+        if apply_router_weight_on_input:
+            raise ValueError("TrellisMX P8 applies routing weights inside the reducer")
+        if self._runtime is None:
+            raise RuntimeError(
+                f"TrellisMX P8 runtime for layer {self.layer_idx} was not initialized; "
+                "call process_weights_after_loading() before apply()."
+            )
+
+        m = int(hidden_states.shape[0])
+        hidden = int(hidden_states.shape[1])
+        topk = int(topk_ids.shape[1])
+        device = hidden_states.device
+
+        # Resolve optional shared-expert addend (eager tensor or aux-stream deferred callable)
+        shared = None
+        if self.fold_shared:
+            if self.combine_addend is None:
+                raise AssertionError("fold_shared=True requires combine_addend")
+            shared = self.combine_addend() if callable(self.combine_addend) else self.combine_addend
+        if self.defer_combine and not self.fold_shared:
+            raise AssertionError("defer_combine=True requires fold_shared=True")
+
+        if m == 0:
+            if self.defer_combine:
+                self.deferred_combine = lambda start, stop, rows_out: None
+            return
+
+        # Exceeding prepared_max_tokens only occurs in eager prefill (never inside
+        # FULL CUDA Graphs); use ephemeral buffers so captured pool addresses stay pinned.
+        oversize = m > self._prepared_max_tokens
+
+        # Ensure P8 input contract: contiguous 16-byte-aligned BF16 [m, hidden].
+        # During SP prefill (T >= 205), spark_ds41 hands over an uninitialized
+        # MXFP8Rows.rows placeholder alongside the gathered (values, scales) MXFP8
+        # cast; dequantize that cast to BF16 on GPU before invoking P8.
+        sp_bf16 = _maybe_resolve_sp_prefill_mxfp8(hidden_states, m, hidden)
+        x_bf16 = sp_bf16 if sp_bf16 is not None else hidden_states
+        if (
+            x_bf16.dtype != torch.bfloat16
+            or not x_bf16.is_contiguous()
+            or (x_bf16.data_ptr() % 16) != 0
+        ):
+            buf_in = self._workspace_pool.ensure_bf16_in(
+                device, m, hidden, ephemeral=oversize
+            )[:m]
+            buf_in.copy_(x_bf16)
+            x_bf16 = buf_in
+
+        # Ensure contiguous int32 topk_ids & contiguous float32 topk_weights (zero-alloc in graphs)
+        ids_i32 = topk_ids
+        if ids_i32.dtype != torch.int32 or not ids_i32.is_contiguous():
+            buf_ids = self._workspace_pool.ensure_i32_ids(
+                device, m, topk, ephemeral=oversize
+            )[:m]
+            buf_ids.copy_(ids_i32)
+            ids_i32 = buf_ids
+
+        weights_f32 = topk_weights
+        if weights_f32.dtype != torch.float32 or not weights_f32.is_contiguous():
+            buf_w = self._workspace_pool.ensure_f32_weights(
+                device, m, topk, ephemeral=oversize
+            )[:m]
+            buf_w.copy_(weights_f32)
+            weights_f32 = buf_w
+
+        # Select target BF16 output tensor (direct into `output` when compatible, else pooled staging)
+        direct_out_ok = (
+            not self.defer_combine
+            and output is not None
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and (output.data_ptr() % 16) == 0
+            and tuple(output.shape) == (m, hidden)
+        )
+        if direct_out_ok:
+            p8_out = output
+        else:
+            p8_out = self._workspace_pool.ensure_bf16_out(
+                device, m, hidden, ephemeral=oversize
+            )[:m]
+
+        skip_zero_scatter = False
+        if shared is not None:
+            p8_out.copy_(shared)
+            skip_zero_scatter = True
+
+        # Acquire shared 16B-aligned scratch arena (ephemeral if oversize so graph pointers stay valid)
+        if oversize:
+            specs = self._runtime.scratch_specs(device, m, self._launch_config)
+            req_bytes = max(self._max_scratch_nbytes, sum(int(s.nbytes) for s in specs))
+            arena = self._workspace_pool.ensure_arena(device, req_bytes, ephemeral=True)
+        else:
+            arena = self._workspace_pool.ensure_arena(
+                device, self._max_scratch_nbytes, ephemeral=False
+            )
+
+        self._runtime(
+            x_bf16,
+            weights_f32,
+            ids_i32,
+            p8_out,
+            scratch=arena,
+            config=self._launch_config,
+            skip_zero_scatter=skip_zero_scatter,
+        )
+
+        if self.defer_combine:
+            staged = p8_out
+
+            def _deferred_copy(start: int, stop: int, rows_out: Any) -> None:
+                # Under SP prefill with odd T, reduce_scatter_rows=Tp=T+1 requests
+                # trailing pad rows past m; zero-fill them to match TileLang's fill.
+                valid_stop = min(stop, m)
+                valid_n = max(0, valid_stop - start)
+                if valid_n > 0:
+                    rows_out[:valid_n].copy_(staged[start:valid_stop].to(rows_out.dtype))
+                if valid_n < (stop - start):
+                    rows_out[valid_n:].zero_()
+
+            self.deferred_combine = _deferred_copy
+        elif not direct_out_ok and output is not None:
+            if int(output.shape[0]) > m:
+                output[:m].copy_(p8_out)
+                output[m:].zero_()
+            else:
+                output.copy_(p8_out)
+
+    def moe_sum(self, input: Any, output: Any) -> None:
+        raise NotImplementedError("LoRA is not supported for TrellisMXTileLangHybridExperts")
+
+
+def _get_tp_rank_and_world_size() -> tuple[int, int]:
+    """Read current vLLM tensor-parallel rank and world size (defaults to 0, 2)."""
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        return (
+            int(get_tensor_model_parallel_rank()),
+            int(get_tensor_model_parallel_world_size()),
+        )
+    except Exception:
+        return 0, int(os.environ.get("TENSOR_PARALLEL_SIZE", "2"))
+
+
+class SparkTrellisMXHybridMoEMethod:
+    """Factory & QuantizeMethod router selecting TrellisMX P8 vs Native MXFP4 per layer.
+
+    - Native layers (e.g. ``0,1,20,39`` in Hybrid 3.14 bpw, or draft/MTP layers
+      when ``SPARK_TRELLISMX_MTP=off`` or ``mtp_*`` sidecars are absent)
+      return stock ``spark_ds41.model.quant_config.SparkMxfp4MoEMethod.create(moe_config)``.
+    - TrellisMX layers return ``_SparkTrellisMXMoEMethod``, which:
+      1. Registers meta/no-op placeholders for checkpoint MXFP4 tensors so
+         ``DirectModelLoader`` / ``model.load_weights`` never allocates or copies
+         native MXFP4 expert weights onto GPU for TrellisMX layers.
+      2. Instantiates ``TrellisMXTileLangHybridExperts`` in ``process_weights_after_loading``
+         directly from the rank-local ``trellismx_tp2`` safetensors sidecar.
+    """
+
+    @staticmethod
+    def create_for_layer(
+        layer: Any,
+        prefix: str,
+        *,
+        native_factory: Callable[[Any], Any],
+        hybrid_config: TrellisMXHybridConfig | None = None,
+        tp_rank: int | None = None,
+        world_size: int | None = None,
+    ) -> Any:
+        cfg = hybrid_config or TrellisMXHybridConfig.from_env()
+        if tp_rank is None or world_size is None:
+            det_rank, det_world = _get_tp_rank_and_world_size()
+            tp_rank = det_rank if tp_rank is None else tp_rank
+            world_size = det_world if world_size is None else world_size
+
+        use_trellis, sidecar_path = cfg.should_use_trellismx(
+            prefix, tp_rank=tp_rank, world_size=world_size, check_files=True
+        )
+        if not use_trellis or sidecar_path is None:
+            return native_factory(layer.moe_config)
+
+        layer_idx = extract_layer_index_from_prefix(prefix)
+        if layer_idx is None:
+            mtp_idx = extract_mtp_index_from_prefix(
+                prefix, num_backbone_layers=cfg.num_backbone_layers
+            )
+            assert mtp_idx is not None
+            layer_idx = cfg.num_backbone_layers + mtp_idx
+        return _build_trellismx_vllm_method(
+            layer.moe_config,
+            layer_idx=layer_idx,
+            sidecar_path=sidecar_path,
+            tp_rank=tp_rank,
+            world_size=world_size,
+            hybrid_config=cfg,
+        )
+
+
+def _noop_weight_loader(*args: Any, **kwargs: Any) -> Any:
+    """Discard native MXFP4 checkpoint expert weights for TrellisMX-backed layers."""
+    if kwargs.get("return_success"):
+        return True
+    return None
+
+
+def _build_trellismx_vllm_method(
+    moe_config: Any,
+    *,
+    layer_idx: int,
+    sidecar_path: Path,
+    tp_rank: int,
+    world_size: int,
+    hybrid_config: TrellisMXHybridConfig,
+) -> Any:
+    """Construct a vLLM ``FusedMoEMethodBase`` subclass backed by ``TrellisMXTileLangHybridExperts``."""
+    try:
+        from vllm.model_executor.layers.fused_moe import (
+            FusedMoEConfig,
+            FusedMoEMethodBase,
+        )
+        from vllm.model_executor.layers.fused_moe import modular_kernel as _mk_mod
+        from vllm.model_executor.layers.fused_moe import prepare_finalize as _pf_mod
+        from vllm.model_executor.layers.fused_moe.config import (
+            FusedMoEQuantConfig,
+        )
+        from vllm.model_executor.utils import set_weight_attrs
+
+        _KernelCls = getattr(
+            _mk_mod,
+            "FusedMoEKernel",
+            getattr(_mk_mod, "FusedMoEModularKernel", None),
+        )
+        _NoEPPrepareFinalizeCls = getattr(
+            _pf_mod,
+            "MoEPrepareAndFinalizeNoDPEPModular",
+            getattr(_pf_mod, "MoEPrepareAndFinalizeNoEP", None),
+        )
+        if _KernelCls is None or _NoEPPrepareFinalizeCls is None:
+            raise ImportError(
+                "Unsupported vLLM fused_moe modular_kernel/prepare_finalize API"
+            )
+    except ImportError:
+        # Offline fallback for pure-Python unit tests without vLLM installed
+        return _OfflineTrellisMXMoEMethod(
+            moe_config=moe_config,
+            layer_idx=layer_idx,
+            sidecar_path=sidecar_path,
+            tp_rank=tp_rank,
+            world_size=world_size,
+            hybrid_config=hybrid_config,
+        )
+
+    class _SparkTrellisMXMoEMethod(FusedMoEMethodBase):
+        is_monolithic = False
+
+        def __init__(self, moe: FusedMoEConfig) -> None:
+            super().__init__(moe)
+            self.layer_idx = layer_idx
+            self.sidecar_path = sidecar_path
+            self.tp_rank = tp_rank
+            self.world_size = world_size
+            self.hybrid_config = hybrid_config
+            self.uses_meta_device = True
+            self.trellismx_experts: TrellisMXTileLangHybridExperts | None = None
+
+        def create_weights(
+            self,
+            layer: torch.nn.Module,
+            num_experts: int,
+            hidden_size: int,
+            intermediate_size_per_partition: int,
+            params_dtype: torch.dtype,
+            **extra_weight_attrs: Any,
+        ) -> None:
+            """Register zero-VRAM meta placeholders with no-op loaders."""
+            self.num_experts = num_experts
+            self.hidden_size = hidden_size
+            inter = int(
+                getattr(
+                    self.moe,
+                    "intermediate_size_per_partition",
+                    intermediate_size_per_partition,
+                )
+            )
+            self.intermediate_size = inter
+            self.intermediate_size_per_partition = inter
+            extra_weight_attrs.pop("weight_loader", None)
+
+            def _register_meta(name: str, shape: tuple[int, ...]) -> None:
+                p = torch.nn.Parameter(
+                    torch.empty(shape, dtype=torch.uint8, device=torch.device("meta")),
+                    requires_grad=False,
+                )
+                p._trellismx_skipped = True
+                layer.register_parameter(name, p)
+                set_weight_attrs(p, extra_weight_attrs)
+                set_weight_attrs(p, {"weight_loader": _noop_weight_loader})
+
+            _register_meta(
+                "w13_weight",
+                (num_experts, self.moe.w13_num_shards * inter, hidden_size // 2),
+            )
+            _register_meta(
+                "w13_weight_scale",
+                (num_experts, self.moe.w13_num_shards * inter, hidden_size // 32),
+            )
+            _register_meta(
+                "w2_weight",
+                (num_experts, hidden_size, inter // 2),
+            )
+            _register_meta(
+                "w2_weight_scale",
+                (num_experts, hidden_size, inter // 32),
+            )
+
+        def get_fused_moe_quant_config(
+            self, layer: torch.nn.Module
+        ) -> FusedMoEQuantConfig:
+            return FusedMoEQuantConfig.make(
+                quant_dtype=None,
+                per_act_token_quant=False,
+                per_out_ch_quant=False,
+            )
+
+        def maybe_make_prepare_finalize(
+            self, routing_tables: Any = None
+        ) -> Any:
+            return _NoEPPrepareFinalizeCls()
+
+        def select_gemm_impl(
+            self,
+            prepare_finalize: Any,
+            layer: torch.nn.Module,
+        ) -> TrellisMXTileLangHybridExperts:
+            if self.trellismx_experts is None:
+                self.trellismx_experts = TrellisMXTileLangHybridExperts(
+                    self.moe,
+                    self.get_fused_moe_quant_config(layer),
+                    layer_idx=self.layer_idx,
+                    sidecar_path=self.sidecar_path,
+                    tp_rank=self.tp_rank,
+                    world_size=self.world_size,
+                    hybrid_config=self.hybrid_config,
+                )
+            return self.trellismx_experts
+
+        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            if getattr(layer, "_already_called_process_weights_after_loading", False):
+                return
+            prepare_finalize = self.maybe_make_prepare_finalize()
+            experts = self.select_gemm_impl(prepare_finalize, layer)
+            experts.process_weights_after_loading(layer)
+            if _KernelCls.__name__ == "FusedMoEKernel":
+                self.moe_kernel = _KernelCls(prepare_finalize, experts)
+            else:
+                self.moe_kernel = _KernelCls(
+                    prepare_finalize,
+                    experts,
+                    shared_experts=getattr(layer, "shared_experts", None),
+                )
+            layer._already_called_process_weights_after_loading = True
+
+        def apply(
+            self,
+            layer: Any,
+            x: torch.Tensor,
+            topk_weights: torch.Tensor,
+            topk_ids: torch.Tensor,
+            shared_experts: Any = None,
+            shared_experts_input: torch.Tensor | None = None,
+        ) -> Any:
+            assert self.moe_kernel is not None
+            if hasattr(self.moe_kernel, "apply"):
+                return self.moe_kernel.apply(
+                    hidden_states=x,
+                    w1=layer.w13_weight,
+                    w2=layer.w2_weight,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=layer.activation,
+                    global_num_experts=layer.global_num_experts,
+                    expert_map=layer.expert_map,
+                    apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                    shared_experts=shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
+            return self.moe_kernel(
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                inplace=False,
+                activation=layer.activation,
+                global_num_experts=layer.global_num_experts,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts_input=shared_experts_input,
+            )
+
+    return _SparkTrellisMXMoEMethod(moe_config)
+
+
+class _OfflineTrellisMXMoEMethod:
+    """Offline mock-compatible method object returned when vLLM is absent."""
+
+    is_trellismx = True
+
+    def __init__(
+        self,
+        *,
+        moe_config: Any,
+        layer_idx: int,
+        sidecar_path: Path,
+        tp_rank: int,
+        world_size: int,
+        hybrid_config: TrellisMXHybridConfig,
+    ) -> None:
+        self.moe_config = moe_config
+        self.layer_idx = layer_idx
+        self.sidecar_path = sidecar_path
+        self.tp_rank = tp_rank
+        self.world_size = world_size
+        self.hybrid_config = hybrid_config
+        self.uses_meta_device = True

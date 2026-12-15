@@ -1,0 +1,15 @@
+{
+  "test": "niah_500k",
+  "depth_arg": 405000,
+  "position": 0.5,
+  "prompt_tokens": 467336,
+  "cached_tokens": 0,
+  "completion_tokens": 11,
+  "expected_passkey": "24D7-Y9JD-YU5P",
+  "response": "24D7-Y9JD-YU5P",
+  "passed": true,
+  "ttft_s": 132.57,
+  "wall_s": 132.716,
+  "prefill_tok_s": 3525.2,
+  "head_min_mem_avail_mib": 2043.8
+}

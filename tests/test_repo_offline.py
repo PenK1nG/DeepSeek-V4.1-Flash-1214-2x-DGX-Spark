@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""CPU-only offline unit tests for repository tooling, evals, benchmark harness,
+and .env.example configuration invariants (no GPU / SSH / internet required)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import pathlib
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "evals"))
+
+import benchmark_1214  # noqa: E402
+import eval_1214  # noqa: E402
+import ring_download  # noqa: E402
+
+
+class _MockOriginServer:
+    """Loopback HTTP file server supporting Range 206 requests for ring_download tests."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = files
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                rel = self.path.lstrip("/")
+                if rel not in files:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                blob = files[rel]
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    start_s, end_s = rng[6:].split("-", 1)
+                    start = int(start_s)
+                    end = int(end_s) if end_s else len(blob) - 1
+                    chunk = blob[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(blob)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class RingDownloaderTests(unittest.TestCase):
+    def test_manifest_normalization_modelscope_and_hf(self) -> None:
+        ms = [
+            {"Type": "tree", "Path": "encoding", "Size": 0, "Sha256": ""},
+            {"Type": "blob", "Path": "config.json", "Size": 42, "Sha256": "ABCD"},
+        ]
+        norm_ms = ring_download.normalize_manifest_entries(ms)
+        self.assertEqual(len(norm_ms), 1)
+        self.assertEqual(norm_ms[0], {"path": "config.json", "size": 42, "sha256": "abcd"})
+
+        hf = [
+            {"type": "directory", "path": "assets"},
+            {
+                "type": "file",
+                "path": "model-00001.safetensors",
+                "size": 100,
+                "lfs": {"oid": "deadbeef", "size": 100},
+            },
+        ]
+        norm_hf = ring_download.normalize_manifest_entries(hf)
+        self.assertEqual(len(norm_hf), 1)
+        self.assertEqual(norm_hf[0]["sha256"], "deadbeef")
+
+    def test_multi_worker_ring_download_verify_and_resume(self) -> None:
+        payloads = {
+            "config.json": b'{"architectures":["DeepseekV41ForCausalLM"]}\n',
+            "nested/empty.txt": b"",
+            "shards/model-00001.bin": os.urandom(300_000),
+            "shards/model-00002.bin": os.urandom(210_000),
+        }
+        manifest = [
+            {
+                "path": path,
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+            for path, data in payloads.items()
+        ]
+
+        origin = _MockOriginServer(payloads)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                target = root / "model"
+                state = root / "state"
+                coord = ring_download.CoordinatorState(
+                    manifest,
+                    target,
+                    state,
+                    chunk_size=65_536,  # 64 KiB chunks -> multiple chunks per shard
+                    local_worker="worker-0",
+                    small_file_threshold=1024,
+                )
+                srv = ring_download.create_coordinator_server(coord, bind="127.0.0.1", port=0)
+                srv_port = srv.server_address[1]
+                srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                srv_thread.start()
+                try:
+                    coord_url = f"http://127.0.0.1:{srv_port}"
+                    resolver = ring_download.make_url_resolver(
+                        "direct-http", "test/repo", "main", endpoint=origin.url
+                    )
+                    headers = {"User-Agent": "test"}
+
+                    t1 = threading.Thread(
+                        target=ring_download.run_worker_loop,
+                        kwargs={
+                            "server_url": coord_url,
+                            "worker_name": "worker-0",
+                            "url_resolver": resolver,
+                            "headers_base": headers,
+                            "slots": 2,
+                            "sub_conns": 2,
+                            "subrange_size": 16_384,
+                            "idle_poll_s": 0.05,
+                        },
+                    )
+                    t2 = threading.Thread(
+                        target=ring_download.run_worker_loop,
+                        kwargs={
+                            "server_url": coord_url,
+                            "worker_name": "worker-1",
+                            "url_resolver": resolver,
+                            "headers_base": headers,
+                            "slots": 2,
+                            "sub_conns": 2,
+                            "subrange_size": 16_384,
+                            "idle_poll_s": 0.05,
+                        },
+                    )
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=20)
+                    t2.join(timeout=20)
+                    self.assertFalse(t1.is_alive())
+                    self.assertFalse(t2.is_alive())
+
+                    # Wait briefly for background verifier queue
+                    deadline = time.time() + 5.0
+                    while not coord.get_status()["complete"] and time.time() < deadline:
+                        time.sleep(0.05)
+
+                    st = coord.get_status()
+                    self.assertTrue(st["complete"])
+                    self.assertEqual(st["verified_files"], len(payloads))
+                    self.assertEqual(st["failed_verifications"], {})
+
+                    ok, errs = ring_download.verify_directory(manifest, target)
+                    self.assertTrue(ok, f"verify_directory failed: {errs}")
+
+                    # No leftover .part files
+                    self.assertEqual(list(target.rglob("*.part")), [])
+
+                    # Restart coordinator on same state_dir -> resumes cleanly at 100%
+                    coord2 = ring_download.CoordinatorState(
+                        manifest, target, state, chunk_size=65_536, start_background_threads=False
+                    )
+                    self.assertTrue(coord2.get_status()["complete"])
+                    coord2.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    coord.close()
+        finally:
+            origin.close()
+
+    def test_bad_chunk_sha_and_path_traversal_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with self.assertRaises(ValueError):
+                ring_download.CoordinatorState(
+                    [{"path": "../escape.bin", "size": 4, "sha256": ""}],
+                    root / "model",
+                    root / "state",
+                    start_background_threads=False,
+                )
+
+            coord = ring_download.CoordinatorState(
+                [{"path": "ok.bin", "size": 4, "sha256": hashlib.sha256(b"abcd").hexdigest()}],
+                root / "model",
+                root / "state",
+                chunk_size=4,
+                start_background_threads=False,
+            )
+            ok, msg = coord.commit_chunk_stream(0, "w0", io.BytesIO(b"abcd"), 4, "0" * 64)
+            self.assertFalse(ok)
+            self.assertIn("sha256 mismatch", msg)
+            coord.close()
+
+            # verify_directory must also reject path-traversal entries
+            ok_v, errs_v = ring_download.verify_directory(
+                [{"path": "../escape.bin", "size": 4, "sha256": ""}],
+                root / "model",
+            )
+            self.assertFalse(ok_v)
+            self.assertTrue(any("UNSAFE PATH" in e for e in errs_v))
+
+
+class BenchmarkHarnessTests(unittest.TestCase):
+    def test_baseline_and_extended_cases(self) -> None:
+        base_cases = benchmark_1214.select_cases("baseline")
+        self.assertEqual(len(base_cases), 11)
+        for c in base_cases:
+            self.assertIn(c.name, benchmark_1214.BASELINE_1017)
+
+        full_cases = benchmark_1214.select_cases("full")
+        names = {c.name for c in full_cases}
+        self.assertIn("c64_in2048_out256_nothink", names)
+        self.assertIn("c128_in2048_out256_nothink", names)
+        self.assertIn("c16_apc_in8192_delta256_out256", names)
+        self.assertIn("c32_apc_in8192_delta256_out256", names)
+
+    def test_salted_prose_uniqueness_and_markdown_table(self) -> None:
+        a = benchmark_1214.make_salted_prose(512, "salt-a")
+        b = benchmark_1214.make_salted_prose(512, "salt-b")
+        self.assertNotEqual(a, b)
+        self.assertEqual(benchmark_1214.run_offline_self_test(), 0)
+
+
+class EvalSuiteTests(unittest.TestCase):
+    def test_offline_self_test_and_gotcha_guards(self) -> None:
+        self.assertEqual(eval_1214.run_offline_self_test(), 0)
+
+        # Verify every required #16 Gotcha #2 literal string is tracked
+        for literal in ("<think>", "</think>", "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "｜DSML｜", "<｜deepseek_image｜>"):
+            self.assertIn(literal, eval_1214.CONTROL_TOKEN_IDS)
+
+        # Verify token-0 exclamation loop detection
+        bad_loop = {
+            "finish_reason": "tool_calls",
+            "message": {"content": "!!!!!!!!!!!!!!!!!!!!", "tool_calls": []},
+        }
+        ok, detail = eval_1214.validate_tool_call_response(bad_loop, min_calls=1)
+        self.assertFalse(ok)
+        self.assertIn("token-0", detail)
+
+
+class EnvTemplateTests(unittest.TestCase):
+    def test_required_custom_levers_present(self) -> None:
+        text = (ROOT / ".env.example").read_text(encoding="utf-8")
+        required_keys = [
+            "PROFILE=ram-3.04bpw",
+            "DOCKER_MEMORY_LIMIT=112g",
+            "MEMGUARD_ENABLE=1",
+            "MEMGUARD_MIN_AVAIL_MIB=1200",
+            "MEMGUARD_POLL_SEC=0.25",
+            "TRANSPORT_MODE=roce",
+            "NCCL_SOCKET_NTHREADS=1",
+            "NCCL_NSOCKS_PERTHREAD=2",
+            "NCCL_BUFFSIZE=",
+            "SPARK_TRELLISMX_MTP=auto",
+            "SERVED_MODEL_NAME=DeepSeek-V4.1-Flash-1214",
+            "SERVED_MODEL_ALIASES=DeepSeek-V4.1-Flash-1214,DeepSeek-V4.1-Flash-1017,DeepSeek-V4.1-Flash-TF,deepseek-v4.1-flash,deepseek-v4.1-flash-1017,deepseek-flash",
+            "TRELLISMX_DIR=",
+            "QUANTIZE_INCLUDE_MTP=",
+            "VLLM_DS41_EXPERT_SLOTS=",
+            "VLLM_USE_BREAKABLE_CUDAGRAPH=",
+            "VLLM_DS41_PACKED_BF16_LM_HEAD=0",
+            "SPARK_DS41F_ENGRAM_PACKED_DIR=",
+            "VLLM_CUDA_PREALLOC_POOL_MIB=0",
+            "MAX_CUDAGRAPH_CAPTURE_SIZE=60",
+            "CUDAGRAPH_CAPTURE_SIZES=1,2,4,6,8,12,16,18,24,30,36,42,48,54,60",
+            "MAX_MODEL_LEN=524288",
+            "MAX_NUM_BATCHED_TOKENS=4096",
+            "KV_CACHE_GIB=1.1",
+            "MAX_PARALLEL_PREFILLS=1",
+            "ENABLE_VISION=0",
+            "ADAPTIVE_VERIFICATION_ROW_COST=0.035",
+            "COPY_DRAFTS_MAX_DRAFTS=7",
+            "SPARK_TRELLISMX_CSF_INLINE_SCALES=auto",
+            "SPARK_TRELLISMX_GROUPED_TILE_M=32",
+            "SPARK_TRELLISMX_PREFILL_CHUNK=0",
+            "SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS=16",
+            "SPARK_TRELLISMX_MAC_OVERRIDE=",
+            "ENABLE_1214_ENCODING_PATCH=1",
+            "VLLM_DSV41_STRUCTURAL_DSML=1",
+            "ENC_PIN_RATIO=",
+            "ENABLE_E8M0_LUT2=",
+            "ENABLE_TWO_WAVE_MOE=",
+            "ENABLE_L1_STREAM_RING=",
+            "DSPARK_MODE=",
+            "SPARKNET_ROCE_TIMEOUT_MS=",
+            "NVME_URING_QD=4",
+            "CPUSET=0-9,15-19",
+            "GPU_LOCK_CLOCK=2450",
+            "TORCH_CUDA_ARCH_LIST=12.1a",
+            "FLASHINFER_CUDA_ARCH_LIST=12.1a",
+            "NCCL_NVLS_ENABLE=0",
+            "NCCL_CUMEM_ENABLE=0",
+            "USE_HOST_NCCL=0",
+        ]
+        for key in required_keys:
+            self.assertIn(key, text, f"Missing required key {key} in .env.example")
+
+
+if __name__ == "__main__":
+    unittest.main()

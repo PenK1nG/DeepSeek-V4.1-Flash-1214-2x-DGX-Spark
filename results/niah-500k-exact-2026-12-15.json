@@ -1,0 +1,15 @@
+{
+  "test": "niah_500k_exact",
+  "depth_arg": 435000,
+  "position": 0.5,
+  "prompt_tokens": 502130,
+  "cached_tokens": 0,
+  "completion_tokens": 11,
+  "expected_passkey": "AKYJ-3MT2-P8LU",
+  "response": "AKYJ-3MT2-P8LU",
+  "passed": true,
+  "ttft_s": 143.538,
+  "wall_s": 143.69,
+  "prefill_tok_s": 3498.2,
+  "head_min_mem_avail_mib": 1824.6
+}
