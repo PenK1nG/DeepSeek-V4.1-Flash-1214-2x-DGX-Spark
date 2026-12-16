@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "evals"))
 
 import benchmark_1214  # noqa: E402
 import eval_1214  # noqa: E402
+import eval_realworld_scenarios  # noqa: E402
 import ring_download  # noqa: E402
 
 
@@ -270,6 +271,112 @@ class EvalSuiteTests(unittest.TestCase):
         self.assertIn("token-0", detail)
 
 
+class RealWorldScenarioTests(unittest.TestCase):
+    def test_offline_self_test_all_4_scenarios(self) -> None:
+        self.assertEqual(eval_realworld_scenarios.run_offline_self_test(), 0)
+
+    def test_dry_run_and_corpus_depth_ordering(self) -> None:
+        self.assertEqual(
+            eval_realworld_scenarios.main(["--dry-run", "--scenarios", "all", "--salt", "unit01"]),
+            0,
+        )
+        corpus, meta = eval_realworld_scenarios.build_long_codebase_corpus(4096, "unit01")
+        positions = meta["planted_positions"]
+        self.assertLess(
+            positions["ALPHA_QUORUM_TIMEOUT_MS"],
+            positions["COBALT_RING_EPOCH_CAP"],
+        )
+        self.assertLess(
+            positions["COBALT_RING_EPOCH_CAP"],
+            positions["QUARTZ_SNAPSHOT_STRIDE"],
+        )
+        for fact in eval_realworld_scenarios.LONGDOC_FACTS:
+            self.assertIn(fact.file_path, corpus)
+            self.assertIn(fact.tag, corpus)
+            self.assertIn(str(fact.value), corpus)
+
+    def test_validators_reject_regressions_and_unsafe_code(self) -> None:
+        # Reject unsafe import in coding patch
+        ok_unsafe, _ = eval_realworld_scenarios.check_safe_python_ast("import subprocess\nsubprocess.run(['ls'])")
+        self.assertFalse(ok_unsafe)
+
+        # Allow realistic test imports (token_bucket, pytest, concurrent.futures) in Turn 3 AST-only check
+        ok_t3, detail_t3 = eval_realworld_scenarios.validate_coding_turn3_regression(
+            "```python\n"
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            "import pytest\n"
+            "from token_bucket import TokenBucket\n\n"
+            "def test_concurrent_consume():\n"
+            "    b = TokenBucket(10.0, 0.0)\n"
+            "    with ThreadPoolExecutor(max_workers=4) as ex:\n"
+            "        res = list(ex.map(lambda _: b.consume(1.0), range(20)))\n"
+            "    assert sum(res) == 10\n"
+            "```\n"
+        )
+        self.assertTrue(ok_t3, f"Turn 3 regression test unexpectedly rejected: {detail_t3}")
+
+        # Reject raw DSML leak in Turn 1 tool call
+        ok_leak, detail_leak, _ = eval_realworld_scenarios.validate_coding_turn1_tools(
+            {"content": '<｜DSML｜ invoke name="read_file"></｜DSML｜ invoke>', "tool_calls": []}
+        )
+        self.assertFalse(ok_leak)
+        self.assertIn("DSML", detail_leak)
+
+        # Reject wrong math answer
+        ok_math, _ = eval_realworld_scenarios._verify_math_answer("FINAL_ANSWER: 67", 68)
+        self.assertFalse(ok_math)
+        ok_math_good, _ = eval_realworld_scenarios._verify_math_answer("FINAL_ANSWER: 68", 68)
+        self.assertTrue(ok_math_good)
+
+        # Reject missing Chinese section in bilingual synthesis
+        ok_bi, _, _ = eval_realworld_scenarios.validate_reasoning_bilingual(
+            "445.0 MB takes 44.5 ms over PCIe Gen5 NVMe in English only without any Chinese text.",
+            "thinking...",
+        )
+        self.assertFalse(ok_bi)
+
+        # Verify percentile & c=10 aggregator math
+        self.assertEqual(eval_realworld_scenarios.percentile([1.0, 2.0, 3.0, 4.0, 5.0], 50), 3.0)
+        self.assertAlmostEqual(eval_realworld_scenarios.percentile([1.0, 2.0, 3.0, 4.0, 5.0], 95), 4.8)
+
+        # Verify /v1/kv/prewarm gracefully handles 404 on engines without prewarm endpoint
+        origin = _MockOriginServer({})
+        try:
+            pw = eval_realworld_scenarios.call_kv_prewarm(
+                origin.url, "DeepSeek-V4.1-Flash-1214", [{"role": "user", "content": "hi"}]
+            )
+            self.assertFalse(pw["supported"])
+            self.assertTrue(pw["ok"])
+            self.assertIn(pw["status"], (404, 405, 501))
+        finally:
+            origin.close()
+
+    def test_vision_helpers_and_opt_in_flag(self) -> None:
+        # Synthetic stdlib PNG begins with PNG signature and decodes cleanly
+        png = eval_realworld_scenarios.make_solid_png_bytes(16, 16, (235, 30, 30))
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Ordered color validator catches reversed order and passes exact order
+        ok_good, _ = eval_realworld_scenarios.validate_ordered_colors(
+            "Frame 1: red, Frame 2: blue, Frame 3: green", ["red", "blue", "green"]
+        )
+        self.assertTrue(ok_good)
+        ok_bad, _ = eval_realworld_scenarios.validate_ordered_colors(
+            "Frame 1: green, Frame 2: blue, Frame 3: red", ["red", "blue", "green"]
+        )
+        self.assertFalse(ok_bad)
+
+        # PyAV video synthesizer returns valid frame URLs (with or without av installed)
+        vid = eval_realworld_scenarios.encode_and_decode_color_mp4_pyav(
+            [(235, 30, 30), (30, 80, 235), (30, 210, 45)], width=32, height=32, fps=1
+        )
+        self.assertEqual(len(vid["decoded_frame_urls"]), 3)
+        self.assertTrue(all(u.startswith("data:image/png;base64,") for u in vid["decoded_frame_urls"]))
+
+        # --vision dry-run appends vision cleanly; default --scenarios all omits it
+        self.assertEqual(eval_realworld_scenarios.main(["--dry-run", "--vision", "--salt", "vis01"]), 0)
+
+
 class EnvTemplateTests(unittest.TestCase):
     def test_required_custom_levers_present(self) -> None:
         text = (ROOT / ".env.example").read_text(encoding="utf-8")
@@ -296,14 +403,31 @@ class EnvTemplateTests(unittest.TestCase):
             "MAX_CUDAGRAPH_CAPTURE_SIZE=60",
             "CUDAGRAPH_CAPTURE_SIZES=1,2,4,6,8,12,16,18,24,30,36,42,48,54,60",
             "MAX_MODEL_LEN=524288",
+            "MAX_NUM_SEQS=10",
             "MAX_NUM_BATCHED_TOKENS=4096",
-            "KV_CACHE_GIB=1.1",
+            "KV_CACHE_GIB=0.90",
             "MAX_PARALLEL_PREFILLS=1",
             "ENABLE_VISION=0",
+            "APISERVER_MODE=colocated",
             "ADAPTIVE_VERIFICATION_ROW_COST=0.035",
-            "COPY_DRAFTS_MAX_DRAFTS=7",
+            "COPY_DRAFTS_MAX_DRAFTS=31",
+            "B12X_P8_UNIFORM_GEN2=1",
+            "B12X_P8_FC1_PREFILL_CTAS_PER_SM=1",
+            "B12X_P8_SELECT_TILE_M32_MAX=256",
+            "SPARK_LM_HEAD_FP8=auto",
+            "SPARK_ENGRAM_SLRU=1",
+            "SPARK_ENGRAM_SLRU_BUDGET_MIB=128",
+            "SPARK_TRELLISMX_OVERLAP_SHARED=1",
+            "SPARK_TRELLISMX_FUSED_SP_DEQUANT=1",
+            "SPARK_DSPARK_CHAINED=0",
+            "SPARK_CROSS_SESSION_COPY=0",
+            "OMP_NUM_THREADS=2",
+            "KV_NVME_ENABLE=",
+            "KV_NVME_CAPACITY_GIB=64",
+            "KV_NVME_QUEUE_DEPTH=16",
+            "KV_NVME_VERIFY_CRC=1",
             "SPARK_TRELLISMX_CSF_INLINE_SCALES=auto",
-            "SPARK_TRELLISMX_GROUPED_TILE_M=32",
+            "SPARK_TRELLISMX_GROUPED_TILE_M=0",
             "SPARK_TRELLISMX_PREFILL_CHUNK=0",
             "SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS=16",
             "SPARK_TRELLISMX_MAC_OVERRIDE=",

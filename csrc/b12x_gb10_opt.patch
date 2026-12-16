@@ -1,0 +1,244 @@
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/kernels/policy_m32_fc1.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/kernels/policy_m32_fc1.py
+@@ -101,8 +101,11 @@
+         max_active_clusters: cutlass.Int32,
+         stream: cuda.CUstream,
+     ):
+-        """FC1-only 376-CTA grid for the 188-SM target; other phase grids are unchanged."""
++        """Scale persistent M32 FC1 grid to 2 CTAs/SM (max_active_clusters * 2)."""
+ 
++        sm_budget = max_active_clusters
++        if sm_budget < Int32(1):
++            sm_budget = Int32(1)
+         self.kernel(
+             cute.recast_tensor(packed_a_storage, cutlass.Uint32),
+             scale_storage,
+@@ -124,7 +127,7 @@
+             intermediate_tiles,
+             packed_w13_tiles,
+         ).launch(
+-            grid=(1, 1, 376),
++            grid=(1, 1, sm_budget * Int32(2)),
+             block=[self.threads_per_cta, 1, 1],
+             min_blocks_per_mp=2,
+             preferred_smem_carveout=100,
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/kernels/policy_m32_fc2.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/kernels/policy_m32_fc2.py
+@@ -104,8 +104,11 @@
+         max_active_clusters: cutlass.Int32,
+         stream: cuda.CUstream,
+     ):
+-        """Extend the 16-argument parent launch ABI with scale_component."""
++        """Extend the 16-argument parent launch ABI with scale_component; scale grid to 2 CTAs/SM."""
+ 
++        sm_budget = max_active_clusters
++        if sm_budget < Int32(1):
++            sm_budget = Int32(1)
+         self.kernel(
+             intermediate_u32,
+             down_rp,
+@@ -125,7 +128,7 @@
+             intermediate_tiles,
+             packed_output_tiles,
+         ).launch(
+-            grid=(1, 1, 376),
++            grid=(1, 1, sm_budget * Int32(2)),
+             block=[self.threads_per_cta, 1, 1],
+             min_blocks_per_mp=2,
+             preferred_smem_carveout=100,
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/kernels/route_hoist_dynamic.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/kernels/route_hoist_dynamic.py
+@@ -62,7 +62,10 @@
+     _w4a8_trellis_permute_k32,
+ )
+ 
+-from b12x.moe._shared.p8.plan import supports_grouped_m16_1plane
++from b12x.moe._shared.p8.plan import (
++    supports_grouped_m16_1plane,
++    uniform_rate_uses_gen2_kernels,
++)
+ from b12x.moe._shared.p8.kernels.w4a8_phase1 import (
+     P8W4A8MaterializedPhase1Kernel,
+ )
+@@ -1759,7 +1762,10 @@
+         )
+ 
+         self.trellis_rate_set = normalize_rate_set(trellis_rate_set)
+-        self.p8_per_expert_rates = len(self.trellis_rate_set) > 1
++        self.p8_per_expert_rates = (
++            len(self.trellis_rate_set) > 1
++            or uniform_rate_uses_gen2_kernels(self.trellis_rate_set)
++        )
+         if self.p8_per_expert_rates and "k5" in self.trellis_rate_set:
+             raise ValueError(
+                 "P8 per-expert rates support only K2, p25, K3, and K4 "
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/kernels/route_hoist_prefill.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/kernels/route_hoist_prefill.py
+@@ -927,6 +927,11 @@
+         self.shared_bytes = self.coop_shared_bytes
+         self.shared_words = (self.shared_bytes + 3) // 4
+         self.trellis_lut_offset = self.shared_bytes
++        from b12x.moe._shared.p8.plan import fc1_prefill_ctas_per_sm
++
++        self.gb10_fc1_ctas_per_sm = (
++            fc1_prefill_ctas_per_sm() if self.shared_bytes <= 49152 else 1
++        )
+         self.mixed_partition_kernel = None
+         self.cold_m16_kernel = None
+         if self.per_expert_rates and not getattr(self, "p8_down_remainder", False):
+@@ -5141,7 +5146,7 @@
+             if grid_z < sm_budget:
+                 grid_z = sm_budget
+         else:
+-            grid_z = sm_budget
++            grid_z = sm_budget * Int32(self.gb10_fc1_ctas_per_sm)
+ 
+         if cutlass.const_expr(
+             self.mixed_partition_kernel is not None and self.cold_m16_kernel is not None
+@@ -5208,7 +5213,8 @@
+             ).launch(
+                 grid=(1, 1, grid_z),
+                 block=[self.coop_threads, 1, 1],
+-                min_blocks_per_mp=1,
++                min_blocks_per_mp=int(self.gb10_fc1_ctas_per_sm),
++                preferred_smem_carveout=100,
+                 use_pdl=bool(getattr(self, "p8_use_pdl", False)),
+                 stream=stream,
+             )
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/p8_native_kernel.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/p8_native_kernel.py
+@@ -36,7 +36,9 @@
+     p8_capacity_scratch_nbytes,
+     p8_scratch_layout_for,
+     select_arm as _select_arm,
++    fc1_prefill_ctas_per_sm as _fc1_prefill_ctas_per_sm,
+     supports_grouped_m16_1plane,
++    uniform_rate_uses_gen2_kernels as _uniform_rate_uses_gen2_kernels,
+     use_fp16_route_output as _use_fp16_route_output,
+ )
+ from .rates import (
+@@ -437,6 +439,8 @@
+             ("fc1_route_hoist", 1),
+             ("tile_m", tile_m),
+             ("rate_set", ",".join(spec.rate_set)),
++            ("gb10_uniform_gen2", int(_uniform_rate_uses_gen2_kernels(spec.rate_set))),
++            ("gb10_fc1_ctas", int(_fc1_prefill_ctas_per_sm())),
+             ("expert_rate_tables", 4),
+             ("npk_k5_funnel", int(small_m and spec.rate_set == ("k5",))),
+             ("fc2_carveout100_grid564", int(small_m)),
+@@ -1515,12 +1519,15 @@
+         tile_m: int,
+     ) -> tuple[bool, bool, bool]:
+         """Return ``(is_rp2, is_m16_1plane, is_m64_prefill)`` for an arm."""
++        gen2_rates = bool(
++            self.per_expert_rates or _uniform_rate_uses_gen2_kernels(self.rate_set)
++        )
+         is_rp2 = bool(
+             small_m
+             and self.full_coupled
+             and self.p8_input_rowpack
+             and self.fc1_broadcast_a
+-            and self.per_expert_rates
++            and gen2_rates
+             and tile_m == 16
+         )
+         is_m16_1plane = bool(
+@@ -1531,7 +1538,7 @@
+                 full_coupled=self.full_coupled,
+                 deterministic_output=self.deterministic_output,
+                 p8_down_remainder=self.p8_down_remainder,
+-                per_expert_rates=self.per_expert_rates,
++                per_expert_rates=gen2_rates,
+                 intermediate=self.intermediate,
+             )
+         )
+@@ -1540,7 +1547,7 @@
+             and materialized
+             and tile_m == 64
+             and self.full_coupled
+-            and self.per_expert_rates
++            and gen2_rates
+             and self.deterministic_output
+             and not self.p8_down_remainder
+             and self.compact_input_storage
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/plan.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/plan.py
+@@ -9,6 +9,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from dataclasses import dataclass, replace
+ 
+ from .launch import P8LaunchConfig, default_rp2_stride
+@@ -32,8 +33,27 @@
+ ]
+ 
+ P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE = 256
++_UNIFORM_GEN2_RATE_SETS = (("k3",), ("k4",), ("p25",))
+ 
+ 
++def uniform_rate_uses_gen2_kernels(rate_set: tuple[str, ...] | None) -> bool:
++    """Whether uniform K3/K4/p25 sidecars enable b12x Gen-2 grouped-RP2 / M16-1plane / mixed-partition kernels."""
++    if not rate_set or len(rate_set) > 1:
++        return False
++    if os.environ.get("B12X_P8_UNIFORM_GEN2", "1").strip().lower() in ("0", "false", "no", "off"):
++        return False
++    return tuple(rate_set) in _UNIFORM_GEN2_RATE_SETS
++
++
++def fc1_prefill_ctas_per_sm() -> int:
++    raw = os.environ.get("B12X_P8_FC1_PREFILL_CTAS_PER_SM", "1").strip()
++    try:
++        v = int(raw)
++        return 2 if v >= 2 else 1
++    except ValueError:
++        return 1
++
++
+ @dataclass(frozen=True, kw_only=True)
+ class P8ProgramSpec:
+     """Every runtime setting that selects or specializes the launched programs.
+@@ -308,11 +328,12 @@
+ def grouped_m32_uses_m16_1plane(spec: P8ProgramSpec) -> bool:
+     """Whether grouped M32 routes through the CSF- and multi-alphabet-capable M16 1-plane path."""
+ 
++    rset = getattr(spec, "rate_set", ()) or ()
+     return supports_grouped_m16_1plane(
+         full_coupled=bool(getattr(spec, "full_coupled", False)),
+         deterministic_output=bool(getattr(spec, "deterministic_output", False)),
+         p8_down_remainder=bool(getattr(spec, "p8_down_remainder", False)),
+-        per_expert_rates=len(getattr(spec, "rate_set", ()) or ()) > 1,
++        per_expert_rates=(len(rset) > 1 or uniform_rate_uses_gen2_kernels(rset)),
+         intermediate=int(getattr(spec, "intermediate", 0)),
+     )
+ 
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/tile_policy.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/tile_policy.py
+@@ -10,12 +10,25 @@
+ """
+ 
+ 
++import os as _os
++
++
++def _select_tile_m32_max() -> int:
++    raw = _os.environ.get("B12X_P8_SELECT_TILE_M32_MAX", "256").strip()
++    try:
++        v = int(raw)
++        return v if v >= 16 else 256
++    except ValueError:
++        return 256
++
++
+ def select_tile(expected_m):
+     """The serving tile M of a launch of ``expected_m`` rows."""
+ 
+     if type(expected_m) is not int or expected_m < 1:
+         raise ValueError("expected_m must be a positive integer")
+-    return (16 if expected_m <= 1 else 32 if expected_m <= 256 else 64, 128)
++    m32_max = _select_tile_m32_max()
++    return (16 if expected_m <= 1 else 32 if expected_m <= m32_max else 64, 128)
+ 
+ 
+ def direct_grid_capacity(m: int, default: int = 64) -> int:

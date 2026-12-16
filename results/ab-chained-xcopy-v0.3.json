@@ -1,0 +1,103 @@
+{
+  "parity_checks": [
+    {
+      "name": "parity_json_schema",
+      "bit_exact_vs_k5": true,
+      "sha256_k5": "9f5cb11fde1e",
+      "sha256_chained": "9f5cb11fde1e",
+      "dec_tps_k5": 99.05,
+      "dec_tps_chained": 84.52,
+      "delta_pct": -14.67,
+      "tok_per_step": 5.23,
+      "pos5_to_9_accepted": 0,
+      "pos_breakdown_0_11": [
+        21,
+        21,
+        19,
+        18,
+        14,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "parity_python_algo",
+      "bit_exact_vs_k5": true,
+      "sha256_k5": "c773c96aa01e",
+      "sha256_chained": "c773c96aa01e",
+      "dec_tps_k5": 81.86,
+      "dec_tps_chained": 75.86,
+      "delta_pct": -7.33,
+      "tok_per_step": 3.81,
+      "pos5_to_9_accepted": 0,
+      "pos_breakdown_0_11": [
+        60,
+        50,
+        34,
+        25,
+        19,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "parity_math_derivation",
+      "bit_exact_vs_k5": true,
+      "sha256_k5": "bcf7f9f26439",
+      "sha256_chained": "bcf7f9f26439",
+      "dec_tps_k5": 83.8,
+      "dec_tps_chained": 72.35,
+      "delta_pct": -13.66,
+      "tok_per_step": 4.19,
+      "pos5_to_9_accepted": 0,
+      "pos_breakdown_0_11": [
+        56,
+        49,
+        36,
+        29,
+        28,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  ],
+  "cross_session_test": {
+    "dec_tps": 70.82,
+    "tok_per_step": 3.89,
+    "pos5_to_15_accepted": 0,
+    "pos_breakdown_0_15": [
+      55,
+      46,
+      38,
+      29,
+      23,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "all_bit_exact": true
+}

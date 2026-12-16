@@ -1,0 +1,25 @@
+{
+  "timestamp_utc": "2026-12-16T03:36:15Z",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "base_url": "http://127.0.0.1:8001/v1",
+  "passed": 2,
+  "total": 2,
+  "results": [
+    {
+      "gate": "multimodal_tool_blocks",
+      "case": "tool_role_image_block",
+      "passed": true,
+      "detail": "tool_content_blocks image response='Red'",
+      "latency_s": 0.365,
+      "metrics": null
+    },
+    {
+      "gate": "multimodal_tool_blocks",
+      "case": "raw_image_tag_in_tool_guard",
+      "passed": true,
+      "detail": "chat_template rejected raw <\uff5cdeepseek_image\uff5c> in tool_result with HTTP 400 (Gotcha #3 expected)",
+      "latency_s": 0.0,
+      "metrics": null
+    }
+  ]
+}

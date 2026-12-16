@@ -10,13 +10,14 @@
 #  + `sparknet v0.6.0` (dual-rail 200GbE RoCEv2) + `-1214` encoding patch.
 #
 #  Profiles (`PROFILE=` in .env or inline):
-#    * ram-3.04bpw (DEFAULT — Primary):
+#    * ram-3.04bpw (DEFAULT — Primary, v0.3.0 + 43L Real-Hessian LDLQ):
 #        Uniform 40L TrellisMX K=3 (procedural-npk E4M3, 96.15 GiB/rank, 0.0000003%
-#        CSF exc) + 100% Native Dense/Attn/Indexer/Shared/Head + FULL 3L 5-token
-#        resident DSpark (mtp.0..2 TrellisMX K=3 via --include-mtp saves +0.96 GiB/n,
-#        ZERO output quality loss). Fits safely inside `--memory 112g --memory-swap 112g`
-#        with 1.2 GiB KV (~1.24M tokens), FULL_DECODE_ONLY sparse CUDA graphs
-#        (1,2,4,6,8,12,16,24,32,48,64), and 4.5-5.3 GiB Head UMA headroom.
+#        CSF exc) + 100% Native Dense/Attn/Indexer/Shared/Head (online MXFP8 lm_head
+#        freeing 315 MiB/rank) + FULL 3L 5-token resident DSpark (mtp.0..2 LDLQ
+#        saves +0.94 GiB/n, lossless verify) + b12x P8 Gen-2 + Sparse CopyDrafter=31
+#        + Persistent NVMe 500K KV (/v1/kv/prewarm) + Engram SLRU L1 cache.
+#        Tuned for c <= 10 + 512K context (MAX_NUM_SEQS=10, KV_CACHE_GIB=0.90 =
+#        681,790 RAM KV tok + 64 GiB NVMe ring) inside --memory 112g + memguard.
 #    * ram-3.14bpw (Max-SQNR Hybrid RAM-Resident):
 #        36L TrellisMX K=3 + 4L Native MXFP4 (L0,1,20,39) + 100% Native Dense/Attn
 #        (+1.60 dB SQNR over 1017 EXL3 2.9 bpw). Defaults DSPARK_MODE=off to stay
@@ -25,6 +26,10 @@
 #    * native-4.25bpw (Zero-Quantization Archival):
 #        100% raw native OCP MXFP4 + DS41EPK2 Mode-2 2-bit E8M0 LUT (-6.01 GiB/n)
 #        + io_uring O_DIRECT Two-Wave Split-MoE + PIECEWISE breakable graphs.
+#
+#  Opt-in Vision + PyAV Video (`ENABLE_VISION=1`, 524K context):
+#    ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 \
+#      SPARK_ENGRAM_SLRU=0 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve
 #
 #  GB10 / SM121 HARD SAFETY INVARIANTS (enforced by doctor & CI):
 #    * NEVER pass `--load-format dummy` (upcasts weights -> hard-freezes GB10)
@@ -60,9 +65,10 @@
 #    ./start.sh status          # container, API, UMA, clock, and GPU status on both nodes
 #    ./start.sh logs [head|worker] [N]
 #    ./start.sh smoke           # greedy + reasoning + token-0 guard smoke test against API
-#    ./start.sh bench [args...] # run scripts/benchmark_1214.py (11 baseline + c64/c128 + APC)
-#    ./start.sh eval  [args...] # run evals/eval_1214.py (determinism, NIAH, Gotcha #2/#3, DSML)
-#    DRY_RUN=1 ./start.sh <cmd> # validate config & print planned commands without touching hosts
+#    ./start.sh bench [args...]     # run scripts/benchmark_1214.py (baseline + c<=10 + APC)
+#    ./start.sh eval  [args...]     # run evals/eval_1214.py (determinism, NIAH, Gotcha #2/#3, DSML)
+#    ./start.sh realworld [args...] # run scripts/eval_realworld_scenarios.py (4 core + --vision)
+#    DRY_RUN=1 ./start.sh <cmd>     # validate config & print planned commands without touching hosts
 #
 #  Drop-in 1017 Gateway Compatibility (:8089 -> 127.0.0.1:8001):
 #    Serves all 6 aliases via SERVED_MODEL_ALIASES by default on PORT=8001.
@@ -119,25 +125,27 @@ CG_SIZES_SET=0
 case "${PROFILE}" in
   ram-3.04bpw)
     [[ "${NATIVE_MXFP4_LAYERS_SET}" == "0" ]] && NATIVE_MXFP4_LAYERS=""
-    [[ "${KV_CACHE_GIB_SET}" == "0" ]] && KV_CACHE_GIB="1.1"
+    [[ "${KV_CACHE_GIB_SET}" == "0" ]] && KV_CACHE_GIB="0.90"
     DSPARK_MODE="${DSPARK_MODE:-adaptive}"
     QUANTIZE_INCLUDE_MTP="${QUANTIZE_INCLUDE_MTP:-1}"
     VLLM_DS41_EXPERT_SLOTS="${VLLM_DS41_EXPERT_SLOTS:-0}"
     VLLM_USE_BREAKABLE_CUDAGRAPH="${VLLM_USE_BREAKABLE_CUDAGRAPH:-0}"
     CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-FULL_DECODE_ONLY}"
     GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
-    MAX_NUM_SEQS="${MAX_NUM_SEQS:-32}"
+    MAX_NUM_SEQS="${MAX_NUM_SEQS:-10}"
+    KV_NVME_ENABLE="${KV_NVME_ENABLE:-1}"
     ;;
   ram-3.14bpw)
     [[ "${NATIVE_MXFP4_LAYERS_SET}" == "0" ]] && NATIVE_MXFP4_LAYERS="0,1,20,39"
-    [[ "${KV_CACHE_GIB_SET}" == "0" ]] && KV_CACHE_GIB="1.1"
+    [[ "${KV_CACHE_GIB_SET}" == "0" ]] && KV_CACHE_GIB="0.90"
     DSPARK_MODE="${DSPARK_MODE:-off}"
     QUANTIZE_INCLUDE_MTP="${QUANTIZE_INCLUDE_MTP:-0}"
     VLLM_DS41_EXPERT_SLOTS="${VLLM_DS41_EXPERT_SLOTS:-0}"
     VLLM_USE_BREAKABLE_CUDAGRAPH="${VLLM_USE_BREAKABLE_CUDAGRAPH:-0}"
     CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-FULL_DECODE_ONLY}"
     GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
-    MAX_NUM_SEQS="${MAX_NUM_SEQS:-32}"
+    MAX_NUM_SEQS="${MAX_NUM_SEQS:-10}"
+    KV_NVME_ENABLE="${KV_NVME_ENABLE:-1}"
     ;;
   native-4.25bpw)
     [[ "${NATIVE_MXFP4_LAYERS_SET}" == "0" ]] && NATIVE_MXFP4_LAYERS="all"
@@ -149,6 +157,7 @@ case "${PROFILE}" in
     CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-PIECEWISE}"
     GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.84}"
     MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+    KV_NVME_ENABLE="${KV_NVME_ENABLE:-0}"
     ;;
   *)
     printf '[ERROR] PROFILE must be ram-3.04bpw | ram-3.14bpw | native-4.25bpw (got %s)\n' "${PROFILE}" >&2
@@ -232,6 +241,8 @@ MEMGUARD_POLL_SEC="${MEMGUARD_POLL_SEC:-0.25}"
 HOST_BIND="${HOST_BIND:-0.0.0.0}"
 PORT="${PORT:-8001}"
 DIST_PORT="${DIST_PORT:-26400}"
+APISERVER_MODE="${APISERVER_MODE:-colocated}"
+DP_RPC_PORT="${DP_RPC_PORT:-13345}"
 API_KEY="${API_KEY:-}"
 
 MODEL_ID="${MODEL_ID:-deepseek-ai/DeepSeek-V4.1-Flash-1214}"
@@ -283,15 +294,33 @@ VLLM_DS41_PACKED_BF16_LM_HEAD="${VLLM_DS41_PACKED_BF16_LM_HEAD:-0}"
 SPARK_DS41F_ENGRAM_PACKED_DIR="${SPARK_DS41F_ENGRAM_PACKED_DIR-}"
 VLLM_CUDA_PREALLOC_POOL_MIB="${VLLM_CUDA_PREALLOC_POOL_MIB:-0}"
 ADAPTIVE_VERIFICATION_ROW_COST="${ADAPTIVE_VERIFICATION_ROW_COST:-0.035}"
-COPY_DRAFTS_MAX_DRAFTS="${COPY_DRAFTS_MAX_DRAFTS:-7}"
+COPY_DRAFTS_MAX_DRAFTS="${COPY_DRAFTS_MAX_DRAFTS:-31}"
 
-# GB10 (48 SMs, 24 MiB L2, E=384, topk=6) b12x TrellisMX P8 tuning knobs (#60 / #63 / #95)
+# v0.3.0 GB10 (48 SMs, 24 MiB L2, E=384, topk=6) b12x P8 Gen-2 & Engine Accelerations
+B12X_P8_UNIFORM_GEN2="${B12X_P8_UNIFORM_GEN2:-1}"
+B12X_P8_FC1_PREFILL_CTAS_PER_SM="${B12X_P8_FC1_PREFILL_CTAS_PER_SM:-1}"
+B12X_P8_SELECT_TILE_M32_MAX="${B12X_P8_SELECT_TILE_M32_MAX:-256}"
 SPARK_TRELLISMX_CSF_INLINE_SCALES="${SPARK_TRELLISMX_CSF_INLINE_SCALES:-auto}"
-SPARK_TRELLISMX_GROUPED_TILE_M="${SPARK_TRELLISMX_GROUPED_TILE_M:-32}"
+SPARK_TRELLISMX_GROUPED_TILE_M="${SPARK_TRELLISMX_GROUPED_TILE_M:-0}"
 SPARK_TRELLISMX_PREFILL_CHUNK="${SPARK_TRELLISMX_PREFILL_CHUNK:-0}"
 SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS="${SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS:-16}"
 SPARK_TRELLISMX_MAC_OVERRIDE="${SPARK_TRELLISMX_MAC_OVERRIDE:-}"
 SPARK_TRELLISMX_MTP="${SPARK_TRELLISMX_MTP:-auto}"
+SPARK_TRELLISMX_OVERLAP_SHARED="${SPARK_TRELLISMX_OVERLAP_SHARED:-1}"
+SPARK_TRELLISMX_FUSED_SP_DEQUANT="${SPARK_TRELLISMX_FUSED_SP_DEQUANT:-1}"
+SPARK_LM_HEAD_FP8="${SPARK_LM_HEAD_FP8:-auto}"
+SPARK_ENGRAM_SLRU="${SPARK_ENGRAM_SLRU:-1}"
+SPARK_ENGRAM_SLRU_BUDGET_MIB="${SPARK_ENGRAM_SLRU_BUDGET_MIB:-128}"
+SPARK_DSPARK_CHAINED="${SPARK_DSPARK_CHAINED:-0}"
+SPARK_CROSS_SESSION_COPY="${SPARK_CROSS_SESSION_COPY:-0}"
+OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+
+# Persistent NVMe 500K KV Ring Store (csrc/kv_nvme_store + /v1/kv/prewarm)
+KV_NVME_DIR="${KV_NVME_DIR:-${HOME}/.cache/deepseek-v41-1214/kv-nvme}"
+WORKER_KV_NVME_DIR="${WORKER_KV_NVME_DIR:-}"
+KV_NVME_CAPACITY_GIB="${KV_NVME_CAPACITY_GIB:-64}"
+KV_NVME_QUEUE_DEPTH="${KV_NVME_QUEUE_DEPTH:-16}"
+KV_NVME_VERIFY_CRC="${KV_NVME_VERIFY_CRC:-1}"
 
 ENC_PIN_RATIO="${ENC_PIN_RATIO:-1.0}"
 ENABLE_E8M0_LUT2="${ENABLE_E8M0_LUT2:-1}"
@@ -497,6 +526,18 @@ validate_config() {
     error "VLLM_DS41_PACKED_BF16_LM_HEAD=1 triggers CUDA_ERROR_ILLEGAL_ADDRESS under DSpark + sink rejection (#127); keep 0"
     exit 1
   fi
+  if [[ "${B12X_P8_FC1_PREFILL_CTAS_PER_SM}" != "1" ]]; then
+    error "B12X_P8_FC1_PREFILL_CTAS_PER_SM must stay 1 on GB10 48-SM (2 register-spills M=4096 prefill 16.85 -> 98.75 ms; got '${B12X_P8_FC1_PREFILL_CTAS_PER_SM}')"
+    exit 1
+  fi
+  case "${APISERVER_MODE}" in
+    colocated|offnode) ;;
+    *) error "APISERVER_MODE must be colocated | offnode (got '${APISERVER_MODE}')"; exit 1 ;;
+  esac
+  case "${SPARK_LM_HEAD_FP8}" in
+    auto|mxfp8|scaled_mm|0|off|false) ;;
+    *) error "SPARK_LM_HEAD_FP8 must be auto|mxfp8|scaled_mm|0 (got '${SPARK_LM_HEAD_FP8}')"; exit 1 ;;
+  esac
 
   # 3. Validate numeric engine levers & GB10 hard container memory cap
   python3 - \
@@ -580,7 +621,7 @@ PY
     warn "TRANSPORT_MODE=tcp-ring disables RoCE AllReduce (overriding VLLM_ENABLE_ROCE_ALLREDUCE=1 -> 0)"
   fi
 
-  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE; do
+  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_ENGRAM_SLRU SPARK_DSPARK_CHAINED SPARK_CROSS_SESSION_COPY KV_NVME_ENABLE KV_NVME_VERIFY_CRC; do
     local val="${!flag_name}"
     case "${val}" in
       0|1) ;;
@@ -606,11 +647,19 @@ PY
   python3 - \
     "${SPARK_TRELLISMX_PREFILL_CHUNK}" \
     "${SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS}" \
-    "${SPARK_TRELLISMX_MAC_OVERRIDE:-48}" <<'PY'
+    "${SPARK_TRELLISMX_MAC_OVERRIDE:-48}" \
+    "${SPARK_ENGRAM_SLRU_BUDGET_MIB}" \
+    "${KV_NVME_CAPACITY_GIB}" \
+    "${KV_NVME_QUEUE_DEPTH}" \
+    "${OMP_NUM_THREADS}" <<'PY'
 import sys
 pf_chunk = int(sys.argv[1])
 rp2_max = int(sys.argv[2])
 mac_ov = int(sys.argv[3])
+slru_mib = int(sys.argv[4])
+kv_cap_gib = int(sys.argv[5])
+kv_qd = int(sys.argv[6])
+omp_threads = int(sys.argv[7])
 assert 0 <= pf_chunk <= 8192 and (pf_chunk == 0 or pf_chunk % 64 == 0), (
     f"SPARK_TRELLISMX_PREFILL_CHUNK must be 0 or a multiple of 64 (<=8192), got {pf_chunk}"
 )
@@ -618,6 +667,10 @@ assert 0 <= rp2_max <= 192, (
     f"SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS must be in 0..192, got {rp2_max}"
 )
 assert 1 <= mac_ov <= 512, f"SPARK_TRELLISMX_MAC_OVERRIDE out of bounds: {mac_ov}"
+assert 0 <= slru_mib <= 2048, f"SPARK_ENGRAM_SLRU_BUDGET_MIB must be in 0..2048, got {slru_mib}"
+assert 4 <= kv_cap_gib <= 2048, f"KV_NVME_CAPACITY_GIB must be in 4..2048, got {kv_cap_gib}"
+assert 1 <= kv_qd <= 128, f"KV_NVME_QUEUE_DEPTH must be in 1..128, got {kv_qd}"
+assert 1 <= omp_threads <= 32, f"OMP_NUM_THREADS must be in 1..32, got {omp_threads}"
 PY
 
   case "${DSPARK_MODE}" in
@@ -990,6 +1043,17 @@ build_vllm_args() {
     )
   fi
 
+  if [[ "${KV_NVME_ENABLE}" == "1" ]]; then
+    local kv_cap_bytes kv_crc_bool
+    kv_cap_bytes="$(python3 -c 'import sys; print(int(sys.argv[1]) * (1024 ** 3))' "${KV_NVME_CAPACITY_GIB}")"
+    kv_crc_bool="true"
+    [[ "${KV_NVME_VERIFY_CRC}" == "0" ]] && kv_crc_bool="false"
+    VLLM_ARGS+=(
+      --kv-transfer-config
+      "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"SparkNVMeOffloadingSpec\",\"spec_module_path\":\"spark_ds41_trellismx.nvme_kv_connector\",\"ring_path\":\"/var/cache/deepseek-kv/kv_ring.bin\",\"capacity_bytes\":${kv_cap_bytes},\"blocks_per_chunk\":1,\"queue_depth\":${KV_NVME_QUEUE_DEPTH},\"direct\":true,\"verify_crc\":${kv_crc_bool},\"register_cuda\":true}}"
+    )
+  fi
+
   if [[ "${ENABLE_VISION}" == "0" ]]; then
     VLLM_ARGS+=(--language-model-only)
   fi
@@ -1103,8 +1167,18 @@ build_common_docker_env_args() {
     -e "MALLOC_ARENA_MAX=2"
     -e "MALLOC_MMAP_THRESHOLD_=1048576"
     -e "CUDA_DEVICE_MAX_CONNECTIONS=32"
-    -e "OMP_NUM_THREADS=8"
+    -e "OMP_NUM_THREADS=${OMP_NUM_THREADS}"
     -e "SAFETENSORS_FAST_GPU=1"
+    -e "B12X_P8_UNIFORM_GEN2=${B12X_P8_UNIFORM_GEN2}"
+    -e "B12X_P8_FC1_PREFILL_CTAS_PER_SM=${B12X_P8_FC1_PREFILL_CTAS_PER_SM}"
+    -e "B12X_P8_SELECT_TILE_M32_MAX=${B12X_P8_SELECT_TILE_M32_MAX}"
+    -e "SPARK_LM_HEAD_FP8=${SPARK_LM_HEAD_FP8}"
+    -e "SPARK_ENGRAM_SLRU=${SPARK_ENGRAM_SLRU}"
+    -e "SPARK_ENGRAM_SLRU_BUDGET_MIB=${SPARK_ENGRAM_SLRU_BUDGET_MIB}"
+    -e "SPARK_TRELLISMX_OVERLAP_SHARED=${SPARK_TRELLISMX_OVERLAP_SHARED}"
+    -e "SPARK_TRELLISMX_FUSED_SP_DEQUANT=${SPARK_TRELLISMX_FUSED_SP_DEQUANT}"
+    -e "SPARK_DSPARK_CHAINED=${SPARK_DSPARK_CHAINED}"
+    -e "SPARK_CROSS_SESSION_COPY=${SPARK_CROSS_SESSION_COPY}"
     -e "VLLM_DS41_EXPERT_SLOTS=${VLLM_DS41_EXPERT_SLOTS}"
     -e "VLLM_USE_BREAKABLE_CUDAGRAPH=${VLLM_USE_BREAKABLE_CUDAGRAPH}"
     -e "MAX_CUDAGRAPH_CAPTURE_SIZE=${MAX_CUDAGRAPH_CAPTURE_SIZE}"
@@ -1573,6 +1647,24 @@ launch() {
     fi
   fi
 
+  local head_kv_nvme_vol=() worker_kv_nvme_vol=()
+  local worker_kv_dir="${WORKER_KV_NVME_DIR:-${worker_cache_root}/kv-nvme}"
+  if [[ "${KV_NVME_ENABLE}" == "1" ]]; then
+    head_kv_nvme_vol=(-v "${KV_NVME_DIR}:/var/cache/deepseek-kv")
+    worker_kv_nvme_vol=(-v "${worker_kv_dir}:/var/cache/deepseek-kv")
+  fi
+
+  local head_apiserver_args=()
+  if [[ "${APISERVER_MODE}" == "offnode" ]]; then
+    head_apiserver_args=(
+      --headless
+      --data-parallel-size 1
+      --data-parallel-size-local 1
+      --data-parallel-address "${HEAD_CX7_IP}"
+      --data-parallel-rpc-port "${DP_RPC_PORT}"
+    )
+  fi
+
   local worker_docker_cmd=(
     run -d
     --name "${WORKER_CONTAINER}"
@@ -1588,6 +1680,7 @@ launch() {
     ${pin[@]+"${pin[@]}"}
     -v "${WORKER_MODEL_DIR}:/models/raw:ro"
     ${worker_profile_vols[@]+"${worker_profile_vols[@]}"}
+    ${worker_kv_nvme_vol[@]+"${worker_kv_nvme_vol[@]}"}
     -v "${worker_cache_root}/triton:/root/.triton"
     -v "${worker_cache_root}/flashinfer:/root/.cache/flashinfer"
     -v "${worker_cache_root}/jit:/cache/jit"
@@ -1622,6 +1715,7 @@ launch() {
     ${pin[@]+"${pin[@]}"}
     -v "${MODEL_DIR}:/models/raw:ro"
     ${head_profile_vols[@]+"${head_profile_vols[@]}"}
+    ${head_kv_nvme_vol[@]+"${head_kv_nvme_vol[@]}"}
     -v "${TRITON_CACHE_DIR}:/root/.triton"
     -v "${FLASHINFER_CACHE_DIR}:/root/.cache/flashinfer"
     -v "${JIT_CACHE_DIR}:/cache/jit"
@@ -1638,6 +1732,7 @@ launch() {
     "${IMAGE}"
     vllm serve /models/raw
     "${VLLM_ARGS[@]}"
+    ${head_apiserver_args[@]+"${head_apiserver_args[@]}"}
     --nnodes "${NNODES}" --node-rank 0 --master-addr "${HEAD_CX7_IP}" --master-port "${DIST_PORT}"
   )
 
@@ -1646,10 +1741,14 @@ launch() {
     printf '  docker'
     printf ' %q' "${worker_docker_cmd[@]}"
     printf '\n'
-    info "[DRY_RUN] Head (rank 0, API ${HOST_BIND}:${PORT}):"
+    info "[DRY_RUN] Head (rank 0, APISERVER_MODE=${APISERVER_MODE}, API ${HOST_BIND}:${PORT}):"
     printf '  docker'
     printf ' %q' "${head_docker_cmd[@]}"
     printf '\n'
+    if [[ "${APISERVER_MODE}" == "offnode" ]]; then
+      info "[DRY_RUN] Off-node CPU APIServer (run on 3rd host — 0 MiB GPU, frees +1.57 GiB UMA on head):"
+      info "  vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
+    fi
     if [[ "${MEMGUARD_ENABLE}" == "1" ]]; then
       info "[DRY_RUN] Host memguard watchdogs on head & ${WORKER_SSH}: SIGKILL container if MemAvailable < ${MEMGUARD_MIN_AVAIL_MIB} MiB (poll ${MEMGUARD_POLL_SEC}s)"
     fi
@@ -1660,6 +1759,10 @@ launch() {
   mkdir -p "${TRITON_CACHE_DIR}" "${FLASHINFER_CACHE_DIR}" \
     "${JIT_CACHE_DIR}/tilelang" "${JIT_CACHE_DIR}/cuda" "${JIT_CACHE_DIR}/vllm" "${JIT_CACHE_DIR}/xdg"
   wrun "mkdir -p '${worker_cache_root}/triton' '${worker_cache_root}/flashinfer' '${worker_cache_root}/jit/tilelang' '${worker_cache_root}/jit/cuda' '${worker_cache_root}/jit/vllm' '${worker_cache_root}/jit/xdg'"
+  if [[ "${KV_NVME_ENABLE}" == "1" ]]; then
+    mkdir -p "${KV_NVME_DIR}"
+    wrun "mkdir -p '${worker_kv_dir}'"
+  fi
 
   trap cleanup_followers EXIT
   : >"${LOG_FILE}"
@@ -1708,6 +1811,49 @@ launch() {
 }
 
 wait_ready() {
+  if [[ "${APISERVER_MODE}" == "offnode" ]]; then
+    if [[ "${DRY_RUN}" == "1" ]]; then
+      info "[DRY_RUN] would poll headless EngineCore DP RPC port ${HEAD_CX7_IP}:${DP_RPC_PORT} up to ${WAIT_TIMEOUT_MIN} min"
+      return 0
+    fi
+    header "Waiting for Headless EngineCore DP RPC (${HEAD_CX7_IP}:${DP_RPC_PORT})"
+    local deadline=$(( $(date +%s) + WAIT_TIMEOUT_MIN * 60 )) start elapsed heartbeat=0
+    start="$(date +%s)"
+    while :; do
+      if python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 2.0); s.close()' \
+           "${HEAD_CX7_IP}" "${DP_RPC_PORT}" >/dev/null 2>&1; then
+        ok "Headless EngineCore DP RPC listening on ${HEAD_CX7_IP}:${DP_RPC_PORT}"
+        info "Launch off-node CPU APIServer on your 3rd host (0 MiB GPU, frees +1.57 GiB UMA on head):"
+        info "  vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
+        return 0
+      fi
+      if ! docker ps --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
+        error "head container died — last log lines:"
+        tail -n 100 "${LOG_FILE}" || true
+        exit 1
+      fi
+      if (( heartbeat % 4 == 0 )); then
+        if ! worker_docker ps --format '{{.Names}}' | grep -qx "${WORKER_CONTAINER}"; then
+          error "worker container died — last log lines:"
+          wrun "tail -n 20 '${WORKER_MEMGUARD_LOG_FILE}' 2>/dev/null || true" || true
+          tail -n 100 "${WORKER_LOG_FILE}" || true
+          exit 1
+        fi
+      fi
+      if (( $(date +%s) > deadline )); then
+        error "timed out waiting for DP RPC ${HEAD_CX7_IP}:${DP_RPC_PORT} after ${WAIT_TIMEOUT_MIN} min"
+        tail -n 100 "${LOG_FILE}" || true
+        exit 1
+      fi
+      if (( heartbeat % 12 == 0 )); then
+        elapsed=$(( $(date +%s) - start ))
+        info "still booting headless EngineCore (${elapsed}s elapsed; logs: ${LOG_FILE} / ${WORKER_LOG_FILE})"
+      fi
+      heartbeat=$(( heartbeat + 1 ))
+      sleep 5
+    done
+  fi
+
   if [[ "${DRY_RUN}" == "1" ]]; then
     info "[DRY_RUN] would poll ${READY_URL} up to ${WAIT_TIMEOUT_MIN} min"
     return 0
@@ -1752,9 +1898,13 @@ cmd_serve() {
   if [[ "${DRY_RUN}" != "1" ]] && docker ps --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
     if worker_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${WORKER_CONTAINER}"; then
       ok "${HEAD_CONTAINER} + ${WORKER_CONTAINER} already running"
-      curl -fsS ${AUTH_CURL[@]+"${AUTH_CURL[@]}"} "${READY_URL}" >/dev/null 2>&1 \
-        && ok "API ready: ${READY_URL}" \
-        || info "API still booting — check ./start.sh logs"
+      if [[ "${APISERVER_MODE}" == "offnode" ]]; then
+        ok "Headless EngineCore mode active (DP RPC ${HEAD_CX7_IP}:${DP_RPC_PORT})"
+      else
+        curl -fsS ${AUTH_CURL[@]+"${AUTH_CURL[@]}"} "${READY_URL}" >/dev/null 2>&1 \
+          && ok "API ready: ${READY_URL}" \
+          || info "API still booting — check ./start.sh logs"
+      fi
       exit 0
     fi
     error "half-assembled pair: head running but worker missing — run './start.sh stop && ./start.sh serve'"
@@ -1908,6 +2058,22 @@ cmd_eval() {
     ${extra[@]+"${extra[@]}"}
 }
 
+cmd_realworld() {
+  local extra=("$@")
+  local base_url="http://127.0.0.1:${PORT}/v1"
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    info "[DRY_RUN] python3 ${SCRIPT_DIR}/scripts/eval_realworld_scenarios.py --base-url ${base_url} --model ${SERVED_MODEL_NAME} ${extra[*]+"${extra[*]}"}"
+    return 0
+  fi
+  local auth_args=()
+  [[ -n "${EFFECTIVE_API_KEY}" ]] && auth_args=(--api-key "${EFFECTIVE_API_KEY}")
+  exec python3 "${SCRIPT_DIR}/scripts/eval_realworld_scenarios.py" \
+    --base-url "${base_url}" \
+    --model "${SERVED_MODEL_NAME}" \
+    ${auth_args[@]+"${auth_args[@]}"} \
+    ${extra[@]+"${extra[@]}"}
+}
+
 # ---- CLI dispatch -----------------------------------------------------------
 ACTION="${1:-serve}"
 case "${ACTION}" in
@@ -1915,10 +2081,10 @@ case "${ACTION}" in
     sed -n '2,${/^#/!{/^$/!q;};p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
-  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval) ;;
+  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld) ;;
   *)
     error "unknown command: ${ACTION}"
-    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|--help]" >&2
+    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|--help]" >&2
     exit 1
     ;;
 esac
@@ -1926,15 +2092,16 @@ esac
 derive_effective_api_key
 
 case "${ACTION}" in
-  doctor)   preflight doctor ;;
-  download) cmd_download ;;
-  quantize) shift; cmd_quantize "$@" ;;
-  pack)     cmd_pack ;;
-  serve)    cmd_serve ;;
-  stop)     cmd_stop ;;
-  status)   cmd_status ;;
-  logs)     cmd_logs "${2:-head}" "${3:-120}" ;;
-  smoke)    cmd_smoke ;;
-  bench)    shift; cmd_bench "$@" ;;
-  eval)     shift; cmd_eval "$@" ;;
+  doctor)    preflight doctor ;;
+  download)  cmd_download ;;
+  quantize)  shift; cmd_quantize "$@" ;;
+  pack)      cmd_pack ;;
+  serve)     cmd_serve ;;
+  stop)      cmd_stop ;;
+  status)    cmd_status ;;
+  logs)      cmd_logs "${2:-head}" "${3:-120}" ;;
+  smoke)     cmd_smoke ;;
+  bench)     shift; cmd_bench "$@" ;;
+  eval)      shift; cmd_eval "$@" ;;
+  realworld) shift; cmd_realworld "$@" ;;
 esac

@@ -40,10 +40,13 @@ from typing import Any, Mapping
 
 import numpy as np
 
-try:
-    import torch
-except ImportError:  # Allow CPU-only --dry-run / CLI schedule checks without torch
+if os.environ.get("DS41_HESSIAN_LAZY_TORCH") == "1":
     torch = None  # type: ignore[assignment]
+else:
+    try:
+        import torch
+    except ImportError:  # Allow CPU-only --dry-run / CLI schedule checks without torch
+        torch = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Exact b12x TrellisMX constants (pinned to local-inference-lab/flashinfer)
@@ -517,6 +520,23 @@ class TrellisViterbiBackend:
 
         self.lib = lib
         self.grid_blocks = lib.trellismx_device_sm_count()
+        self.grid_blocks_k4 = self.grid_blocks * 2
+        self._has_k4_cuda = hasattr(lib, "trellismx_viterbi_k4_encode") and hasattr(
+            lib, "trellismx_viterbi_k4_decode"
+        )
+        if self._has_k4_cuda:
+            lib.trellismx_viterbi_k4_scratch_bytes.argtypes = [ctypes.c_int]
+            lib.trellismx_viterbi_k4_scratch_bytes.restype = ctypes.c_size_t
+            lib.trellismx_viterbi_k4_encode.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.trellismx_viterbi_k4_encode.restype = ctypes.c_int
+            lib.trellismx_viterbi_k4_decode.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.trellismx_viterbi_k4_decode.restype = ctypes.c_int
+
         self.lut_fp16_gpu = torch.empty((65536,), dtype=torch.int16, device=self.device)
         self.lut_e4m3_gpu = torch.empty((65536,), dtype=torch.uint8, device=self.device)
         stream_ptr = torch.cuda.current_stream(self.device).cuda_stream
@@ -528,11 +548,37 @@ class TrellisViterbiBackend:
         if rc != 0:
             raise RuntimeError(f"trellismx_init_npk_lut failed: cudaError={rc}")
         scratch_bytes = lib.trellismx_viterbi_k3_scratch_bytes(self.grid_blocks)
+        if self._has_k4_cuda:
+            scratch_bytes = max(scratch_bytes, lib.trellismx_viterbi_k4_scratch_bytes(self.grid_blocks_k4))
         self.scratch_gpu = torch.empty((scratch_bytes,), dtype=torch.uint8, device=self.device)
 
     @property
     def has_cuda_kernel(self) -> bool:
         return self.lib is not None
+
+    @property
+    def has_k4_cuda_kernel(self) -> bool:
+        return bool(self.lib is not None and getattr(self, "_has_k4_cuda", False))
+
+    def encode_tiles(
+        self,
+        tiles_pos_order: torch.Tensor,
+        *,
+        bits: int = 3,
+        return_recon: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if bits == 3:
+            return self.encode_tiles_k3(tiles_pos_order, return_recon=return_recon)
+        if bits == 4:
+            return self.encode_tiles_k4(tiles_pos_order, return_recon=return_recon)
+        raise ValueError(f"Unsupported TrellisMX Viterbi bits={bits} (supported: 3, 4)")
+
+    def decode_tiles(self, packed: torch.Tensor, *, bits: int = 3) -> torch.Tensor:
+        if bits == 3:
+            return self.decode_tiles_k3(packed)
+        if bits == 4:
+            return self.decode_tiles_k4(packed)
+        raise ValueError(f"Unsupported TrellisMX decode bits={bits} (supported: 3, 4)")
 
     def encode_tiles_k3(
         self,
@@ -644,6 +690,104 @@ class TrellisViterbiBackend:
         packed = pack_native_tiles(edges_out, 3)
         return packed, recon_out
 
+    def encode_tiles_k4(
+        self,
+        tiles_pos_order: torch.Tensor,
+        *,
+        return_recon: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Encode [N_tiles, 256] float32 targets -> [N_tiles, 64] int16 in exact b12x K=4 format."""
+        n_tiles = tiles_pos_order.shape[0]
+        if self.has_k4_cuda_kernel and tiles_pos_order.is_cuda:
+            inp = tiles_pos_order.to(torch.float32).contiguous()
+            packed = torch.empty((n_tiles, 64), dtype=torch.int16, device=self.device)
+            recon = torch.empty((n_tiles, 256), dtype=torch.float32, device=self.device) if return_recon else None
+            stream_ptr = torch.cuda.current_stream(self.device).cuda_stream
+            rc = self.lib.trellismx_viterbi_k4_encode(
+                ctypes.c_void_p(inp.data_ptr()),
+                ctypes.c_void_p(self.lut_fp16_gpu.data_ptr()),
+                ctypes.c_void_p(self.scratch_gpu.data_ptr()),
+                ctypes.c_void_p(packed.data_ptr()),
+                ctypes.c_void_p(recon.data_ptr() if recon is not None else 0),
+                ctypes.c_int(n_tiles),
+                ctypes.c_int(self.grid_blocks_k4),
+                ctypes.c_int(self.warmup_steps),
+                ctypes.c_void_p(stream_ptr),
+            )
+            if rc != 0:
+                raise RuntimeError(f"trellismx_viterbi_k4_encode failed: cudaError={rc}")
+            return packed, recon
+        return self._encode_tiles_k4_torch_fallback(tiles_pos_order, return_recon=return_recon)
+
+    def decode_tiles_k4(self, packed: torch.Tensor) -> torch.Tensor:
+        """Decode [N_tiles, 64] int16 -> [N_tiles, 256] float32 (in `_tile_position_map` order)."""
+        n_tiles = packed.shape[0]
+        if self.has_k4_cuda_kernel and packed.is_cuda:
+            inp = packed.to(torch.int16).contiguous()
+            out = torch.empty((n_tiles, 256), dtype=torch.float32, device=self.device)
+            stream_ptr = torch.cuda.current_stream(self.device).cuda_stream
+            rc = self.lib.trellismx_viterbi_k4_decode(
+                ctypes.c_void_p(inp.data_ptr()),
+                ctypes.c_void_p(self.lut_fp16_gpu.data_ptr()),
+                ctypes.c_void_p(out.data_ptr()),
+                ctypes.c_int(n_tiles),
+                ctypes.c_void_p(stream_ptr),
+            )
+            if rc != 0:
+                raise RuntimeError(f"trellismx_viterbi_k4_decode failed: cudaError={rc}")
+            return out
+        edges = unpack_native_tiles(packed, 4)
+        states = cyclic_states(edges, 4)
+        return self.lut_fp32[states.reshape(-1)].reshape(n_tiles, 256)
+
+    def _encode_tiles_k4_torch_fallback(
+        self,
+        tiles_pos_order: torch.Tensor,
+        *,
+        return_recon: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Exact tail-biting 16-bit K=4 Viterbi in PyTorch (4096 states x 16 predecessors)."""
+        B = tiles_pos_order.shape[0]
+        dev = tiles_pos_order.device
+        lut = self.lut_fp32.to(dev).view(16, 4096)  # [p, e] -> state = (p << 12) | e
+        edges_out = torch.empty((B, 256), dtype=torch.int64, device=dev)
+        recon_out = torch.empty((B, 256), dtype=torch.float32, device=dev) if return_recon else None
+
+        bsz = 4 if dev.type == "cuda" else 1
+        for b0 in range(0, B, bsz):
+            b1 = min(b0 + bsz, B)
+            cb = b1 - b0
+            tgt = tiles_pos_order[b0:b1].to(torch.float32).clamp(-16.0, 16.0)
+            cost = torch.zeros((cb, 4096), dtype=torch.float32, device=dev)
+            for t in range(256 - self.warmup_steps, 256):
+                pc = cost.view(cb, 16, 256).unsqueeze(-1).expand(cb, 16, 256, 16).reshape(cb, 16, 4096)
+                d = tgt[:, t].view(cb, 1, 1) - lut.unsqueeze(0)
+                cost, _ = (pc + d * d).min(dim=1)
+            e_pin = cost.argmin(dim=1)
+
+            cost = torch.full((cb, 4096), 20000.0, dtype=torch.float32, device=dev)
+            cost[torch.arange(cb, device=dev), e_pin] = 0.0
+            hist = torch.empty((256, cb, 4096), dtype=torch.uint8, device=dev)
+            for t in range(256):
+                pc = cost.view(cb, 16, 256).unsqueeze(-1).expand(cb, 16, 256, 16).reshape(cb, 16, 4096)
+                d = tgt[:, t].view(cb, 1, 1) - lut.unsqueeze(0)
+                cost, bp = (pc + d * d).min(dim=1)
+                hist[t] = bp.to(torch.uint8)
+                if (t & 31) == 31:
+                    cost = cost - cost.amin(dim=1, keepdim=True)
+
+            e = e_pin.clone()
+            bidx = torch.arange(cb, device=dev)
+            for t in range(255, -1, -1):
+                p = hist[t, bidx, e].to(torch.int64)
+                edges_out[b0:b1, t] = e & 15
+                if recon_out is not None:
+                    recon_out[b0:b1, t] = lut[p, e]
+                e = (p << 8) | (e >> 4)
+
+        packed = pack_native_tiles(edges_out, 4)
+        return packed, recon_out
+
 
 # ---------------------------------------------------------------------------
 # Matrix quantization (Hessian-free AND Rotated-Basis Block-32 LDLQ!)
@@ -713,27 +857,31 @@ def quantize_matrices_trellismx(
     W_batch: torch.Tensor,
     backend: TrellisViterbiBackend,
     *,
+    bits: int = 3,
     H_rot: torch.Tensor | None = None,
     hessian_reg: float = 0.025,
     scale_alpha: float = 0.94,
     return_recon: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Quantize a batch of rotated expert matrices `W_batch` [B, N, K] to TrellisMX K=3.
+    """Quantize a batch of rotated expert matrices `W_batch` [B, N, K] to TrellisMX K=3 or K=4.
 
     Args:
       W_batch: [B, N, K] float32 in the exact stored TrellisMX basis (N % 16 == 0, K % 32 == 0).
       backend: TrellisViterbiBackend (compiled sm_121a CUDA or CPU fallback).
+      bits:    Trellis bitrate (`3` -> 48 int16/tile, `4` -> 64 int16/tile).
       H_rot:   Optional Hessian in the rotated K-basis: [K, K] (shared) or [B, K, K] (per-expert).
                When provided, runs exact block-32 right-to-left LDLQ minimizing tr((W-Q) H (W-Q)^T).
       hessian_reg: Relative diagonal damping for Cholesky(H_rot + reg * mean(diag(H)) * I).
 
     Returns:
-      packed_trellis: [B, K//16, N//16, 48] int16 (exact b12x layout!)
+      packed_trellis: [B, K//16, N//16, 16*bits] int16 (exact b12x layout!)
       scale_ue8m0:    [B, N, K//32] uint8
       W_recon:        [B, N, K] float32 (if return_recon=True) else None
     """
     B, N, K = W_batch.shape
     assert N % 16 == 0 and K % 32 == 0, f"Shape ({N}, {K}) must be N%16==0, K%32==0"
+    assert bits in (3, 4), f"Unsupported TrellisMX bits={bits} (expected 3 or 4)"
+    packed_words = 16 * bits
     k16_cnt = K // 16
     n16_cnt = N // 16
     k32_cnt = K // 32
@@ -755,8 +903,8 @@ def quantize_matrices_trellismx(
         # Reshape into [B, k16, n16, 16(row), 16(col)] -> gather `_tile_position_map` -> [B*k16*n16, 256]
         tiles_4d = W_norm.reshape(B, n16_cnt, 16, k16_cnt, 16).permute(0, 3, 1, 2, 4).contiguous()
         tiles_pos = tiles_4d[:, :, :, t_rows, t_cols].reshape(-1, 256).contiguous()
-        packed_flat, recon_flat = backend.encode_tiles_k3(tiles_pos, return_recon=return_recon)
-        packed = packed_flat.reshape(B, k16_cnt, n16_cnt, 48).contiguous()
+        packed_flat, recon_flat = backend.encode_tiles(tiles_pos, bits=bits, return_recon=return_recon)
+        packed = packed_flat.reshape(B, k16_cnt, n16_cnt, packed_words).contiguous()
         recon = None
         if return_recon and recon_flat is not None:
             rt = torch.zeros((B * k16_cnt * n16_cnt, 16, 16), dtype=torch.float32, device=dev)
@@ -788,7 +936,7 @@ def quantize_matrices_trellismx(
         diag_c = torch.diagonal(C, dim1=-2, dim2=-1).unsqueeze(-2).clamp(min=1e-12)
         L = C / diag_c  # [B, K, K]
 
-    packed = torch.empty((B, k16_cnt, n16_cnt, 48), dtype=torch.int16, device=dev)
+    packed = torch.empty((B, k16_cnt, n16_cnt, packed_words), dtype=torch.int16, device=dev)
     scales_u8 = torch.empty((B, N, k32_cnt), dtype=torch.uint8, device=dev)
     Q_full = torch.zeros((B, N, K), dtype=torch.float32, device=dev)
     E_full = torch.zeros((B, N, K), dtype=torch.float32, device=dev)
@@ -797,11 +945,11 @@ def quantize_matrices_trellismx(
         # W_slice16: [B, N, 16], sc_vec: [B, N, 1]
         wn = (W_slice16 / sc_vec).reshape(B, n16_cnt, 16, 16)
         tiles_pos = wn[:, :, t_rows, t_cols].reshape(B * n16_cnt, 256).contiguous()
-        p_flat, r_flat = backend.encode_tiles_k3(tiles_pos, return_recon=True)
+        p_flat, r_flat = backend.encode_tiles(tiles_pos, bits=bits, return_recon=True)
         rt = torch.zeros((B * n16_cnt, 16, 16), dtype=torch.float32, device=dev)
         rt[:, t_rows, t_cols] = r_flat
         q_slice = rt.reshape(B, N, 16) * sc_vec
-        return p_flat.reshape(B, n16_cnt, 48), q_slice
+        return p_flat.reshape(B, n16_cnt, packed_words), q_slice
 
     for g in range(k32_cnt - 1, -1, -1):
         k0 = g * 32
@@ -830,11 +978,13 @@ def quantize_matrices_trellismx(
         e_hi = W_batch[:, :, k1:k2] - q_hi
         E_full[:, :, k1:k2] = e_hi
 
-        # Intra-block LDLQ feedback from right half [k1:k2] to left half [k0:k1]
+        # Intra-block LDLQ feedback from right half [k1:k2] to left half [k0:k1]:
+        # Use exact weight quantization error `e_hi = W_batch - q_hi` (NOT `W_eff32 - q_hi`,
+        # which already contains `E[:, :, k2:] @ L[k2:, k1:k2]` and would double-count k2: feedback).
         if shared_h:
-            intra = torch.matmul(W_eff32[:, :, 16:32] - q_hi, L[k1:k2, k0:k1])
+            intra = torch.matmul(e_hi, L[k1:k2, k0:k1])
         else:
-            intra = torch.bmm(W_eff32[:, :, 16:32] - q_hi, L[:, k1:k2, k0:k1])
+            intra = torch.bmm(e_hi, L[:, k1:k2, k0:k1])
         W_eff_lo = W_eff32[:, :, 0:16] + intra
 
         # Left half [k0 : k1] using the SAME UE8M0 scale byte!
@@ -942,11 +1092,90 @@ class DirectCheckpointReader:
 def _find_layer_hessian_path(hessian_dir: Path | None, layer: int) -> Path | None:
     if hessian_dir is None:
         return None
-    for name in (f"layer_{layer:02d}.pt", f"layer-{layer:03d}.pt", f"layer_{layer:03d}.pt"):
+    names = [f"layer_{layer:02d}.pt", f"layer-{layer:03d}.pt", f"layer_{layer:03d}.pt"]
+    if layer >= DEFAULT_NUM_LAYERS:
+        m_idx = layer - DEFAULT_NUM_LAYERS
+        names.extend([f"mtp_{m_idx:02d}.pt", f"mtp-{m_idx:03d}.pt"])
+    for name in names:
         cand = hessian_dir / name
         if cand.is_file():
             return cand
     return None
+
+
+def build_h2_mid_from_orig(
+    H2_orig: torch.Tensor,
+    *,
+    local_intermediate: int,
+    rank: int,
+    post_signs: torch.Tensor,
+) -> torch.Tensor:
+    """Pre-rotate rank-local `H_w2` through `diag(post_signs)` and inner `H128`.
+
+    Produces `H2_mid = H128 @ diag(post_signs) @ H2_r @ diag(post_signs) @ H128` of shape
+    `[I_local, I_local]`, shared across all experts on `rank`. Each expert `e` then applies its
+    own exact `down_suh[e]` sign vector and outer `H128` via `rotate_h2_for_experts`.
+    """
+    H2_r = H2_orig.to(torch.float32)
+    if H2_r.shape[-1] > local_intermediate:
+        c0, c1 = rank * local_intermediate, (rank + 1) * local_intermediate
+        H2_r = H2_r[c0:c1, c0:c1].contiguous()
+    if H2_r.shape[-1] != local_intermediate:
+        return torch.eye(local_intermediate, dtype=torch.float32, device=H2_r.device)
+    ps = post_signs.to(torch.float32).to(H2_r.device)
+    H2_ps = H2_r * ps[:, None] * ps[None, :]
+    return hadamard_cols(hadamard_rows(H2_ps, 128), 128)
+
+
+def rotate_h2_for_experts(
+    H2_mid: torch.Tensor,
+    down_suh_batch: torch.Tensor,
+) -> torch.Tensor:
+    """Apply exact per-expert `down_suh` signs + outer `H128` to `H2_mid`.
+
+    Because every expert `e` has its own coupled `down_suh[e]` sign vector, computing exact
+    per-expert `H2_rot[e] = H128 @ diag(sign(d_suh[e])) @ H2_mid @ diag(sign(d_suh[e])) @ H128`
+    eliminates cross-expert sign mismatch in `W_down` LDLQ. Positive per-expert scalar gains
+    `cd[e]` cancel identically out of Cholesky unit `L`.
+    """
+    single = down_suh_batch.ndim == 1
+    if single:
+        down_suh_batch = down_suh_batch.unsqueeze(0)
+    sign_d = torch.where(down_suh_batch >= 0, 1.0, -1.0).to(dtype=torch.float32, device=H2_mid.device)
+    H2_signed = H2_mid.unsqueeze(0) * sign_d.unsqueeze(2) * sign_d.unsqueeze(1)
+    H2_rot = hadamard_cols(hadamard_rows(H2_signed, 128), 128)
+    return H2_rot[0] if single else H2_rot
+
+
+def load_layer_hessian_components(
+    layer: int,
+    *,
+    local_intermediate: int,
+    rank: int,
+    gate_up_suh: torch.Tensor,
+    post_signs: torch.Tensor,
+    hessian_dir: Path | None,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Load pre-captured `(H13_rot [H, H], H2_mid [I_local, I_local] | None)` from `hessian_dir`."""
+    hpath = _find_layer_hessian_path(hessian_dir, layer)
+    if hpath is None:
+        return None
+    blob = torch.load(str(hpath), map_location=device, weights_only=True)
+    suh = gate_up_suh.to(torch.float32).to(device)
+    H13_orig = blob["H_w13"].to(torch.float32)
+    H13_rot = hadamard_rows(hadamard_rows(H13_orig, 512) * suh[None, :], 128)
+    H13_rot = hadamard_cols(hadamard_cols(H13_rot, 512) * suh[:, None], 128)
+    H2_raw = blob.get("H_w2")
+    H2_mid: torch.Tensor | None = None
+    if H2_raw is not None:
+        H2_mid = build_h2_mid_from_orig(
+            H2_raw,
+            local_intermediate=local_intermediate,
+            rank=rank,
+            post_signs=post_signs,
+        )
+    return H13_rot, H2_mid
 
 
 def build_layer_hessians(
@@ -1144,8 +1373,14 @@ def build_p8_sidecar_metadata(
     post_signs: torch.Tensor,
     w13_scale_ue8m0: torch.Tensor | None = None,
     w2_scale_ue8m0: torch.Tensor | None = None,
+    expert_rate_u8: torch.Tensor | None = None,
 ) -> dict[str, str]:
-    """Assemble fail-closed metadata passing ALL official b12x P8 & TrellisMX validators."""
+    """Assemble fail-closed metadata passing ALL official b12x P8 & TrellisMX validators.
+
+    When `expert_rate_u8` is provided (mixed K=3/K=4 per-expert rates), emits exact
+    `trellismx-p8-coupled-per-expert-rank.v2` metadata (`rate_set`, `experts_k*`,
+    `pair_mix_*`, `rate_assignment_sha256`).
+    """
     coupled_signs_fp16 = torch.cat(
         (pre_signs.detach().cpu().to(torch.float16), post_signs.detach().cpu().to(torch.float16))
     ).contiguous()
@@ -1204,6 +1439,25 @@ def build_p8_sidecar_metadata(
         "quantizer_hessian_mode": hessian_mode,
         "quantizer_hessian_reg": str(hessian_reg),
     }
+    if expert_rate_u8 is not None:
+        rates_cpu = expert_rate_u8.detach().cpu().to(torch.uint8).contiguous()
+        rate_codes = (("k2", 0), ("p25", 1), ("k3", 2), ("k4", 3))
+        counts = {name: int((rates_cpu == code).sum().item()) for name, code in rate_codes}
+        active = [name for name, _ in rate_codes if counts[name] > 0]
+        if len(active) < 2:
+            raise ValueError(f"Per-expert mixed-rate schema requires >=2 active rates, got {counts}")
+        rate_set_str = ",".join(active)
+        assign_sha = hashlib.sha256(
+            f"layer={layer}:rate_set={rate_set_str}:".encode("utf-8") + rates_cpu.numpy().tobytes()
+        ).hexdigest()
+        meta["schema"] = "trellismx-p8-coupled-per-expert-rank.v2"
+        meta["rate_set"] = rate_set_str
+        meta["bits"] = "4" if counts["k4"] > 0 else "3"
+        meta["pair_mix_multiplier"] = "1664525"
+        meta["pair_mix_increment"] = "1013904223"
+        meta["rate_assignment_sha256"] = assign_sha
+        for name, _ in rate_codes:
+            meta[f"experts_{name}"] = str(counts[name])
     if scale_storage == "csf":
         meta["csf_encoding"] = "ue8m0-row-base-offset1-u32-exceptions.v1"
         if w13_scale_ue8m0 is not None:
@@ -1211,6 +1465,37 @@ def build_p8_sidecar_metadata(
         if w2_scale_ue8m0 is not None:
             meta["sha256_w2_scale_ue8m0"] = tensor_sha256_bytes(w2_scale_ue8m0)
     return meta
+
+
+def resolve_hot_k4_experts(
+    layer: int,
+    num_experts: int,
+    *,
+    heatmap_path: Path | None = None,
+    hot_k4_frac: float = 0.0,
+    explicit_experts: list[int] | None = None,
+) -> set[int]:
+    """Select hot expert IDs promoted to K=4 for opt-in Mixed-K (`trellismx-p8-coupled-per-expert-rank.v2`)."""
+    if explicit_experts:
+        chosen = {int(e) for e in explicit_experts if 0 <= int(e) < num_experts}
+        if 0 < len(chosen) < num_experts:
+            return chosen
+        return set()
+    if hot_k4_frac <= 0.0 or heatmap_path is None or not heatmap_path.is_file():
+        return set()
+    data = json.loads(heatmap_path.read_text(encoding="utf-8"))
+    linfo = data.get("layers", {}).get(str(layer))
+    if not isinstance(linfo, dict):
+        return set()
+    k4_cnt = max(1, min(num_experts - 1, int(round(num_experts * float(hot_k4_frac)))))
+    counts = linfo.get("counts")
+    if isinstance(counts, list) and len(counts) == num_experts:
+        ranked = sorted(range(num_experts), key=lambda eid: (-int(counts[eid]), eid))
+        return set(ranked[:k4_cnt])
+    top5 = linfo.get("top_5pct_experts")
+    if isinstance(top5, list) and top5:
+        return {int(e) for e in top5[:k4_cnt] if 0 <= int(e) < num_experts}
+    return set()
 
 
 # ---------------------------------------------------------------------------
@@ -1231,6 +1516,7 @@ def quantize_single_layer(
     hessian_mode: str = "auto",
     hessian_reg: float = 0.10,
     hessian_dir: Path | None = None,
+    ldlq_w2_mode: str = "auto",
     calib_samples: int = 512,
     scale_storage: str = "csf",
     batch_experts: int = 16,
@@ -1238,6 +1524,7 @@ def quantize_single_layer(
     resume: bool = True,
     measure_quality: bool = True,
     mtp_index: int | None = None,
+    hot_k4_experts: set[int] | None = None,
 ) -> dict[str, Any]:
     """Quantize one backbone (`384` experts) or DSpark MTP (`128` experts) layer into TP=2 sidecars."""
     assert global_intermediate % tp_size == 0
@@ -1250,6 +1537,26 @@ def quantize_single_layer(
     eff_top_k = DEFAULT_MTP_TOP_K if (is_mtp and top_k == DEFAULT_TOP_K) else top_k
     n_exp = expert_limit if expert_limit is not None else default_e
     dev = backend.device
+
+    k4_set = {e for e in (hot_k4_experts or set()) if 0 <= e < n_exp}
+    use_mixed_k = 0 < len(k4_set) < n_exp
+    expert_rate_u8: torch.Tensor | None = None
+    expert_slot_u16: torch.Tensor | None = None
+    n_k3 = n_exp - len(k4_set)
+    n_k4 = len(k4_set)
+    if use_mixed_k:
+        expert_rate_u8 = torch.empty((n_exp,), dtype=torch.uint8)
+        expert_slot_u16 = torch.empty((n_exp,), dtype=torch.int16)
+        s3 = s4 = 0
+        for eid in range(n_exp):
+            if eid in k4_set:
+                expert_rate_u8[eid] = 3  # RATE_CODE["k4"]
+                expert_slot_u16[eid] = s4
+                s4 += 1
+            else:
+                expert_rate_u8[eid] = 2  # RATE_CODE["k3"]
+                expert_slot_u16[eid] = s3
+                s3 += 1
 
     file_stem = f"mtp_{source_idx:02d}" if is_mtp else f"layer_{meta_layer:02d}"
     log_tag = f"MTP{source_idx}" if is_mtp else f"L{meta_layer:02d}"
@@ -1275,11 +1582,20 @@ def quantize_single_layer(
     gate_up_suh = gate_up_suh_cpu.to(dev)
     down_svh = down_svh_cpu.to(dev)
 
-    # Pre-allocate rank buffers on CPU (pinned/contiguous, ~1.2 GiB per rank for 384 experts)
+    # Pre-allocate rank buffers on CPU (~1.2 GiB per rank for 384 experts)
     h_tiles = hidden_size // 16
     i_tiles = local_inter // 16
-    rank_w13_trellis = [torch.empty((2, n_exp, h_tiles, i_tiles, 48), dtype=torch.int16) for _ in range(tp_size)]
-    rank_w2_trellis = [torch.empty((n_exp, i_tiles, h_tiles, 48), dtype=torch.int16) for _ in range(tp_size)]
+    if use_mixed_k:
+        rank_w13_trellis_k3 = [torch.empty((2, n_k3, h_tiles, i_tiles, 48), dtype=torch.int16) for _ in range(tp_size)]
+        rank_w2_trellis_k3 = [torch.empty((n_k3, i_tiles, h_tiles, 48), dtype=torch.int16) for _ in range(tp_size)]
+        rank_w13_trellis_k4 = [torch.empty((2, n_k4, h_tiles, i_tiles, 64), dtype=torch.int16) for _ in range(tp_size)]
+        rank_w2_trellis_k4 = [torch.empty((n_k4, i_tiles, h_tiles, 64), dtype=torch.int16) for _ in range(tp_size)]
+        rank_w13_trellis = None
+        rank_w2_trellis = None
+    else:
+        rank_w13_trellis = [torch.empty((2, n_exp, h_tiles, i_tiles, 48), dtype=torch.int16) for _ in range(tp_size)]
+        rank_w2_trellis = [torch.empty((n_exp, i_tiles, h_tiles, 48), dtype=torch.int16) for _ in range(tp_size)]
+        rank_w13_trellis_k3 = rank_w2_trellis_k3 = rank_w13_trellis_k4 = rank_w2_trellis_k4 = None
     rank_w13_scale = [torch.empty((n_exp, 2 * local_inter, hidden_size // 32), dtype=torch.uint8) for _ in range(tp_size)]
     rank_w2_scale = [torch.empty((n_exp, hidden_size, local_inter // 32), dtype=torch.uint8) for _ in range(tp_size)]
     rank_inter_fp16 = [torch.empty((n_exp, 3 * local_inter), dtype=torch.float16) for _ in range(tp_size)]
@@ -1297,35 +1613,76 @@ def quantize_single_layer(
     if hessian_mode == "auto":
         effective_hmode = "ldlq" if _find_layer_hessian_path(hessian_dir, meta_layer) is not None else "none"
 
-    # Build/load layer Hessians once per layer (if effective_hmode == "ldlq")
+    # Build/load layer Hessians once per layer (if effective_hmode == "ldlq").
+    # W1/W3 share the identical residual-stream input space R^5120 across all experts, so
+    # layer-shared H_w13 is exact. For W2, each expert has its own private SwiGLU neuron basis:
+    # pooling H_w2 across 384 backbone experts introduces cross-expert basis mismatch (empirically
+    # -0.81 dB on L33), whereas well-conditioned 128-expert MTP layers gain +0.52 dB.
+    # `ldlq_w2_mode="auto"` enables W2 LDLQ only when n_exp <= 128 and top1_eig/trace < 0.05.
     H13_rot: torch.Tensor | None = None
-    H2_rot_per_rank: list[torch.Tensor | None] = [None] * tp_size
+    H2_mid_per_rank: list[torch.Tensor | None] = [None] * tp_size
+    H2_rot_fallback_per_rank: list[torch.Tensor | None] = [None] * tp_size
+    use_w2_ldlq = False
     if effective_hmode == "ldlq":
-        # Load a small sample of experts (first 8) to compute self-consistent SwiGLU H_w2 if needed
-        sample_ids = list(range(min(8, n_exp)))
-        sw1, sw3, _ = reader.load_layer_experts_mxfp4(source_idx, sample_ids, dev, prefix=source_prefix)
-        for r in range(tp_size):
-            c0, c1 = r * local_inter, (r + 1) * local_inter
-            down_suh_r = inter_global_cpu[sample_ids, 2, c0:c1].to(dev)
-            h13, h2 = build_layer_hessians(
-                meta_layer,
-                hidden_size=hidden_size,
-                local_intermediate=local_inter,
-                rank=r,
-                num_experts=n_exp,
-                gate_up_suh=gate_up_suh,
-                down_suh_rank=down_suh_r,
-                post_signs=rank_signs[r][1],
-                hessian_dir=hessian_dir,
-                device=dev,
-                calib_samples=calib_samples,
-                w1_sample=sw1[:, c0:c1, :],
-                w3_sample=sw3[:, c0:c1, :],
-            )
-            if r == 0:
-                H13_rot = h13
-            H2_rot_per_rank[r] = h2
-        del sw1, sw3
+        loaded_from_dir = _find_layer_hessian_path(hessian_dir, meta_layer) is not None
+        if loaded_from_dir:
+            w2_top1_frac: float | None = None
+            for r in range(tp_size):
+                loaded = load_layer_hessian_components(
+                    meta_layer,
+                    local_intermediate=local_inter,
+                    rank=r,
+                    gate_up_suh=gate_up_suh,
+                    post_signs=rank_signs[r][1],
+                    hessian_dir=hessian_dir,
+                    device=dev,
+                )
+                assert loaded is not None
+                h13, h2_mid = loaded
+                if r == 0:
+                    H13_rot = h13
+                    if ldlq_w2_mode == "ldlq":
+                        use_w2_ldlq = True
+                    elif ldlq_w2_mode == "auto" and n_exp <= 128:
+                        eigs = torch.linalg.eigvalsh(h2_mid.to(torch.float32))
+                        tr = float(eigs.clamp(min=0.0).sum().item())
+                        w2_top1_frac = float(eigs[-1].item()) / max(tr, 1e-12)
+                        use_w2_ldlq = w2_top1_frac < 0.05
+                if use_w2_ldlq:
+                    H2_mid_per_rank[r] = h2_mid
+            if ldlq_w2_mode == "auto" and not use_w2_ldlq and w2_top1_frac is not None:
+                print(
+                    f"[{log_tag}] W2 auto-gate: top1_eig_frac={w2_top1_frac:.4f} >= 0.05 -> isotropic W2",
+                    flush=True,
+                )
+        else:
+            # Load a small sample of experts (first 8) to compute self-consistent SwiGLU H_w2 if needed
+            use_w2_ldlq = ldlq_w2_mode != "none" and (ldlq_w2_mode == "ldlq" or n_exp <= 128)
+            sample_ids = list(range(min(8, n_exp)))
+            sw1, sw3, _ = reader.load_layer_experts_mxfp4(source_idx, sample_ids, dev, prefix=source_prefix)
+            for r in range(tp_size):
+                c0, c1 = r * local_inter, (r + 1) * local_inter
+                down_suh_r = inter_global_cpu[sample_ids, 2, c0:c1].to(dev)
+                h13, h2 = build_layer_hessians(
+                    meta_layer,
+                    hidden_size=hidden_size,
+                    local_intermediate=local_inter,
+                    rank=r,
+                    num_experts=n_exp,
+                    gate_up_suh=gate_up_suh,
+                    down_suh_rank=down_suh_r,
+                    post_signs=rank_signs[r][1],
+                    hessian_dir=None,
+                    device=dev,
+                    calib_samples=calib_samples,
+                    w1_sample=sw1[:, c0:c1, :],
+                    w3_sample=sw3[:, c0:c1, :],
+                )
+                if r == 0:
+                    H13_rot = h13
+                if use_w2_ldlq:
+                    H2_rot_fallback_per_rank[r] = h2
+            del sw1, sw3
 
     # Quality accumulators
     ref_e_total = 0.0
@@ -1368,35 +1725,96 @@ def quantize_single_layer(
             )
 
             need_rec = measure_quality and (e0 == 0)
-            p_g, s_g, q_g = quantize_matrices_trellismx(
-                wg_rot, backend, H_rot=H13_rot, hessian_reg=hessian_reg, return_recon=need_rec
-            )
-            p_u, s_u, q_u = quantize_matrices_trellismx(
-                wu_rot, backend, H_rot=H13_rot, hessian_reg=hessian_reg, return_recon=need_rec
-            )
-            p_d, s_d, q_d = quantize_matrices_trellismx(
-                wd_rot, backend, H_rot=H2_rot_per_rank[r], hessian_reg=hessian_reg, return_recon=need_rec
-            )
+            H2_rot_batch: torch.Tensor | None = None
+            if H2_mid_per_rank[r] is not None:
+                H2_rot_batch = rotate_h2_for_experts(H2_mid_per_rank[r], d_suh)
+            elif H2_rot_fallback_per_rank[r] is not None:
+                H2_rot_batch = H2_rot_fallback_per_rank[r]
 
-            # b12x contract:
-            #   w13_trellis dim 0 = [gate, up] ("gate-up")
-            #   w13_scale_ue8m0 dim 1 = [up, gate] ("up-gate")!
-            rank_w13_trellis[r][0, e0:e1] = p_g.cpu()
-            rank_w13_trellis[r][1, e0:e1] = p_u.cpu()
-            rank_w13_scale[r][e0:e1, :local_inter] = s_u.cpu()
-            rank_w13_scale[r][e0:e1, local_inter:] = s_g.cpu()
-            rank_w2_trellis[r][e0:e1] = p_d.cpu()
-            rank_w2_scale[r][e0:e1] = s_d.cpu()
+            if not use_mixed_k:
+                assert rank_w13_trellis is not None and rank_w2_trellis is not None
+                p_g, s_g, q_g = quantize_matrices_trellismx(
+                    wg_rot, backend, bits=3, H_rot=H13_rot, hessian_reg=hessian_reg, return_recon=need_rec
+                )
+                p_u, s_u, q_u = quantize_matrices_trellismx(
+                    wu_rot, backend, bits=3, H_rot=H13_rot, hessian_reg=hessian_reg, return_recon=need_rec
+                )
+                p_d, s_d, q_d = quantize_matrices_trellismx(
+                    wd_rot, backend, bits=3, H_rot=H2_rot_batch, hessian_reg=hessian_reg, return_recon=need_rec
+                )
+
+                # b12x contract:
+                #   w13_trellis dim 0 = [gate, up] ("gate-up")
+                #   w13_scale_ue8m0 dim 1 = [up, gate] ("up-gate")!
+                rank_w13_trellis[r][0, e0:e1] = p_g.cpu()
+                rank_w13_trellis[r][1, e0:e1] = p_u.cpu()
+                rank_w13_scale[r][e0:e1, :local_inter] = s_u.cpu()
+                rank_w13_scale[r][e0:e1, local_inter:] = s_g.cpu()
+                rank_w2_trellis[r][e0:e1] = p_d.cpu()
+                rank_w2_scale[r][e0:e1] = s_d.cpu()
+            else:
+                assert (
+                    rank_w13_trellis_k3 is not None
+                    and rank_w2_trellis_k3 is not None
+                    and rank_w13_trellis_k4 is not None
+                    and rank_w2_trellis_k4 is not None
+                    and expert_slot_u16 is not None
+                )
+                q_g = torch.empty_like(wg_rot) if need_rec else None
+                q_u = torch.empty_like(wu_rot) if need_rec else None
+                q_d = torch.empty_like(wd_rot) if need_rec else None
+                for rate_bits, w13_bank, w2_bank in (
+                    (3, rank_w13_trellis_k3[r], rank_w2_trellis_k3[r]),
+                    (4, rank_w13_trellis_k4[r], rank_w2_trellis_k4[r]),
+                ):
+                    loc_idx = [i for i, eid in enumerate(eids) if ((eid in k4_set) == (rate_bits == 4))]
+                    if not loc_idx:
+                        continue
+                    idx_t = torch.tensor(loc_idx, dtype=torch.long, device=dev)
+                    h2_sub = (
+                        H2_rot_batch[idx_t]
+                        if (H2_rot_batch is not None and H2_rot_batch.ndim == 3)
+                        else H2_rot_batch
+                    )
+                    p_g_s, s_g_s, q_g_s = quantize_matrices_trellismx(
+                        wg_rot[idx_t], backend, bits=rate_bits, H_rot=H13_rot, hessian_reg=hessian_reg, return_recon=need_rec
+                    )
+                    p_u_s, s_u_s, q_u_s = quantize_matrices_trellismx(
+                        wu_rot[idx_t], backend, bits=rate_bits, H_rot=H13_rot, hessian_reg=hessian_reg, return_recon=need_rec
+                    )
+                    p_d_s, s_d_s, q_d_s = quantize_matrices_trellismx(
+                        wd_rot[idx_t], backend, bits=rate_bits, H_rot=h2_sub, hessian_reg=hessian_reg, return_recon=need_rec
+                    )
+                    p_g_c, p_u_c, p_d_c = p_g_s.cpu(), p_u_s.cpu(), p_d_s.cpu()
+                    s_g_c, s_u_c, s_d_c = s_g_s.cpu(), s_u_s.cpu(), s_d_s.cpu()
+                    for sub_i, li in enumerate(loc_idx):
+                        eid = eids[li]
+                        slot = int(expert_slot_u16[eid].item())
+                        w13_bank[0, slot] = p_g_c[sub_i]
+                        w13_bank[1, slot] = p_u_c[sub_i]
+                        w2_bank[slot] = p_d_c[sub_i]
+                        rank_w13_scale[r][eid, :local_inter] = s_u_c[sub_i]
+                        rank_w13_scale[r][eid, local_inter:] = s_g_c[sub_i]
+                        rank_w2_scale[r][eid] = s_d_c[sub_i]
+                    if need_rec and q_g is not None and q_u is not None and q_d is not None:
+                        assert q_g_s is not None and q_u_s is not None and q_d_s is not None
+                        q_g[idx_t] = q_g_s
+                        q_u[idx_t] = q_u_s
+                        q_d[idx_t] = q_d_s
 
             if need_rec and q_g is not None and q_u is not None and q_d is not None:
-                for ref_m, q_m, hm in ((wg_rot, q_g, H13_rot), (wu_rot, q_u, H13_rot), (wd_rot, q_d, H2_rot_per_rank[r])):
+                for ref_m, q_m, hm in ((wg_rot, q_g, H13_rot), (wu_rot, q_u, H13_rot), (wd_rot, q_d, H2_rot_batch)):
                     diff = ref_m - q_m
                     ref_e_total += float((ref_m * ref_m).sum().item())
                     err_e_total += float((diff * diff).sum().item())
                     if hm is not None:
                         # Hessian-weighted energy: tr(diff @ H @ diff^T) vs tr(ref @ H @ ref^T)
-                        h_err_e_total += float(((diff @ hm) * diff).sum().item())
-                        h_ref_e_total += float(((ref_m @ hm) * ref_m).sum().item())
+                        if hm.ndim == 2:
+                            h_err_e_total += float(((diff @ hm) * diff).sum().item())
+                            h_ref_e_total += float(((ref_m @ hm) * ref_m).sum().item())
+                        else:
+                            h_err_e_total += float((torch.bmm(diff, hm) * diff).sum().item())
+                            h_ref_e_total += float((torch.bmm(ref_m, hm) * ref_m).sum().item())
 
         del w1_all, w3_all, w2_all
         if dev.type == "cuda":
@@ -1410,16 +1828,41 @@ def quantize_single_layer(
     coupled_draw = torch.full((n_exp,), sign_draw, dtype=torch.uint8)
     file_hashes: dict[str, str] = {}
     file_sizes: dict[str, int] = {}
+    csf_exceptions = 0
+    csf_total_scales = 0
 
     for r in range(tp_size):
-        tensors_out: dict[str, torch.Tensor] = {
-            "w13_trellis": rank_w13_trellis[r],
-            "w2_trellis": rank_w2_trellis[r],
-            "intermediate_scales_fp16": rank_inter_fp16[r],
-            "coupled_sign_draw_u8": coupled_draw,
-            "gate_up_suh_fp16": gate_up_suh_cpu,
-            "down_svh_fp16": down_svh_cpu,
-        }
+        if use_mixed_k:
+            assert (
+                rank_w13_trellis_k3 is not None
+                and rank_w2_trellis_k3 is not None
+                and rank_w13_trellis_k4 is not None
+                and rank_w2_trellis_k4 is not None
+                and expert_rate_u8 is not None
+                and expert_slot_u16 is not None
+            )
+            tensors_out: dict[str, torch.Tensor] = {
+                "w13_trellis_k3": rank_w13_trellis_k3[r],
+                "w2_trellis_k3": rank_w2_trellis_k3[r],
+                "w13_trellis_k4": rank_w13_trellis_k4[r],
+                "w2_trellis_k4": rank_w2_trellis_k4[r],
+                "expert_rate_u8": expert_rate_u8,
+                "expert_slot_u16": expert_slot_u16,
+                "intermediate_scales_fp16": rank_inter_fp16[r],
+                "coupled_sign_draw_u8": coupled_draw,
+                "gate_up_suh_fp16": gate_up_suh_cpu,
+                "down_svh_fp16": down_svh_cpu,
+            }
+        else:
+            assert rank_w13_trellis is not None and rank_w2_trellis is not None
+            tensors_out = {
+                "w13_trellis": rank_w13_trellis[r],
+                "w2_trellis": rank_w2_trellis[r],
+                "intermediate_scales_fp16": rank_inter_fp16[r],
+                "coupled_sign_draw_u8": coupled_draw,
+                "gate_up_suh_fp16": gate_up_suh_cpu,
+                "down_svh_fp16": down_svh_cpu,
+            }
         meta_out = build_p8_sidecar_metadata(
             layer=meta_layer,
             rank=r,
@@ -1437,12 +1880,15 @@ def quantize_single_layer(
             post_signs=rank_signs[r][1],
             w13_scale_ue8m0=rank_w13_scale[r] if scale_storage == "csf" else None,
             w2_scale_ue8m0=rank_w2_scale[r] if scale_storage == "csf" else None,
+            expert_rate_u8=expert_rate_u8 if use_mixed_k else None,
         )
         if is_mtp:
             meta_out["mtp_index"] = str(source_idx)
         if scale_storage == "csf":
             for prefix, plane in (("w13", rank_w13_scale[r]), ("w2", rank_w2_scale[r])):
                 rb, bp, exc, exc_idx = encode_row_base_csf_plane(plane)
+                csf_exceptions += int(exc.numel())
+                csf_total_scales += int(plane.numel())
                 tensors_out[f"{prefix}_scale_csf_base"] = rb
                 tensors_out[f"{prefix}_scale_csf_bitplane"] = bp
                 tensors_out[f"{prefix}_scale_csf_exceptions"] = exc
@@ -1467,21 +1913,29 @@ def quantize_single_layer(
         "num_experts": n_exp,
         "top_k": eff_top_k,
         "hessian_mode": effective_hmode,
+        "ldlq_w2": bool(use_w2_ldlq),
         "scale_storage": scale_storage,
         "elapsed_s": round(elapsed, 2),
         "sqnr_db": round(sqnr_db, 3),
         "w_rel_l2": round(rel_l2, 5),
         "hessian_sqnr_db": round(h_sqnr_db, 3),
         "hessian_rel_l2": round(h_rel_l2, 5),
+        "csf_exceptions": csf_exceptions,
+        "csf_total_scales": csf_total_scales,
+        "rate_set": "k3,k4" if use_mixed_k else "k3",
+        "experts_k3": n_k3 if use_mixed_k else n_exp,
+        "experts_k4": n_k4 if use_mixed_k else 0,
         **rank_entries,
         "files": file_hashes,
         "bytes": file_sizes,
     }
     if is_mtp:
         stat["mtp_index"] = source_idx
+    csf_pct = (100.0 * csf_exceptions / csf_total_scales) if csf_total_scales > 0 else 0.0
     print(
-        f"[{log_tag}] DONE in {elapsed:.1f}s | mode={effective_hmode} | "
+        f"[{log_tag}] DONE in {elapsed:.1f}s | mode={effective_hmode}(w2_ldlq={use_w2_ldlq}) | "
         f"W_SQNR={sqnr_db:.2f}dB (Rel={rel_l2:.4f}) | H_SQNR={h_sqnr_db:.2f}dB (Rel={h_rel_l2:.4f}) | "
+        f"CSF_exc={csf_exceptions}/{csf_total_scales} ({csf_pct:.5f}%) | "
         f"size={sum(file_sizes.values()) / 1024**3:.3f} GiB",
         flush=True,
     )
@@ -1558,6 +2012,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="auto (default: LDLQ when --hessian-dir has real layer Hessians, else optimal isotropic H=I), ldlq, or none")
     p.add_argument("--hessian-reg", type=float, default=0.10, help="Relative diagonal Cholesky damping (default 0.10)")
     p.add_argument("--hessian-dir", type=Path, default=None, help="Optional pre-captured real Hessian directory")
+    p.add_argument("--ldlq-w2-mode", choices=("auto", "ldlq", "none"), default="auto",
+                   help="W2 LDLQ policy: auto (LDLQ on W1/W3 always; W2 LDLQ only when E<=128 and top1_eig<0.05), ldlq, or none")
+    p.add_argument("--hot-k4-heatmap", type=Path, default=None,
+                   help="Optional 43L expert_heatmap.json for opt-in Hot-Expert Mixed-K (Top-k4-frac K=4, rest K=3)")
+    p.add_argument("--hot-k4-frac", type=float, default=0.0,
+                   help="Fraction of hottest experts per layer promoted to K=4 (default 0.0 = Uniform K=3; e.g. 0.05 = 3.09 bpw)")
+    p.add_argument("--hot-k4-experts", type=str, default="",
+                   help="Optional explicit comma/range expert IDs promoted to K=4 (for deterministic Mixed-K A/B tests)")
     p.add_argument("--calib-samples", type=int, default=512,
                    help="Activation calibration samples per layer when building self-consistent Hessians (default 512)")
     p.add_argument("--scale-storage", choices=("csf", "ue8m0"), default="csf",
@@ -1607,12 +2069,15 @@ def main(argv: list[str] | None = None) -> int:
 
     n_native = len(native_layers)
     n_quant = DEFAULT_NUM_LAYERS - n_native
-    bpw_quant = 3.039 if args.scale_storage == "csf" else 3.250
+    base_bpw = 3.039 if args.scale_storage == "csf" else 3.250
+    hot_frac = max(0.0, min(1.0, float(args.hot_k4_frac)))
+    bpw_quant = base_bpw + hot_frac * 1.0
     avg_bpw = (n_native * 4.0625 + n_quant * bpw_quant) / DEFAULT_NUM_LAYERS
     routed_gib_node = 271.791e9 * avg_bpw / 8.0 / (1024 ** 3)
     mtp_note = f" + {len(all_mtp)}L MTP K=3 (-0.96 GiB/node)" if want_mtp else ""
+    rate_note = f"Mixed K=3/K=4 ({hot_frac*100:.1f}% K=4)" if (hot_frac > 0.0 or args.hot_k4_experts) else "K=3"
     print(
-        f"[trellismx] Plan: {n_quant}L TrellisMX K=3 ({args.scale_storage}) + {n_native}L Native MXFP4 {native_layers}{mtp_note} | "
+        f"[trellismx] Plan: {n_quant}L TrellisMX {rate_note} ({args.scale_storage}) + {n_native}L Native MXFP4 {native_layers}{mtp_note} | "
         f"avg={avg_bpw:.3f} bpw ({routed_gib_node:.2f} GiB/node routed + 10.43 GiB native = {routed_gib_node+10.43:.2f} GiB/node)",
         flush=True,
     )
@@ -1636,6 +2101,9 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
 
+    explicit_k4_bb = parse_layer_spec(args.hot_k4_experts, DEFAULT_NUM_EXPERTS) if args.hot_k4_experts else None
+    explicit_k4_mtp = parse_layer_spec(args.hot_k4_experts, DEFAULT_MTP_NUM_EXPERTS) if args.hot_k4_experts else None
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stats: list[dict[str, Any]] = []
     for layer in target_layers:
@@ -1647,6 +2115,13 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(30)
         if not reader.has_layer_shard(layer):
             continue
+        k4_ids = resolve_hot_k4_experts(
+            layer,
+            args.expert_limit or DEFAULT_NUM_EXPERTS,
+            heatmap_path=args.hot_k4_heatmap,
+            hot_k4_frac=hot_frac,
+            explicit_experts=explicit_k4_bb,
+        )
         st = quantize_single_layer(
             layer=layer,
             reader=reader,
@@ -1657,11 +2132,13 @@ def main(argv: list[str] | None = None) -> int:
             hessian_mode=args.hessian_mode,
             hessian_reg=args.hessian_reg,
             hessian_dir=args.hessian_dir,
+            ldlq_w2_mode=args.ldlq_w2_mode,
             calib_samples=args.calib_samples,
             scale_storage=args.scale_storage,
             batch_experts=args.batch_experts,
             expert_limit=args.expert_limit,
             resume=args.resume,
+            hot_k4_experts=k4_ids,
         )
         stats.append(st)
 
@@ -1675,6 +2152,13 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(30)
         if not reader.has_layer_shard(m_idx, prefix="mtp"):
             continue
+        k4_ids_mtp = resolve_hot_k4_experts(
+            DEFAULT_NUM_LAYERS + m_idx,
+            args.expert_limit or DEFAULT_MTP_NUM_EXPERTS,
+            heatmap_path=args.hot_k4_heatmap,
+            hot_k4_frac=hot_frac,
+            explicit_experts=explicit_k4_mtp,
+        )
         st = quantize_single_layer(
             layer=DEFAULT_NUM_LAYERS + m_idx,
             mtp_index=m_idx,
@@ -1688,11 +2172,13 @@ def main(argv: list[str] | None = None) -> int:
             hessian_mode=args.hessian_mode,
             hessian_reg=args.hessian_reg,
             hessian_dir=args.hessian_dir,
+            ldlq_w2_mode=args.ldlq_w2_mode,
             calib_samples=args.calib_samples,
             scale_storage=args.scale_storage,
             batch_experts=args.batch_experts,
             expert_limit=args.expert_limit,
             resume=args.resume,
+            hot_k4_experts=k4_ids_mtp,
         )
         mtp_stats.append(st)
 

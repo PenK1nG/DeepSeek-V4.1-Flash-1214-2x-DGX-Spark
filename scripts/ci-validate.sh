@@ -40,7 +40,7 @@ else
 fi
 
 echo "== 3. DRY_RUN=1 ./start.sh operational CLI & Dual-Profile checks =="
-for sub in doctor download quantize pack serve stop status logs smoke bench eval --help; do
+for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld --help; do
   if DRY_RUN=1 ./start.sh "${sub}" >/dev/null 2>&1; then
     ok "DRY_RUN=1 ./start.sh ${sub}"
   else
@@ -107,9 +107,14 @@ for required_flag in \
   "--headless" \
   "--language-model-only" \
   "--max-model-len 524288" \
-  "--max-num-seqs 32" \
+  "--max-num-seqs 10" \
   "--max-num-batched-tokens 4096" \
-  "--kv-cache-memory-bytes 1181116006" \
+  "--kv-cache-memory-bytes 966367641" \
+  "--kv-transfer-config" \
+  '"spec_name":"SparkNVMeOffloadingSpec"' \
+  '"blocks_per_chunk":1' \
+  '"queue_depth":16' \
+  ":/var/cache/deepseek-kv" \
   "--prefill-yield short" \
   "--prefill-yield-limit-s 10" \
   "MemAvailable < 1200 MiB (poll 0.25s)" \
@@ -123,10 +128,21 @@ for required_flag in \
   '"cudagraph_mode":"FULL_DECODE_ONLY"' \
   '"cudagraph_capture_sizes":[1,2,4,6,8,12,16,18,24,30,36,42,48,54,60]' \
   "ADAPTIVE_VERIFICATION_ROW_COST=0.035" \
-  "COPY_DRAFTS_MAX_DRAFTS=7" \
+  "COPY_DRAFTS_MAX_DRAFTS=31" \
+  "B12X_P8_UNIFORM_GEN2=1" \
+  "B12X_P8_FC1_PREFILL_CTAS_PER_SM=1" \
+  "B12X_P8_SELECT_TILE_M32_MAX=256" \
+  "SPARK_LM_HEAD_FP8=auto" \
+  "SPARK_ENGRAM_SLRU=1" \
+  "SPARK_ENGRAM_SLRU_BUDGET_MIB=128" \
+  "SPARK_TRELLISMX_OVERLAP_SHARED=1" \
+  "SPARK_TRELLISMX_FUSED_SP_DEQUANT=1" \
+  "SPARK_DSPARK_CHAINED=0" \
+  "SPARK_CROSS_SESSION_COPY=0" \
+  "OMP_NUM_THREADS=2" \
   "SPARK_TRELLISMX_MTP=auto" \
   "SPARK_TRELLISMX_CSF_INLINE_SCALES=auto" \
-  "SPARK_TRELLISMX_GROUPED_TILE_M=32" \
+  "SPARK_TRELLISMX_GROUPED_TILE_M=0" \
   "SPARK_TRELLISMX_PREFILL_CHUNK=0" \
   "SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS=16" \
   "TILELANG_CACHE_DIR=/cache/jit/tilelang" \
@@ -177,6 +193,23 @@ if printf '%s\n' "${stop_plan}" | grep -Fq "memguard"; then
   ok "stop plan cleans up host memguard watchdogs"
 else
   bad "stop plan missing memguard teardown"
+fi
+serve_offnode="$(DRY_RUN=1 APISERVER_MODE=offnode ./start.sh serve 2>&1 | tr -d '\\' || true)"
+if printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 1" \
+   && printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 0" \
+   && printf '%s\n' "${serve_offnode}" | grep -Fq -- "would poll headless EngineCore DP RPC port" \
+   && ! printf '%s\n' "${serve_offnode}" | grep -Fq -- "would poll http://127.0.0.1:8001/v1/models"; then
+  ok "APISERVER_MODE=offnode emits headless head + off-node CPU APIServer + DP RPC wait_ready"
+else
+  bad "APISERVER_MODE=offnode missing DP-local 1/0 wiring or DP RPC wait_ready"
+fi
+serve_vision="$(DRY_RUN=1 ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 SPARK_ENGRAM_SLRU=0 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve 2>&1 | tr -d '\\' || true)"
+if ! printf '%s\n' "${serve_vision}" | grep -Fq -- "--language-model-only" \
+   && printf '%s\n' "${serve_vision}" | grep -Fq -- "SPARK_ENGRAM_SLRU=0" \
+   && printf '%s\n' "${serve_vision}" | grep -Fq -- "MemAvailable < 768 MiB"; then
+  ok "ENABLE_VISION=1 opt-in vision recipe validated cleanly"
+else
+  bad "ENABLE_VISION=1 opt-in vision recipe failed validation"
 fi
 
 # 3b. Max-SQNR Hybrid RAM-resident profile: PROFILE=ram-3.14bpw (36L TrellisMX + 4L Native MXFP4, DSPARK=off default)
@@ -374,6 +407,9 @@ check_rejected "DOCKER_MEMORY_LIMIT=unlimited (swap-wedge risk)" DOCKER_MEMORY_L
 check_rejected "MEMGUARD_MIN_AVAIL_MIB=128 (unsafe low floor)" MEMGUARD_MIN_AVAIL_MIB=128
 check_rejected "MEMGUARD_POLL_SEC=10 (too slow for GB10 swap-wedge)" MEMGUARD_POLL_SEC=10
 check_rejected "VLLM_DS41_PACKED_BF16_LM_HEAD=1 with DSpark" PROFILE=ram-3.04bpw VLLM_DS41_PACKED_BF16_LM_HEAD=1
+check_rejected "B12X_P8_FC1_PREFILL_CTAS_PER_SM=2 (GB10 M=4096 spill trap)" B12X_P8_FC1_PREFILL_CTAS_PER_SM=2
+check_rejected "invalid APISERVER_MODE=bogus" APISERVER_MODE=bogus
+check_rejected "invalid SPARK_LM_HEAD_FP8=bogus" SPARK_LM_HEAD_FP8=bogus
 check_rejected "MAX_PARALLEL_PREFILLS=0" MAX_PARALLEL_PREFILLS=0
 check_rejected "KV_CACHE_GIB=0.1 (too small)" KV_CACHE_GIB=0.1
 check_rejected "mismatched CUDAGRAPH_CAPTURE_SIZES vs MAX_CUDAGRAPH_CAPTURE_SIZE" CUDAGRAPH_CAPTURE_SIZES=1,2,4 MAX_CUDAGRAPH_CAPTURE_SIZE=64
@@ -400,12 +436,12 @@ do
 done
 
 # Open-source hygiene guard: scan the ENTIRE repo (excluding .git, __pycache__, and this guard script)
-if grep -rnI --exclude-dir=.git --exclude-dir=__pycache__ --exclude=ci-validate.sh \
-  -E 'voltaai|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|192\.168\.|10\.10\.1\.|10\.10\.23\.127|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
+if grep -rnIi --exclude-dir=.git --exclude-dir=__pycache__ --exclude=ci-validate.sh \
+  -E 'volta|sparkforge|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|192\.168\.|10\.10\.1\.|10\.10\.23\.127|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
   . >/dev/null 2>&1; then
-  bad "open-source hygiene guard found private host/user/IP leak in repo"
+  bad "open-source hygiene guard found private host/user/IP/brand leak in repo"
 else
-  ok "open-source hygiene guard clean across entire repo (zero private hosts/users/IPs/tags)"
+  ok "open-source hygiene guard clean across entire repo (zero private hosts/users/IPs/tags/brands)"
 fi
 
 if grep -nE '(--load-format[= ]+mmap|safetensors.*mmap=True)' start.sh >/dev/null 2>&1; then
@@ -431,6 +467,12 @@ if python3 evals/eval_1214.py --offline-self-test; then
   ok "eval_1214.py --offline-self-test"
 else
   bad "eval_1214.py --offline-self-test failed"
+fi
+
+if python3 scripts/eval_realworld_scenarios.py --offline-self-test; then
+  ok "eval_realworld_scenarios.py --offline-self-test"
+else
+  bad "eval_realworld_scenarios.py --offline-self-test failed"
 fi
 
 if python3 -m unittest discover -s tests -p "test_repo_offline.py" -v; then

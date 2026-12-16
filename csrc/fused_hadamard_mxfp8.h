@@ -170,6 +170,30 @@ int ds41_unfused_mxfp8_cast(
     int sf_layout,
     void* cuda_stream);
 
+// ---------------------------------------------------------------------------
+// 4. Fused SP-Prefill MXFP8 (E4M3 + UE8M0/32) -> BF16 Dequantizer
+//    Single-pass vectorized sm_121a kernel replacing 4-launch PyTorch eager
+//    dequant in SP prefill (2.31x less LPDDR5X traffic, 0 transient allocations,
+//    bit-exact to vals.to(bf16) * ((scales.to(int16) << 7).view(bf16))).
+// ---------------------------------------------------------------------------
+// Parameters:
+//   values_fp8     [M, >=K] uint8/float8_e4m3fn input (row stride = values_stride)
+//   scales_ue8m0   [M, >=K/32] uint8 UE8M0 scales (row stride = scales_stride)
+//   out_bf16       [M, K] contiguous BF16 output
+//   M, K           Rows and hidden width (K must be a positive multiple of 32)
+//   values_stride  Row stride of values_fp8 in elements (0 -> K)
+//   scales_stride  Row stride of scales_ue8m0 in bytes (0 -> K / 32)
+//   cuda_stream    Opaque cudaStream_t (NULL = default stream)
+int ds41_mxfp8_dequant_bf16(
+    const uint8_t* values_fp8,
+    const uint8_t* scales_ue8m0,
+    void* out_bf16,
+    uint32_t M,
+    uint32_t K,
+    uint32_t values_stride,
+    uint32_t scales_stride,
+    void* cuda_stream);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

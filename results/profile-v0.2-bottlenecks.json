@@ -1,0 +1,31 @@
+{
+  "c1_decode_M6": {
+    "measured_step_ms": 50.83,
+    "tok_per_step": 2.23,
+    "user_tok_s": 43.6,
+    "est_40L_moe_p8_ms": 44.6,
+    "est_non_moe_plus_roce_dspark_cpu_ms": 6.23,
+    "moe_share_pct": 87.7,
+    "non_moe_roce_dspark_cpu_share_pct": 12.3
+  },
+  "c10_decode_M60": {
+    "measured_step_ms": 135.52,
+    "agg_tok_per_step": 24.52,
+    "agg_dec_win_tps": 180.9,
+    "est_40L_moe_p8_ms": 266.0,
+    "est_non_moe_plus_roce_dspark_cpu_ms": 0.0,
+    "moe_share_pct": 100.0
+  },
+  "prefill_M4096_chunk": {
+    "pf4k_tokens": 3261,
+    "pf4k_ttft_s": 1.151,
+    "pf16k_tokens": 12946,
+    "pf16k_ttft_s": 3.616,
+    "measured_ms_per_4096_chunk": 1042.3,
+    "steady_prefill_tps": 3929.7,
+    "est_40L_moe_p8_ms": 674.0,
+    "est_non_moe_attn_indexer_engram_roce_ms": 368.3,
+    "moe_share_pct": 64.7,
+    "non_moe_attn_engram_share_pct": 35.3
+  }
+}

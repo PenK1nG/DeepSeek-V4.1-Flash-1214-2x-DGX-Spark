@@ -1,0 +1,31 @@
+{
+  "salt": "niah-502k-v03-20261216",
+  "passkey": "NVME-502K-V03LDLQ-7719",
+  "target_lines": 11647,
+  "cold": {
+    "label": "COLD_502K_V03_LDLQ",
+    "prompt_tokens": 499363,
+    "cached_tokens": 8192,
+    "cache_hit_pct": 1.64,
+    "completion_tokens": 11,
+    "ttft_s": 138.564,
+    "wall_s": 138.676,
+    "eff_prefill_tps": 3603.8,
+    "passed": true,
+    "output": "NVME-502K-V03LDLQ-7719",
+    "head_mem_avail_mib": 2470.4
+  },
+  "hot_ram_apc": {
+    "label": "HOT_RAM_APC_502K_V03_LDLQ",
+    "prompt_tokens": 499364,
+    "cached_tokens": 499200,
+    "cache_hit_pct": 99.97,
+    "completion_tokens": 14,
+    "ttft_s": 1.064,
+    "wall_s": 1.174,
+    "eff_prefill_tps": 469474.4,
+    "passed": true,
+    "output": "NVME-502K-V03LDLQ-7719",
+    "head_mem_avail_mib": 2461.4
+  }
+}

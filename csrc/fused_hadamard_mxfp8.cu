@@ -797,3 +797,117 @@ int ds41_unfused_mxfp8_cast(
 }
 
 }  // extern "C"
+
+namespace {
+
+__device__ __forceinline__ __nv_bfloat162 e4m3x2_to_bf16x2_scaled(
+    uint16_t packed_fp8x2,
+    __nv_bfloat162 scale2)
+{
+    const __half2_raw hraw = __nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(packed_fp8x2), __NV_E4M3);
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&hraw);
+    const float2 f2 = __half22float2(h2);
+    const __nv_bfloat162 b2 = __float22bfloat162_rn(f2);
+    return __hmul2(b2, scale2);
+}
+
+// Each thread converts 16 contiguous E4M3 elements (one half of a 32-element
+// MXFP8 scale block) using a single 128-bit load and two 128-bit BF16 stores.
+__global__ void mxfp8_dequant_bf16_kernel(
+    const uint8_t* __restrict__ values_fp8,
+    const uint8_t* __restrict__ scales_ue8m0,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t M,
+    uint32_t K,
+    uint32_t vecs_per_row,
+    uint32_t values_stride,
+    uint32_t scales_stride)
+{
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t total_vecs = static_cast<uint64_t>(M) * vecs_per_row;
+    if (tid >= total_vecs) return;
+
+    const uint32_t row = static_cast<uint32_t>(tid / vecs_per_row);
+    const uint32_t vec_col = static_cast<uint32_t>(tid - static_cast<uint64_t>(row) * vecs_per_row);
+    const uint32_t col = vec_col << 4;         // * 16 elements
+    const uint32_t sf_blk = vec_col >> 1;      // / 2 -> 32-element block
+
+    const uint8_t* row_v = values_fp8 + static_cast<uint64_t>(row) * values_stride + col;
+    const uint8_t e = __ldg(scales_ue8m0 + static_cast<uint64_t>(row) * scales_stride + sf_blk);
+    const __nv_bfloat16 s_bf16 = __ushort_as_bfloat16(static_cast<uint16_t>(e) << 7);
+    const __nv_bfloat162 s2 = __bfloat162bfloat162(s_bf16);
+
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(row_v));
+
+    __nv_bfloat162 b0 = e4m3x2_to_bf16x2_scaled(static_cast<uint16_t>(raw.x & 0xFFFFu), s2);
+    __nv_bfloat162 b1 = e4m3x2_to_bf16x2_scaled(static_cast<uint16_t>(raw.x >> 16), s2);
+    __nv_bfloat162 b2 = e4m3x2_to_bf16x2_scaled(static_cast<uint16_t>(raw.y & 0xFFFFu), s2);
+    __nv_bfloat162 b3 = e4m3x2_to_bf16x2_scaled(static_cast<uint16_t>(raw.y >> 16), s2);
+    __nv_bfloat162 b4 = e4m3x2_to_bf16x2_scaled(static_cast<uint16_t>(raw.z & 0xFFFFu), s2);
+    __nv_bfloat162 b5 = e4m3x2_to_bf16x2_scaled(static_cast<uint16_t>(raw.z >> 16), s2);
+    __nv_bfloat162 b6 = e4m3x2_to_bf16x2_scaled(static_cast<uint16_t>(raw.w & 0xFFFFu), s2);
+    __nv_bfloat162 b7 = e4m3x2_to_bf16x2_scaled(static_cast<uint16_t>(raw.w >> 16), s2);
+
+    uint4 out0, out1;
+    out0.x = *reinterpret_cast<const uint32_t*>(&b0);
+    out0.y = *reinterpret_cast<const uint32_t*>(&b1);
+    out0.z = *reinterpret_cast<const uint32_t*>(&b2);
+    out0.w = *reinterpret_cast<const uint32_t*>(&b3);
+    out1.x = *reinterpret_cast<const uint32_t*>(&b4);
+    out1.y = *reinterpret_cast<const uint32_t*>(&b5);
+    out1.z = *reinterpret_cast<const uint32_t*>(&b6);
+    out1.w = *reinterpret_cast<const uint32_t*>(&b7);
+
+    uint4* dst = reinterpret_cast<uint4*>(
+        out_bf16 + static_cast<uint64_t>(row) * K + col);
+    dst[0] = out0;
+    dst[1] = out1;
+}
+
+}  // namespace
+
+extern "C" {
+
+int ds41_mxfp8_dequant_bf16(
+    const uint8_t* values_fp8,
+    const uint8_t* scales_ue8m0,
+    void* out_bf16,
+    uint32_t M,
+    uint32_t K,
+    uint32_t values_stride,
+    uint32_t scales_stride,
+    void* cuda_stream)
+{
+    if (M == 0u || K == 0u) return static_cast<int>(cudaSuccess);
+    if ((K & 31u) != 0u) return static_cast<int>(cudaErrorInvalidValue);
+    if (!values_fp8 || !scales_ue8m0 || !out_bf16) return static_cast<int>(cudaErrorInvalidValue);
+    // Vectorized uint4 loads/stores require 16-byte base-pointer alignment.
+    if ((reinterpret_cast<uintptr_t>(values_fp8) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(out_bf16) & 15u) != 0u) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const uint32_t v_stride = values_stride ? values_stride : K;
+    const uint32_t s_stride = scales_stride ? scales_stride : (K >> 5);
+    if (v_stride < K || (v_stride & 15u) != 0u || s_stride < (K >> 5)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const uint32_t vecs_per_row = K >> 4;
+    const uint64_t total_vecs = static_cast<uint64_t>(M) * vecs_per_row;
+    constexpr uint32_t kThreads = 256u;
+    const uint32_t blocks = static_cast<uint32_t>((total_vecs + kThreads - 1u) / kThreads);
+    mxfp8_dequant_bf16_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(cuda_stream)>>>(
+        values_fp8,
+        scales_ue8m0,
+        static_cast<__nv_bfloat16*>(out_bf16),
+        M,
+        K,
+        vecs_per_row,
+        v_stride,
+        s_stride);
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"

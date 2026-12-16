@@ -1,0 +1,18 @@
+{
+  "label": "COLD_RESTART_NVME_KV_502K",
+  "prompt_tokens": 502425,
+  "cached_tokens": 502272,
+  "cache_hit_pct": 99.97,
+  "ext_prefix_hits_delta": 502272.0,
+  "ext_prefix_queries_delta": 502425.0,
+  "nvme_load_mib": 0.0,
+  "nvme_load_time_s": 0.0,
+  "ttft_s": 1.264,
+  "wall_s": 1.386,
+  "eff_prefill_tps": 397606.8,
+  "cold_prefill_ttft_s": 143.607,
+  "ttft_speedup_vs_cold": 113.65,
+  "passed": true,
+  "output": "NVME-502K-TURBO-9942",
+  "head_mem_avail_mib": 2711.8
+}

@@ -42,6 +42,13 @@ _STATE: dict[str, bool] = {
     "engram_pin_scales_hook": False,
     "sink_merge_slice_hook": False,
     "post_load_trim_hook": False,
+    "sparse_cudagraph_hook": False,
+    "dspark_chained_hook": False,
+    "nvme_kv_connector_hook": False,
+    "engram_early_prefetch_hook": False,
+    "kv_prewarm_router_hook": False,
+    "lm_head_fp8_hook": False,
+    "cross_session_copy_hook": False,
 }
 
 _ROUTED_EXPERT_WEIGHT_RE = re.compile(
@@ -494,7 +501,7 @@ def install_sink_merge_slice_hook(sampling_mod: Any | None = None) -> bool:
             return True
         try:
             import spark_ds41.sampling.tilelang_sampling as _ts_mod
-        except (ImportError, AttributeError):
+        except (ImportError, AttributeError, RuntimeError, OSError):
             return False
         sampling_mod = _ts_mod
 
@@ -575,7 +582,7 @@ def install_post_load_memory_trim_hook(model_runner_cls: Any | None = None) -> b
                 if cls is not None:
                     model_runner_cls = cls
                     break
-            except (ImportError, AttributeError):
+            except (ImportError, AttributeError, RuntimeError, OSError):
                 continue
         if model_runner_cls is None:
             return False
@@ -611,6 +618,18 @@ def install_post_load_memory_trim_hook(model_runner_cls: Any | None = None) -> b
 
 def register_1214_stack() -> dict[str, bool]:
     """Entry point registered under ``vllm.general_plugins`` (and safe via sitecustomize)."""
+    from .cross_session_copy_hook import install_cross_session_copy_hook
+    from .dspark_chained_hook import install_dspark_chained_hook
+    from .engram_prefetch_hook import install_engram_early_prefetch_hook
+    from .kv_prewarm_hook import install_kv_prewarm_router_hook
+    from .lm_head_fp8_hook import install_lm_head_fp8_hook
+    from .nvme_kv_connector import install_nvme_kv_connector_hook
+    from .sparse_cudagraph_hook import install_sparse_cudagraph_hook
+
+    # Install lm_head_fp8_hook BEFORE post_load_trim_hook so on GPUModelRunner.load_model
+    # return, online FP8 lm_head drops the 631 MiB BF16 weight first and post_load_trim_hook
+    # runs reclaim_post_load_host_memory (gc + empty_cache + malloc_trim) immediately after.
+    lm_head_ok = install_lm_head_fp8_hook()
     results = {
         "cli_hook": install_cli_arg_hook(),
         "encoding_hook": install_1214_encoding_hook(),
@@ -620,22 +639,48 @@ def register_1214_stack() -> dict[str, bool]:
         "engram_pin_scales_hook": install_engram_pin_scales_hook(),
         "sink_merge_slice_hook": install_sink_merge_slice_hook(),
         "post_load_trim_hook": install_post_load_memory_trim_hook(),
+        "sparse_cudagraph_hook": install_sparse_cudagraph_hook(),
+        "dspark_chained_hook": install_dspark_chained_hook(),
+        "nvme_kv_connector_hook": install_nvme_kv_connector_hook(),
+        "engram_early_prefetch_hook": install_engram_early_prefetch_hook(),
+        "kv_prewarm_router_hook": install_kv_prewarm_router_hook(),
+        "lm_head_fp8_hook": lm_head_ok,
+        "cross_session_copy_hook": install_cross_session_copy_hook(),
     }
+    for key in (
+        "sparse_cudagraph_hook",
+        "dspark_chained_hook",
+        "nvme_kv_connector_hook",
+        "engram_early_prefetch_hook",
+        "kv_prewarm_router_hook",
+        "lm_head_fp8_hook",
+        "cross_session_copy_hook",
+    ):
+        _STATE[key] = results[key]
     return results
 
 
 class _LazyVllmArgUtilsFinder:
-    """Zero-overhead ``sys.meta_path`` hook that patches ``EngineArgs`` only when imported."""
+    """Zero-overhead ``sys.meta_path`` hook patching ``EngineArgs`` and API routers on import."""
 
-    _TARGET = "vllm.engine.arg_utils"
+    _TARGETS = frozenset(
+        {
+            "vllm.engine.arg_utils",
+            "vllm.entrypoints.launchers.api_server.routers",
+        }
+    )
+
+    def __init__(self) -> None:
+        self._remaining = set(self._TARGETS)
 
     def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
-        if fullname != self._TARGET:
+        if fullname not in self._remaining:
             return None
         import importlib.util
         import sys
 
-        if self in sys.meta_path:
+        self._remaining.discard(fullname)
+        if not self._remaining and self in sys.meta_path:
             sys.meta_path.remove(self)
         spec = importlib.util.find_spec(fullname)
         if spec is None or spec.loader is None:
@@ -651,20 +696,34 @@ class _LazyVllmArgUtilsFinder:
 
                 def exec_module(self, module: Any) -> None:
                     orig_exec(module)
-                    engine_args = getattr(module, "EngineArgs", None)
-                    if engine_args is not None:
-                        install_cli_arg_hook(engine_args)
+                    if fullname == "vllm.engine.arg_utils":
+                        engine_args = getattr(module, "EngineArgs", None)
+                        if engine_args is not None:
+                            install_cli_arg_hook(engine_args)
+                    elif fullname == "vllm.entrypoints.launchers.api_server.routers":
+                        from .kv_prewarm_hook import install_kv_prewarm_router_hook
+
+                        install_kv_prewarm_router_hook(module)
 
             spec.loader = _WrappedLoader()  # type: ignore[assignment]
         return spec
 
 
 def install_lazy_cli_import_hook() -> bool:
-    """Install a zero-cost lazy import watcher for ``vllm.engine.arg_utils``."""
+    """Install a zero-cost lazy import watcher for ``EngineArgs`` & API routers."""
     import sys
 
     if "vllm.engine.arg_utils" in sys.modules:
-        return install_cli_arg_hook()
+        install_cli_arg_hook()
+    if "vllm.entrypoints.launchers.api_server.routers" in sys.modules:
+        from .kv_prewarm_hook import install_kv_prewarm_router_hook
+
+        install_kv_prewarm_router_hook()
+    if (
+        "vllm.engine.arg_utils" in sys.modules
+        and "vllm.entrypoints.launchers.api_server.routers" in sys.modules
+    ):
+        return True
     if any(isinstance(f, _LazyVllmArgUtilsFinder) for f in sys.meta_path):
         return True
     sys.meta_path.insert(0, _LazyVllmArgUtilsFinder())

@@ -226,31 +226,83 @@ def _import_b12x_p8():
     )
 
 
-def _dequant_mxfp8_to_bf16(values: Any, scales: Any, m: int, hidden: int) -> Any:
+_FUSED_MXFP8_DEQUANT_CACHE: dict[str, Any] = {"checked": False, "fn": None}
+
+
+def _get_fused_mxfp8_dequant_fn() -> Any | None:
+    """Lazily resolve ``fused_hadamard_mxfp8.mxfp8_dequant_bf16`` when built."""
+    if _FUSED_MXFP8_DEQUANT_CACHE["checked"]:
+        return _FUSED_MXFP8_DEQUANT_CACHE["fn"]
+    _FUSED_MXFP8_DEQUANT_CACHE["checked"] = True
+    if os.environ.get("SPARK_TRELLISMX_FUSED_SP_DEQUANT", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return None
+    for mod_name in ("fused_hadamard_mxfp8", "csrc.fused_hadamard_mxfp8"):
+        try:
+            mod = __import__(mod_name, fromlist=["mxfp8_dequant_bf16", "is_available"])
+            if callable(getattr(mod, "is_available", None)) and mod.is_available():
+                fn = getattr(mod, "mxfp8_dequant_bf16", None)
+                if callable(fn):
+                    _FUSED_MXFP8_DEQUANT_CACHE["fn"] = fn
+                    logger.info("Enabled sm_121a fused ds41_mxfp8_dequant_bf16 for SP prefill")
+                    return fn
+        except Exception:
+            continue
+    return None
+
+
+def _dequant_mxfp8_to_bf16(
+    values: Any,
+    scales: Any,
+    m: int,
+    hidden: int,
+    *,
+    out_bf16: Any | None = None,
+) -> Any:
     """Dequantize TileLang ``MXFP8Rows`` (E4M3 values + UE8M0 block-32 scales) to BF16.
 
-    ``spark_ds41.model.sp_prefill.SPRows.gather_mxfp8`` all-gathers only the compact
-    MXFP8 ``(values, scales)`` across TP ranks and leaves ``MXFP8Rows.rows`` as an
-    uninitialized ``torch.empty((T, hidden), bf16)`` shape carrier.  Because BF16
-    shares IEEE-754's exact 8-bit exponent (bias 127) with UE8M0, shifting each
-    UE8M0 byte left by 7 bits into ``int16`` and viewing as ``bfloat16`` produces
-    exact powers of two ``2^(e - 127)`` (and exact ``+0.0`` for ``e == 0``) with
-    zero FP32 intermediate memory.
+    Prefers the single-pass sm_121a ``ds41_mxfp8_dequant_bf16`` CUDA kernel when
+    ``libfused_hadamard_mxfp8.so`` is present (2.31x less LPDDR5X traffic and
+    zero transient 80 MiB/layer allocator churn during 500K SP prefill), falling
+    back cleanly to the exact bit-equivalent PyTorch UE8M0 shift path.
     """
     if hidden % 32 != 0:
         raise ValueError(f"MXFP8 block-32 dequant requires hidden % 32 == 0, got {hidden}")
+    if getattr(values, "is_cuda", False):
+        fused_fn = _get_fused_mxfp8_dequant_fn()
+        if fused_fn is not None:
+            try:
+                return fused_fn(values, scales, m=m, k=hidden, out_bf16=out_bf16)
+            except Exception:
+                logger.debug("Fused MXFP8 dequant fallback to PyTorch", exc_info=True)
     sf_blocks = hidden // 32
     vals_bf16 = values[:m].to(torch.bfloat16).view(m, sf_blocks, 32)
     scales_bf16 = (scales[:m, :sf_blocks].to(torch.int16) << 7).view(torch.bfloat16)
-    return (vals_bf16 * scales_bf16.unsqueeze(-1)).reshape(m, hidden).contiguous()
+    res = (vals_bf16 * scales_bf16.unsqueeze(-1)).reshape(m, hidden)
+    if out_bf16 is not None:
+        out_bf16.copy_(res)
+        return out_bf16
+    return res.contiguous()
 
 
-def _maybe_resolve_sp_prefill_mxfp8(hidden_states: Any, m: int, hidden: int) -> Any:
+def _maybe_resolve_sp_prefill_mxfp8(
+    hidden_states: Any,
+    m: int,
+    hidden: int,
+    *,
+    out_bf16: Any | None = None,
+    out_bf16_alloc: Any | None = None,
+) -> Any:
     """When DeepSeek-V4.1 prefill sequence parallelism (``T >= 205``) is active,
     ``hidden_states`` is an uninitialized ``MXFP8Rows.rows`` shell; dequantize the
     gathered ``provide_mxfp8`` payload on GPU so TrellisMX P8 receives real BF16 rows.
 
-    Returns ``None`` outside SP prefill (zero overhead during decode & CUDA graphs).
+    Returns ``None`` outside SP prefill (zero overhead and zero workspace allocation
+    during decode, CUDA graphs, or non-SP prefill steps).
     """
     try:
         from spark_ds41.model import sp_prefill as _sp_prefill
@@ -262,7 +314,12 @@ def _maybe_resolve_sp_prefill_mxfp8(hidden_states: Any, m: int, hidden: int) -> 
     mxfp8_q = optional_provided_mxfp8(hidden_states)
     if mxfp8_q is None:
         return None
-    return _dequant_mxfp8_to_bf16(mxfp8_q.values, mxfp8_q.scales, m, hidden)
+    target_out = out_bf16
+    if target_out is None and callable(out_bf16_alloc):
+        target_out = out_bf16_alloc()
+    return _dequant_mxfp8_to_bf16(
+        mxfp8_q.values, mxfp8_q.scales, m, hidden, out_bf16=target_out
+    )
 
 
 _COMPILED_P8_PROGRAM_CACHE: dict[tuple[Any, int, int], Any] = {}
@@ -720,6 +777,25 @@ def build_p8_runtime_from_sidecar(
     _release_cpu_scale_component_buffers(runtime)
 
     launch_config = P8LaunchConfig.serving()
+    try:
+        from dataclasses import is_dataclass, replace as _dc_replace
+
+        if is_dataclass(launch_config):
+            raw_warps = os.environ.get("SPARK_TRELLISMX_FC1_WARPS", "8").strip()
+            raw_stages = os.environ.get("SPARK_TRELLISMX_FC1_STAGES", "2").strip()
+            overrides: dict[str, Any] = {}
+            if raw_warps and hasattr(launch_config, "fc1_warps"):
+                w_val = int(raw_warps)
+                if w_val > 0:
+                    overrides["fc1_warps"] = w_val
+            if raw_stages and hasattr(launch_config, "fc1_pipeline_stages"):
+                s_val = int(raw_stages)
+                if s_val > 0:
+                    overrides["fc1_pipeline_stages"] = s_val
+            if overrides:
+                launch_config = _dc_replace(launch_config, **overrides)
+    except Exception:
+        logger.debug("Using default P8LaunchConfig.serving()", exc_info=True)
 
     # Compile and install all P8 arms (direct small-M + grouped M32/M64 + coupled reducer)
     # up front BEFORE any CUDA graph capture begins, caching compiled programs across
@@ -730,19 +806,31 @@ def build_p8_runtime_from_sidecar(
         if hasattr(device, "index") and device.index is not None
         else 0
     )
+    prog_spec = (
+        runtime.launch_spec(launch_config)
+        if hasattr(runtime, "launch_spec")
+        else runtime.program_spec
+    )
     token_buckets = compile_token_counts or _default_compile_buckets(max_tokens)
+    # Under b12x Gen-2 (B12X_P8_UNIFORM_GEN2=1), M<=16 uses grouped-RP2, M=17..256
+    # uses M16-1plane, and M>256 uses M64+cold-M16 mixed partition. Ensure the
+    # prefill M>256 arm (tokens=512) is always compiled & installed up front while
+    # keeping the pinned CUDA-graph scratch arena sized strictly to max_tokens.
+    if compile_token_counts is None and max(token_buckets) <= 256:
+        token_buckets = tuple(sorted((*token_buckets, 512)))
     max_scratch_nbytes = 0
     for tokens in token_buckets:
-        cache_key = (runtime.program_spec, int(tokens), ordinal)
+        cache_key = (prog_spec, int(tokens), ordinal)
         programs = _COMPILED_P8_PROGRAM_CACHE.get(cache_key)
         if programs is None:
-            programs = compile_p8_programs(runtime.program_spec, tokens, ordinal)
+            programs = compile_p8_programs(prog_spec, tokens, ordinal)
             _COMPILED_P8_PROGRAM_CACHE[cache_key] = programs
         runtime.install_compiled_programs(programs, tokens, config=launch_config)
-        specs = runtime.scratch_specs(device, tokens, launch_config)
-        needed = sum(int(spec.nbytes) for spec in specs)
-        if needed > max_scratch_nbytes:
-            max_scratch_nbytes = needed
+        if int(tokens) <= int(max_tokens):
+            specs = runtime.scratch_specs(device, tokens, launch_config)
+            needed = sum(int(spec.nbytes) for spec in specs)
+            if needed > max_scratch_nbytes:
+                max_scratch_nbytes = needed
 
     gc.collect()
     if torch is not None and torch.cuda.is_available():
@@ -997,29 +1085,64 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         topk = int(topk_ids.shape[1])
         device = hidden_states.device
 
-        # Resolve optional shared-expert addend (eager tensor or aux-stream deferred callable)
-        shared = None
-        if self.fold_shared:
-            if self.combine_addend is None:
-                raise AssertionError("fold_shared=True requires combine_addend")
-            shared = self.combine_addend() if callable(self.combine_addend) else self.combine_addend
-        if self.defer_combine and not self.fold_shared:
-            raise AssertionError("defer_combine=True requires fold_shared=True")
-
-        if m == 0:
-            if self.defer_combine:
-                self.deferred_combine = lambda start, stop, rows_out: None
-            return
-
         # Exceeding prepared_max_tokens only occurs in eager prefill (never inside
         # FULL CUDA Graphs); use ephemeral buffers so captured pool addresses stay pinned.
         oversize = m > self._prepared_max_tokens
 
+        # Resolve optional shared-expert addend.
+        # When `combine_addend` is a deferred callable (i.e. `shared_experts.wait_output`
+        # launched asynchronously on `aux_stream` by vLLM's MoERunner), defer invoking
+        # it until AFTER `self._runtime(...)` on decode/graph batches (`not oversize`)
+        # so `shared_experts` overlaps the routed `P8NativeTPMoE` GEMMs (~3.3-4.8 ms/step
+        # saved, 100% FULL CUDA Graph safe). On large `oversize` prefill batches (e.g.
+        # M=4096), retire `shared_experts` first so its activations free before `b12x`
+        # allocates its ephemeral prefill scratch arena (prevents GB10 UMA peak stacking).
+        overlap_shared = (
+            not oversize
+            and os.environ.get(
+                "SPARK_TRELLISMX_OVERLAP_SHARED", "1"
+            ).strip().lower() not in ("0", "false", "no", "off")
+        )
+        eager_shared = None
+        deferred_shared_fn = None
+        if self.fold_shared:
+            if self.combine_addend is None:
+                raise AssertionError("fold_shared=True requires combine_addend")
+            if callable(self.combine_addend):
+                if overlap_shared:
+                    deferred_shared_fn = self.combine_addend
+                else:
+                    eager_shared = self.combine_addend()
+            else:
+                eager_shared = self.combine_addend
+        if self.defer_combine and not self.fold_shared:
+            raise AssertionError("defer_combine=True requires fold_shared=True")
+
+        if m == 0:
+            if deferred_shared_fn is not None:
+                deferred_shared_fn()
+            if self.defer_combine:
+                self.deferred_combine = lambda start, stop, rows_out: None
+            return
+
         # Ensure P8 input contract: contiguous 16-byte-aligned BF16 [m, hidden].
         # During SP prefill (T >= 205), spark_ds41 hands over an uninitialized
         # MXFP8Rows.rows placeholder alongside the gathered (values, scales) MXFP8
-        # cast; dequantize that cast to BF16 on GPU before invoking P8.
-        sp_bf16 = _maybe_resolve_sp_prefill_mxfp8(hidden_states, m, hidden)
+        # cast; lazily acquire our workspace buffer ONLY when SP MXFP8 is active
+        # (zero wasted 40 MiB/layer alloc on non-SP prefill) and dequantize in a
+        # single pass via sm_121a ds41_mxfp8_dequant_bf16.
+        sp_bf16 = (
+            _maybe_resolve_sp_prefill_mxfp8(
+                hidden_states,
+                m,
+                hidden,
+                out_bf16_alloc=lambda: self._workspace_pool.ensure_bf16_in(
+                    device, m, hidden, ephemeral=oversize
+                )[:m],
+            )
+            if m >= 205
+            else None
+        )
         x_bf16 = sp_bf16 if sp_bf16 is not None else hidden_states
         if (
             x_bf16.dtype != torch.bfloat16
@@ -1066,8 +1189,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             )[:m]
 
         skip_zero_scatter = False
-        if shared is not None:
-            p8_out.copy_(shared)
+        if eager_shared is not None:
+            p8_out.copy_(eager_shared)
             skip_zero_scatter = True
 
         # Acquire shared 16B-aligned scratch arena (ephemeral if oversize so graph pointers stay valid)
@@ -1089,6 +1212,13 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             config=self._launch_config,
             skip_zero_scatter=skip_zero_scatter,
         )
+
+        # Wait on aux_stream shared_experts AFTER P8NativeTPMoE completes and fold in-place
+        if deferred_shared_fn is not None:
+            shared_out = deferred_shared_fn()
+            if shared_out.dtype != p8_out.dtype:
+                shared_out = shared_out.to(p8_out.dtype)
+            p8_out.add_(shared_out)
 
         if self.defer_combine:
             staged = p8_out

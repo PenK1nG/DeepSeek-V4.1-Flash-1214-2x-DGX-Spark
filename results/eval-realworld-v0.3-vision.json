@@ -1,0 +1,103 @@
+{
+  "engine_label": "DeepSeek-V4.1-Flash-1214 v0.3.0 + 43L LDLQ (ENABLE_VISION=1)",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "timestamp_utc": "2026-12-16T03:36:01Z",
+  "salt": "v03vis2026",
+  "total_wall_s": 1.81,
+  "scenarios_passed": 1,
+  "scenarios_total": 1,
+  "all_passed": true,
+  "scenarios": {
+    "vision": {
+      "scenario": "vision",
+      "title": "Multimodal Vision (Multi-Image + Tool Blocks + PyAV Video)",
+      "passed": true,
+      "skipped": false,
+      "checks_passed": 3,
+      "checks_total": 3,
+      "multi_image_ttft_s": 0.6087,
+      "video_ttft_s": 0.4813,
+      "video_transport": "pyav_decoded_frames",
+      "pyav_available": true,
+      "metrics_delta": {
+        "spec_acceptance_pct": 84.4,
+        "mean_accepted_per_step": 4.86,
+        "prefix_cache_hit_pct": 0.0,
+        "draft_tokens_delta": 32.0,
+        "accepted_tokens_delta": 27.0
+      },
+      "checks": [
+        {
+          "name": "multi_image_3colors",
+          "passed": true,
+          "detail": "ok (ordered=['red', 'green', 'blue'])",
+          "ok": true,
+          "error": null,
+          "finish_reason": "stop",
+          "prompt_tokens": 623,
+          "cached_tokens": 0,
+          "completion_tokens": 14,
+          "ttft_s": 0.6087,
+          "wall_s": 0.7147,
+          "decode_s": 0.106,
+          "tpot_ms": 8.15,
+          "prefill_tps": 1023.5,
+          "decode_tps": 132.1,
+          "e2e_tps": 19.6
+        },
+        {
+          "name": "multimodal_tool_content_blocks",
+          "passed": true,
+          "detail": "ok (ordered=['yellow'])",
+          "ok": true,
+          "error": null,
+          "finish_reason": "stop",
+          "prompt_tokens": 286,
+          "cached_tokens": 0,
+          "completion_tokens": 2,
+          "ttft_s": 0.3844,
+          "wall_s": 0.3848,
+          "decode_s": 0.0004,
+          "tpot_ms": 0.36,
+          "prefill_tps": 744.0,
+          "decode_tps": 5511.1,
+          "e2e_tps": 5.2
+        },
+        {
+          "name": "pyav_video_temporal_sequence",
+          "passed": true,
+          "detail": "ok (ordered=['red', 'blue', 'green']) (transport=pyav_decoded_frames, pyav=True, codec=libx264)",
+          "video_transport": "pyav_decoded_frames",
+          "pyav_available": true,
+          "pyav_codec": "libx264",
+          "mp4_bytes": 1805,
+          "ok": true,
+          "error": null,
+          "finish_reason": "stop",
+          "prompt_tokens": 613,
+          "cached_tokens": 0,
+          "completion_tokens": 18,
+          "ttft_s": 0.4813,
+          "wall_s": 0.5956,
+          "decode_s": 0.1142,
+          "tpot_ms": 6.72,
+          "prefill_tps": 1273.6,
+          "decode_tps": 157.6,
+          "e2e_tps": 30.2
+        }
+      ]
+    }
+  },
+  "uma_telemetry": {
+    "kv_cache_gib": 0.68,
+    "max_model_len": 524288,
+    "max_num_seqs": 6,
+    "max_num_batched_tokens": 2048,
+    "engram_slru_enabled": false,
+    "memguard_min_avail_mib": 768,
+    "head_post_boot_mem_avail_mib": 1881.9,
+    "worker_post_boot_mem_avail_mib": 3734.7,
+    "head_post_vision_mem_avail_mib": 1834.0,
+    "worker_post_vision_mem_avail_mib": 3720.8
+  }
+}

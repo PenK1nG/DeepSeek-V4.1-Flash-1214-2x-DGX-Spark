@@ -1,0 +1,31 @@
+{
+  "salt": "niah-502k-nvme-v2-20261215",
+  "passkey": "NVME-502K-TURBO-9942",
+  "target_lines": 11716,
+  "cold": {
+    "label": "COLD_504K_V2",
+    "prompt_tokens": 502425,
+    "cached_tokens": 0,
+    "cache_hit_pct": 0.0,
+    "completion_tokens": 12,
+    "ttft_s": 143.607,
+    "wall_s": 143.727,
+    "eff_prefill_tps": 3498.6,
+    "passed": true,
+    "output": "NVME-502K-TURBO-9942",
+    "head_mem_avail_mib": 2193.9
+  },
+  "hot_ram_apc": {
+    "label": "HOT_RAM_APC_504K",
+    "prompt_tokens": 502426,
+    "cached_tokens": 502272,
+    "cache_hit_pct": 99.97,
+    "completion_tokens": 12,
+    "ttft_s": 1.092,
+    "wall_s": 1.222,
+    "eff_prefill_tps": 460249.2,
+    "passed": true,
+    "output": "NVME-502K-TURBO-9942",
+    "head_mem_avail_mib": 2185.4
+  }
+}

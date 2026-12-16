@@ -65,6 +65,32 @@ int trellismx_viterbi_k3_decode(
     void* cuda_stream
 );
 
+// Return recommended scratchpad size in bytes for K=4 `edge_hist_dev` given `grid_blocks` CTAs.
+size_t trellismx_viterbi_k4_scratch_bytes(int grid_blocks);
+
+// Tail-biting circular-ring 16-bit Viterbi K=4 encoder for TrellisMX procedural-NPK (E4M3).
+// out_packed_dev: [n_tiles, 64] int16_t in exact b12x `_pack_native_tiles(edges, 4)` layout.
+int trellismx_viterbi_k4_encode(
+    const float* tiles_in_dev,
+    const uint16_t* lut_fp16_dev,
+    uint8_t* edge_hist_dev,
+    int16_t* out_packed_dev,
+    float* out_recon_dev,
+    int n_tiles,
+    int grid_blocks,
+    int warmup_steps,
+    void* cuda_stream
+);
+
+// Bit-exact GPU reference K=4 decoder: [n_tiles, 64] int16 -> [n_tiles, 256] float32.
+int trellismx_viterbi_k4_decode(
+    const int16_t* packed_in_dev,
+    const uint16_t* lut_fp16_dev,
+    float* out_vals_dev,
+    int n_tiles,
+    void* cuda_stream
+);
+
 #ifdef __cplusplus
 }
 #endif

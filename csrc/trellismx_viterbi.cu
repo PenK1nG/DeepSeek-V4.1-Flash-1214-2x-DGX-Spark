@@ -25,6 +25,8 @@ static constexpr uint32_t kNpkXor        = 0x3B603B60u;
 static constexpr int kTileWeights = 256;
 static constexpr int kEdgesK3     = 8192;  // 65536 >> 3
 static constexpr int kPackedI16K3 = 48;    // 16 * 3 int16 words
+static constexpr int kEdgesK4     = 4096;  // 65536 >> 4
+static constexpr int kPackedI16K4 = 64;    // 16 * 4 int16 words
 
 // Bit-exact procedural-NPK state -> E4M3FN byte & exact FP16 value.
 __device__ __forceinline__ uint8_t npk_state_to_e4m3_byte(uint32_t s) {
@@ -378,6 +380,302 @@ __global__ void trellismx_viterbi_k3_decode_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Tail-biting 16-bit Viterbi K=4 (4096 states x 16 predecessors = 65536 LUT)
+// Uses 512 threads (16 warps) and only 16 KiB ping-pong SMEM -> 2 CTAs/SM!
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void block_argmin_4096(
+    const __half* __restrict__ s_cost,
+    float* __restrict__ s_red_val,
+    int* __restrict__ s_red_idx,
+    int tid,
+    int* out_best_edge,
+    float* out_min_val
+) {
+    float best_v = 1e30f;
+    int best_e = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int e = (tid << 3) | i;
+        const float v = __half2float(s_cost[e]);
+        if (v < best_v) {
+            best_v = v;
+            best_e = e;
+        }
+    }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, offset);
+        const int oe = __shfl_down_sync(0xFFFFFFFFu, best_e, offset);
+        if (ov < best_v || (ov == best_v && oe < best_e)) {
+            best_v = ov;
+            best_e = oe;
+        }
+    }
+    if (lane == 0) {
+        s_red_val[warp] = best_v;
+        s_red_idx[warp] = best_e;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = (lane < 16) ? s_red_val[lane] : 1e30f;
+        int we = (lane < 16) ? s_red_idx[lane] : 0;
+        #pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, offset);
+            const int oe = __shfl_down_sync(0xFFFFFFFFu, we, offset);
+            if (ov < wv || (ov == wv && oe < we)) {
+                wv = ov;
+                we = oe;
+            }
+        }
+        if (lane == 0) {
+            s_red_val[0] = wv;
+            s_red_idx[0] = we;
+        }
+    }
+    __syncthreads();
+    *out_min_val = s_red_val[0];
+    *out_best_edge = s_red_idx[0];
+}
+
+template <bool WRITE_HIST>
+__device__ __forceinline__ void viterbi_k4_step(
+    const __half* __restrict__ s_cost_cur,
+    __half* __restrict__ s_cost_nxt,
+    const __half2* __restrict__ lut2,
+    uint8_t* __restrict__ hist_row,
+    __half tgt_h,
+    int tid
+) {
+    const __half2 tgt2 = __half2half2(tgt_h);
+    const int mid = tid >> 1;            // 0..255
+    const int u_base = (tid & 1) << 3;   // 0 or 8
+
+    float pc[16];
+    #pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        pc[p] = __half2float(s_cost_cur[(p << 8) | mid]);
+    }
+
+    #pragma unroll
+    for (int du = 0; du < 8; du += 2) {
+        const int u = u_base + du;
+        const int e0 = (mid << 4) | u;
+        const int idx2 = e0 >> 1;
+        float b0 = 1e30f, b1 = 1e30f;
+        uint32_t bp0 = 0u, bp1 = 0u;
+
+        #pragma unroll
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            const __half2 lv = __ldg(lut2 + (p << 11) + idx2);
+            const __half2 d = __hsub2(tgt2, lv);
+            const __half2 d2 = __hmul2(d, d);
+            const float c0 = pc[p] + __low2float(d2);
+            const float c1 = pc[p] + __high2float(d2);
+            if (c0 < b0) { b0 = c0; bp0 = p; }
+            if (c1 < b1) { b1 = c1; bp1 = p; }
+        }
+
+        b0 = fminf(b0, 60000.0f);
+        b1 = fminf(b1, 60000.0f);
+        *reinterpret_cast<__half2*>(&s_cost_nxt[e0]) = __floats2half2_rn(b0, b1);
+        if constexpr (WRITE_HIST) {
+            *reinterpret_cast<uint16_t*>(&hist_row[e0]) = static_cast<uint16_t>(bp0 | (bp1 << 8));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(512, 2)
+trellismx_viterbi_k4_kernel(
+    const float* __restrict__ tiles_in,
+    const uint16_t* __restrict__ lut_fp16_raw,
+    uint8_t* __restrict__ edge_hist,
+    int16_t* __restrict__ out_packed,
+    float* __restrict__ out_recon,
+    int n_tiles,
+    int warmup_steps
+) {
+    __shared__ __half s_cost[2][kEdgesK4];
+    __shared__ __half s_tile[kTileWeights];
+    __shared__ uint8_t s_edges[kTileWeights];
+    __shared__ uint16_t s_raw_words[kPackedI16K4];
+    __shared__ float s_red_val[16];
+    __shared__ int s_red_idx[16];
+
+    const int tid = threadIdx.x;  // 0..511
+    const __half* lut_h = reinterpret_cast<const __half*>(lut_fp16_raw);
+    const __half2* lut2 = reinterpret_cast<const __half2*>(lut_fp16_raw);
+    uint8_t* my_hist = edge_hist + static_cast<size_t>(blockIdx.x) * kTileWeights * kEdgesK4;
+    const int wsteps = (warmup_steps < 0) ? 0 : ((warmup_steps > 256) ? 256 : warmup_steps);
+
+    for (int tile_idx = blockIdx.x; tile_idx < n_tiles; tile_idx += gridDim.x) {
+        const float* src = tiles_in + static_cast<size_t>(tile_idx) * kTileWeights;
+        if (tid < kTileWeights) {
+            const float v = fmaxf(-16.0f, fminf(16.0f, src[tid]));
+            s_tile[tid] = __float2half_rn(v);
+        }
+
+        // Phase 1: Tail-biting warmup
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s_cost[0][(tid << 3) | i] = __float2half(0.0f);
+        }
+        __syncthreads();
+
+        int cur = 0;
+        const int t_start = kTileWeights - wsteps;
+        for (int t = t_start; t < kTileWeights; ++t) {
+            const int nxt = cur ^ 1;
+            viterbi_k4_step<false>(s_cost[cur], s_cost[nxt], lut2, nullptr, s_tile[t], tid);
+            cur = nxt;
+            __syncthreads();
+            if (((t - t_start) & 31) == 31 && t + 1 < kTileWeights) {
+                int dummy_e = 0;
+                float min_v = 0.0f;
+                block_argmin_4096(s_cost[cur], s_red_val, s_red_idx, tid, &dummy_e, &min_v);
+                const __half2 mv2 = __float2half2_rn(min_v);
+                #pragma unroll
+                for (int u = 0; u < 8; u += 2) {
+                    const int e0 = (tid << 3) | u;
+                    __half2 c2 = *reinterpret_cast<__half2*>(&s_cost[cur][e0]);
+                    *reinterpret_cast<__half2*>(&s_cost[cur][e0]) = __hsub2(c2, mv2);
+                }
+                __syncthreads();
+            }
+        }
+
+        int e_pin = 0;
+        float warm_min = 0.0f;
+        block_argmin_4096(s_cost[cur], s_red_val, s_red_idx, tid, &e_pin, &warm_min);
+
+        // Phase 2: Exact cyclic forward pass pinned at `e_pin`
+        cur = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = (tid << 3) | i;
+            s_cost[0][e] = (e == e_pin) ? __float2half(0.0f) : __float2half(20000.0f);
+        }
+        __syncthreads();
+
+        for (int t = 0; t < kTileWeights; ++t) {
+            const int nxt = cur ^ 1;
+            viterbi_k4_step<true>(
+                s_cost[cur],
+                s_cost[nxt],
+                lut2,
+                my_hist + static_cast<size_t>(t) * kEdgesK4,
+                s_tile[t],
+                tid
+            );
+            cur = nxt;
+            __syncthreads();
+            if ((t & 31) == 31 && t + 1 < kTileWeights) {
+                int dummy_e = 0;
+                float min_v = 0.0f;
+                block_argmin_4096(s_cost[cur], s_red_val, s_red_idx, tid, &dummy_e, &min_v);
+                const __half2 mv2 = __float2half2_rn(min_v);
+                #pragma unroll
+                for (int u = 0; u < 8; u += 2) {
+                    const int e0 = (tid << 3) | u;
+                    __half2 c2 = *reinterpret_cast<__half2*>(&s_cost[cur][e0]);
+                    *reinterpret_cast<__half2*>(&s_cost[cur][e0]) = __hsub2(c2, mv2);
+                }
+                __syncthreads();
+            }
+        }
+
+        // Phase 3: Exact cyclic backtrack from `e_pin`
+        if (tid == 0) {
+            int e = e_pin;
+            float* recon_dst = (out_recon != nullptr)
+                ? (out_recon + static_cast<size_t>(tile_idx) * kTileWeights)
+                : nullptr;
+            for (int t = kTileWeights - 1; t >= 0; --t) {
+                const uint8_t p = my_hist[static_cast<size_t>(t) * kEdgesK4 + e];
+                const uint32_t state = (static_cast<uint32_t>(p) << 12) | static_cast<uint32_t>(e);
+                s_edges[t] = static_cast<uint8_t>(e & 15);
+                if (recon_dst != nullptr) {
+                    recon_dst[t] = __half2float(__ldg(lut_h + state));
+                }
+                e = (static_cast<int>(p) << 8) | (e >> 4);
+            }
+        }
+        __syncthreads();
+
+        // Phase 4: Bit-exact b12x `_pack_native_tiles(edges, 4)` packing
+        if (tid < 16) {
+            const int g = tid;
+            uint64_t bits64 = 0ULL;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                bits64 = (bits64 << 4) | static_cast<uint64_t>(s_edges[g * 16 + i] & 15u);
+            }
+            s_raw_words[g * 4 + 0] = static_cast<uint16_t>((bits64 >> 48) & 0xFFFFu);
+            s_raw_words[g * 4 + 1] = static_cast<uint16_t>((bits64 >> 32) & 0xFFFFu);
+            s_raw_words[g * 4 + 2] = static_cast<uint16_t>((bits64 >> 16) & 0xFFFFu);
+            s_raw_words[g * 4 + 3] = static_cast<uint16_t>(bits64 & 0xFFFFu);
+        }
+        __syncthreads();
+        if (tid < kPackedI16K4) {
+            const uint16_t swapped = s_raw_words[tid ^ 1];
+            out_packed[static_cast<size_t>(tile_idx) * kPackedI16K4 + tid] =
+                static_cast<int16_t>(swapped);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void trellismx_viterbi_k4_decode_kernel(
+    const int16_t* __restrict__ packed_in,
+    const uint16_t* __restrict__ lut_fp16_raw,
+    float* __restrict__ out_vals,
+    int n_tiles
+) {
+    __shared__ uint16_t s_words[kPackedI16K4];
+    __shared__ uint8_t s_edges[kTileWeights];
+    const int tid = threadIdx.x;
+    const __half* lut_h = reinterpret_cast<const __half*>(lut_fp16_raw);
+
+    for (int tile_idx = blockIdx.x; tile_idx < n_tiles; tile_idx += gridDim.x) {
+        if (tid < kPackedI16K4) {
+            const uint16_t w = static_cast<uint16_t>(
+                packed_in[static_cast<size_t>(tile_idx) * kPackedI16K4 + (tid ^ 1)]
+            );
+            s_words[tid] = w;
+        }
+        __syncthreads();
+        if (tid < 16) {
+            const int g = tid;
+            const uint64_t bits64 =
+                (static_cast<uint64_t>(s_words[g * 4 + 0]) << 48) |
+                (static_cast<uint64_t>(s_words[g * 4 + 1]) << 32) |
+                (static_cast<uint64_t>(s_words[g * 4 + 2]) << 16) |
+                static_cast<uint64_t>(s_words[g * 4 + 3]);
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int shift = (15 - i) * 4;
+                s_edges[g * 16 + i] = static_cast<uint8_t>((bits64 >> shift) & 15ULL);
+            }
+        }
+        __syncthreads();
+        if (tid < kTileWeights) {
+            uint32_t state = 0u;
+            #pragma unroll
+            for (int lag = 0; lag < 4; ++lag) {
+                const uint32_t sym = static_cast<uint32_t>(s_edges[(tid - lag) & 255]);
+                state |= (sym << (lag * 4));
+            }
+            state &= 0xFFFFu;
+            out_vals[static_cast<size_t>(tile_idx) * kTileWeights + tid] =
+                __half2float(__ldg(lut_h + state));
+        }
+        __syncthreads();
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -444,6 +742,58 @@ int trellismx_viterbi_k3_decode(
     const int blocks = (n_tiles < sms * 8) ? n_tiles : (sms * 8);
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
     trellismx_viterbi_k3_decode_kernel<<<blocks, 256, 0, stream>>>(
+        packed_in_dev,
+        lut_fp16_dev,
+        out_vals_dev,
+        n_tiles
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+size_t trellismx_viterbi_k4_scratch_bytes(int grid_blocks) {
+    const int gb = (grid_blocks > 0) ? grid_blocks : (trellismx_device_sm_count() * 2);
+    return static_cast<size_t>(gb) * static_cast<size_t>(kTileWeights) * static_cast<size_t>(kEdgesK4);
+}
+
+int trellismx_viterbi_k4_encode(
+    const float* tiles_in_dev,
+    const uint16_t* lut_fp16_dev,
+    uint8_t* edge_hist_dev,
+    int16_t* out_packed_dev,
+    float* out_recon_dev,
+    int n_tiles,
+    int grid_blocks,
+    int warmup_steps,
+    void* cuda_stream
+) {
+    if (n_tiles <= 0) return 0;
+    const int gb = (grid_blocks > 0) ? grid_blocks : (trellismx_device_sm_count() * 2);
+    const int launch_blocks = (n_tiles < gb) ? n_tiles : gb;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+    trellismx_viterbi_k4_kernel<<<launch_blocks, 512, 0, stream>>>(
+        tiles_in_dev,
+        lut_fp16_dev,
+        edge_hist_dev,
+        out_packed_dev,
+        out_recon_dev,
+        n_tiles,
+        warmup_steps
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+int trellismx_viterbi_k4_decode(
+    const int16_t* packed_in_dev,
+    const uint16_t* lut_fp16_dev,
+    float* out_vals_dev,
+    int n_tiles,
+    void* cuda_stream
+) {
+    if (n_tiles <= 0) return 0;
+    const int sms = trellismx_device_sm_count();
+    const int blocks = (n_tiles < sms * 8) ? n_tiles : (sms * 8);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+    trellismx_viterbi_k4_decode_kernel<<<blocks, 256, 0, stream>>>(
         packed_in_dev,
         lut_fp16_dev,
         out_vals_dev,

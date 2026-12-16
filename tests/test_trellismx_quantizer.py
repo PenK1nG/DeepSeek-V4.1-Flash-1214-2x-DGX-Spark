@@ -212,7 +212,7 @@ class TestTrellisMXQuantizer(unittest.TestCase):
 
     def test_02_tail_biting_cyclic_encode_decode_bit_exact(self) -> None:
         g = torch.Generator(device="cpu").manual_seed(42)
-        n_tiles = 16 if self.backend.has_cuda_kernel else 2
+        n_tiles = 16 if self.backend.has_cuda_kernel else 8
         targets = (torch.randn((n_tiles, 256), generator=g) * self.backend.npk_std).to(self.device)
         packed, recon = self.backend.encode_tiles_k3(targets, return_recon=True)
         self.assertEqual(tuple(packed.shape), (n_tiles, 48))
@@ -551,6 +551,174 @@ class TestTrellisMXQuantizer(unittest.TestCase):
             self.assertIn(7, written)
             self.assertTrue(written[7].is_file())
 
+    def test_09_per_expert_h2_rotation_and_unrotate_exact(self) -> None:
+        """Verify per-expert H2_rot matches E[a_rot^T a_rot] and unrotate inverts rotate_expert_weights_coupled."""
+        H, I_glob, tp, E = 512, 256, 2, 4
+        I_loc = I_glob // tp
+        gen = torch.Generator(device="cpu").manual_seed(202612)
+        A = torch.randn((512, I_glob), generator=gen, dtype=torch.float32)
+        H2_orig = (A.T @ A) / 512.0
+        suh, down_svh, inter_g = qtm.make_layer_sign_vectors(11, H, E, I_glob)
+
+        for r in range(tp):
+            c0, c1 = r * I_loc, (r + 1) * I_loc
+            pre_s, post_s = qtm.rank_local_coupled_signs(intermediate=I_loc, rank=r, world_size=tp, draw=0, device="cpu")
+            # Apply distinct positive coupled gains cd[e] to verify sign-only invariance
+            gains = torch.tensor([0.75, 1.05, 1.32, 0.88], dtype=torch.float32)
+            d_suh_batch = (inter_g[:, 2, c0:c1].float() * gains.unsqueeze(-1)).to(torch.float16)
+
+            h2_mid = qtm.build_h2_mid_from_orig(H2_orig, local_intermediate=I_loc, rank=r, post_signs=post_s)
+            h2_rot_batch = qtm.rotate_h2_for_experts(h2_mid, d_suh_batch)
+            self.assertEqual(tuple(h2_rot_batch.shape), (E, I_loc, I_loc))
+
+            # Compare every expert e=0..E-1 against direct empirical covariance E[a_rot[e]^T a_rot[e]]
+            A_r = A[:, c0:c1]
+            for e in range(E):
+                sign_d = torch.where(d_suh_batch[e] >= 0, 1.0, -1.0)
+                a_rot = qtm.hadamard_rows(qtm.hadamard_rows(A_r * post_s.unsqueeze(0), 128) * sign_d.unsqueeze(0), 128)
+                h2_direct = (a_rot.T @ a_rot) / 512.0
+                rel = float(torch.norm(h2_rot_batch[e] - h2_direct) / torch.norm(h2_direct))
+                self.assertLess(rel, 1e-5, f"Expert {e} H2_rot mismatch: rel={rel}")
+
+            # Verify unrotate_expert_weights_coupled is exact inverse of rotate_expert_weights_coupled
+            w1 = torch.randn((E, I_loc, H), generator=gen) * 0.05
+            w3 = torch.randn((E, I_loc, H), generator=gen) * 0.05
+            w2 = torch.randn((E, H, I_loc), generator=gen) * 0.05
+            g_svh = (inter_g[:, 0, c0:c1].float() * gains.unsqueeze(-1)).to(torch.float16)
+            u_svh = (inter_g[:, 1, c0:c1].float() * gains.unsqueeze(-1)).to(torch.float16)
+            wg_r, wu_r, wd_r = qtm.rotate_expert_weights_coupled(
+                w1, w3, w2,
+                gate_up_suh=suh, down_svh=down_svh,
+                gate_svh=g_svh, up_svh=u_svh, down_suh=d_suh_batch,
+                pre_signs=pre_s, post_signs=post_s,
+            )
+            w1_back, w3_back, w2_back = ch.unrotate_expert_weights_coupled(
+                wg_r, wu_r, wd_r,
+                gate_up_suh=suh, down_svh=down_svh,
+                gate_svh=g_svh, up_svh=u_svh, down_suh=d_suh_batch,
+                pre_signs=pre_s, post_signs=post_s,
+            )
+            for orig_t, back_t in ((w1, w1_back), (w3, w3_back), (w2, w2_back)):
+                rel = float(torch.norm(orig_t - back_t) / torch.norm(orig_t))
+                self.assertLess(rel, 1e-5, f"Unrotate mismatch: rel={rel}")
+
+    def test_10_engine_capture_hook_state_gating(self) -> None:
+        """Verify state-file gating, masked padding filter, and backbone/mtp/heldout phase routing."""
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            ctrl = ch._EngineCaptureController(cdir, capture_rank=0)
+            x = torch.randn((6, 64), dtype=torch.bfloat16)
+            ids = torch.tensor([[0, 1], [2, 3], [-1, -1], [4, 5], [1, 2], [3, 4]], dtype=torch.int32)
+            wts = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.0, 0.0], [0.5, 0.5], [0.8, 0.2], [0.5, 0.5]])
+
+            # 1) No state file -> ZERO capture (protects vLLM warmup / profile_run)
+            self.assertEqual(ctrl.maybe_capture(layer_idx=5, tp_rank=0, hidden_states=x, topk_ids=ids, topk_weights=wts), 0)
+            self.assertFalse(ch.trace_file_path(cdir, 5).is_file())
+
+            # 2) Backbone phase -> captures layer 5 (skipping masked row 2 & rank 1), ignores MTP layer 40
+            ch._write_capture_state(cdir, {"phase": "backbone", "max_tokens": 4})
+            ctrl._last_stat_t = 0.0
+            self.assertEqual(ctrl.maybe_capture(layer_idx=5, tp_rank=1, hidden_states=x, topk_ids=ids, topk_weights=wts), 0)
+            self.assertEqual(ctrl.maybe_capture(layer_idx=40, tp_rank=0, hidden_states=x, topk_ids=ids, topk_weights=wts), 0)
+            got = ctrl.maybe_capture(layer_idx=5, tp_rank=0, hidden_states=x, topk_ids=ids, topk_weights=wts)
+            self.assertEqual(got, 4)  # 5 valid rows capped to max_tokens=4!
+            self.assertEqual(ctrl.maybe_capture(layer_idx=5, tp_rank=0, hidden_states=x, topk_ids=ids, topk_weights=wts), 0)
+
+            meta, x_u16, ids_i16, w_f32 = ch.read_activation_trace(ch.trace_file_path(cdir, 5))
+            self.assertEqual(meta["num_tokens"], 4)
+            self.assertTrue((ids_i16[:, 0] >= 0).all())
+            self.assertEqual(ids_i16.tolist(), [[0, 1], [2, 3], [4, 5], [1, 2]])
+
+            # 3) MTP phase -> captures layer 40, ignores backbone layer 5
+            ch._write_capture_state(cdir, {"phase": "mtp", "max_tokens": 3})
+            ctrl._last_stat_t = 0.0
+            self.assertEqual(ctrl.maybe_capture(layer_idx=40, tp_rank=0, hidden_states=x, topk_ids=ids, topk_weights=wts), 3)
+            meta_m, _, _, _ = ch.read_activation_trace(ch.trace_file_path(cdir, 40))
+            self.assertEqual(meta_m["num_tokens"], 3)
+
+    def test_12_k4_viterbi_and_mixed_rate_v2_sidecar(self) -> None:
+        """Verify K=4 tail-biting Viterbi bit-exactness (>22 dB SQNR) & b12x PER_EXPERT_SCHEMA_V2 parity."""
+        g = torch.Generator(device="cpu").manual_seed(1234)
+        n_tiles = 8 if self.backend.has_k4_cuda_kernel else 4
+        targets = (torch.randn((n_tiles, 256), generator=g) * self.backend.npk_std).to(self.device)
+        packed, recon = self.backend.encode_tiles(targets, bits=4, return_recon=True)
+        self.assertEqual(tuple(packed.shape), (n_tiles, 64))
+        self.assertEqual(packed.dtype, torch.int16)
+
+        edges = qtm.unpack_native_tiles(packed.cpu(), 4)
+        states = qtm.cyclic_states(edges, 4)
+        lut_cpu = qtm.build_npk_lut_fp32("cpu")
+        decoded = lut_cpu[states.reshape(-1)].reshape(n_tiles, 256)
+        self.assertEqual(float((decoded - recon.cpu()).abs().max().item()), 0.0)
+        self.assertEqual(float((decoded - self.backend.decode_tiles(packed, bits=4).cpu()).abs().max().item()), 0.0)
+
+        err = targets.cpu() - decoded
+        sqnr = 10.0 * math.log10(float((targets.cpu() ** 2).sum()) / float((err ** 2).sum()))
+        self.assertGreater(sqnr, 22.0, f"Expected K=4 SQNR > 22.0 dB, got {sqnr:.2f} dB")
+
+        # Validate exact PER_EXPERT_SCHEMA_V2 sidecar tensors & metadata (3 k3 + 1 k4 expert)
+        H, I_loc, I_glob, E, topk = 512, 128, 256, 4, 2
+        rates = torch.tensor([2, 3, 2, 2], dtype=torch.uint8)
+        slots = torch.tensor([0, 0, 1, 2], dtype=torch.int16)
+        pre_s, post_s = qtm.rank_local_coupled_signs(intermediate=I_loc, rank=0, world_size=2, draw=0, device="cpu")
+        suh, d_svh, inter_g = qtm.make_layer_sign_vectors(33, H, E, I_glob)
+        inter_r = torch.cat((inter_g[:, 0, :I_loc], inter_g[:, 1, :I_loc], inter_g[:, 2, :I_loc]), dim=1)
+        w13_s = torch.full((E, 2 * I_loc, H // 32), 124, dtype=torch.uint8)
+        w2_s = torch.full((E, H, I_loc // 32), 124, dtype=torch.uint8)
+        meta = qtm.build_p8_sidecar_metadata(
+            layer=33, rank=0, tp_size=2, num_experts=E, hidden_size=H, local_inter=I_loc,
+            global_intermediate=I_glob, top_k=topk, sign_draw=0, scale_storage="csf",
+            hessian_mode="ldlq", hessian_reg=0.10, pre_signs=pre_s, post_signs=post_s,
+            w13_scale_ue8m0=w13_s, w2_scale_ue8m0=w2_s, expert_rate_u8=rates,
+        )
+        self.assertEqual(meta["schema"], "trellismx-p8-coupled-per-expert-rank.v2")
+        self.assertEqual(meta["rate_set"], "k3,k4")
+        self.assertEqual(meta["experts_k3"], "3")
+        self.assertEqual(meta["experts_k4"], "1")
+        self.assertEqual(len(meta["rate_assignment_sha256"]), 64)
+
+        tensors = {
+            "expert_rate_u8": rates,
+            "expert_slot_u16": slots,
+            "w13_trellis_k3": torch.zeros((2, 3, H // 16, I_loc // 16, 48), dtype=torch.int16),
+            "w2_trellis_k3": torch.zeros((3, I_loc // 16, H // 16, 48), dtype=torch.int16),
+            "w13_trellis_k4": torch.zeros((2, 1, H // 16, I_loc // 16, 64), dtype=torch.int16),
+            "w2_trellis_k4": torch.zeros((1, I_loc // 16, H // 16, 64), dtype=torch.int16),
+            "intermediate_scales_fp16": inter_r,
+            "coupled_sign_draw_u8": torch.zeros((E,), dtype=torch.uint8),
+            "gate_up_suh_fp16": suh,
+            "down_svh_fp16": d_svh,
+        }
+        for pref, pl in (("w13", w13_s), ("w2", w2_s)):
+            rb, bp, exc, exc_i = qtm.encode_row_base_csf_plane(pl)
+            tensors[f"{pref}_scale_csf_base"] = rb
+            tensors[f"{pref}_scale_csf_bitplane"] = bp
+            tensors[f"{pref}_scale_csf_exceptions"] = exc
+            tensors[f"{pref}_scale_csf_exc_index"] = exc_i
+
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "layer_33_rank0.safetensors"
+            qtm.save_safetensors_atomic(fp, tensors, meta)
+            lt, lm = _load_safetensors_full(fp)
+            try:
+                from b12x.moe._shared.p8.p8_coupled_scales import validate_coupled_per_expert_v2_component
+                from b12x.moe.fused_moe.trellismx import TrellisMxMetadata, build_trellismx_weights
+
+                sc_sub = {k: lt[k] for k in ("gate_up_suh_fp16", "intermediate_scales_fp16", "down_svh_fp16", "coupled_sign_draw_u8")}
+                sc_obj = validate_coupled_per_expert_v2_component(
+                    lm, sc_sub, layer=33, rank=0, experts=E, hidden=H, intermediate=I_loc, world_size=2,
+                )
+                self.assertTrue(sc_obj.full_coupled)
+                tmeta = TrellisMxMetadata.from_sidecar(
+                    lm, num_experts=E, hidden_size=H, intermediate_size=I_loc, top_k=topk, global_intermediate_size=I_glob
+                )
+                self.assertTrue(tmeta.per_expert_rates)
+                bw = build_trellismx_weights(lt, tmeta, verify_sha256=True, metadata=lm)
+                self.assertIsNotNone(bw)
+            except ImportError:
+                if os.environ.get("REQUIRE_B12X") == "1":
+                    raise
+
 class TestTrellisMXScheduleCLI(unittest.TestCase):
     """Pure-Python CLI & 2-Spark layer sharding tests (runs on macOS/Linux CI without torch)."""
 
@@ -617,6 +785,112 @@ class TestTrellisMXScheduleCLI(unittest.TestCase):
             "--layers", "0-39", "--num-tokens", "16384", "--dry-run",
         ])
         self.assertEqual(rc, 0)
+
+    def test_11_binary_trace_bucketing_and_v2_cli_offline(self) -> None:
+        """Verify DS41TRC1 binary trace roundtrip, crash truncation resilience, bucketing, and all 5 CLI modes."""
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            tpath = ch.trace_file_path(tdir, 40, heldout=False)
+            x1 = np.arange(3 * 16, dtype=np.uint16).reshape(3, 16)
+            i1 = np.array([[0, 2, 5], [1, 2, 3], [-1, -1, -1]], dtype=np.int16)
+            w1 = np.array([[0.5, 0.5, 0.5], [0.6, 0.5, 0.4], [0.0, 0.0, 0.0]], dtype=np.float32)
+            x2 = (np.arange(2 * 16, dtype=np.uint16) + 100).reshape(2, 16)
+            i2 = np.array([[2, 4, 7], [0, 3, 6]], dtype=np.int16)
+            w2 = np.array([[0.7, 0.5, 0.3], [0.9, 0.3, 0.3]], dtype=np.float32)
+
+            self.assertEqual(ch.append_activation_trace_chunk(tpath, layer_idx=40, x_bf16_u16=x1, topk_ids_i16=i1, topk_weights_f32=w1), 3)
+            self.assertEqual(ch.append_activation_trace_chunk(tpath, layer_idx=40, x_bf16_u16=x2, topk_ids_i16=i2, topk_weights_f32=w2), 2)
+            # Append simulated truncated trailing bytes (power-loss resilience)
+            with tpath.open("ab") as fh:
+                fh.write(struct.pack("<I", 99) + b"\x00" * 17)
+
+            meta, xr, ir, wr = ch.read_activation_trace(tpath)
+            self.assertEqual(meta["layer"], 40)
+            self.assertEqual(meta["hidden_size"], 16)
+            self.assertEqual(meta["topk"], 3)
+            self.assertEqual(meta["num_tokens"], 5)
+            np.testing.assert_array_equal(xr, np.concatenate([x1, x2], axis=0))
+            np.testing.assert_array_equal(ir, np.concatenate([i1, i2], axis=0))
+            np.testing.assert_allclose(wr, np.concatenate([w1, w2], axis=0))
+
+            # Expert bucketing ignores masked -1/0 row and sorts cleanly
+            st, sw, off = ch._bucket_routed_tokens(ir, wr, num_experts=8)
+            self.assertEqual(int(off[2 + 1] - off[2]), 3)  # expert 2 routed on tokens 0, 1, 3
+            self.assertEqual(st[off[2] : off[3]].tolist(), [0, 1, 3])
+            self.assertEqual(int(off[-1]), 12)  # 4 valid tokens * topk=3
+
+            # MTP Hessian lookup supports both layer_40.pt and mtp_00.pt
+            mtp_h = tdir / "mtp_00.pt"
+            mtp_h.write_bytes(b"stub")
+            self.assertEqual(qtm._find_layer_hessian_path(tdir, 40), mtp_h)
+
+            # Fix-F safety: installing engine capture hook must NOT import torch
+            ctrl = ch.install_engine_capture_hooks(tdir, capture_rank=0)
+            self.assertIsNotNone(ctrl)
+            if not HAS_TORCH:
+                self.assertNotIn("torch", sys.modules)
+
+            # All 5 CLI modes pass --dry-run offline
+            self.assertEqual(ch.main(["--mode", "capture-serve", "--capture-dir", str(tdir), "--dry-run", "--", "vllm", "serve", "/tmp/m"]), 0)
+            self.assertEqual(ch.main(["--mode", "drive-client", "--capture-dir", str(tdir), "--dry-run"]), 0)
+            self.assertEqual(
+                ch.main([
+                    "--mode", "reduce-traces", "--model-dir", "/tmp/m", "--trace-dir", str(tdir),
+                    "--output-dir", str(tdir / "h"), "--layers", "0-39", "--include-mtp",
+                    "--worker-rank", "0", "--num-workers", "2", "--dry-run",
+                ]),
+                0,
+            )
+            self.assertEqual(
+                ch.main([
+                    "--mode", "eval-sidecars", "--model-dir", "/tmp/m", "--trace-dir", str(tdir),
+                    "--sidecar-a", str(tdir / "a"), "--sidecar-b", str(tdir / "b"),
+                    "--eval-layer", "33", "--dry-run",
+                ]),
+                0,
+            )
+
+    def test_13_expert_heatmap_and_hot_k4_selection_offline(self) -> None:
+        """Verify 43L expert heatmap summary, 2-worker atomic merge, and opt-in Mixed-K selection."""
+        counts_bb = [1000 if i < 19 else 10 for i in range(384)]
+        counts_mtp = [500 if i in (2, 7, 11, 19, 42, 99) else 5 for i in range(128)]
+        e_bb = ch.summarize_expert_heatmap_entry(33, counts_bb, hot_frac=0.05)
+        e_mtp = ch.summarize_expert_heatmap_entry(40, counts_mtp, hot_frac=0.05, mtp_index=0)
+        self.assertEqual(len(e_bb["top_5pct_experts"]), 19)
+        self.assertEqual(set(e_bb["top_5pct_experts"]), set(range(19)))
+        self.assertGreater(e_bb["top_5pct_share"], 0.80)
+        self.assertGreater(e_bb["gini"], 0.70)
+        self.assertEqual(set(e_mtp["top_5pct_experts"]), {2, 7, 11, 19, 42, 99})
+
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td)
+            ch._update_expert_heatmap(output_dir=hdir, heatmap_entries={33: e_bb}, worker_rank=0, num_workers=2)
+            hm_path = ch._update_expert_heatmap(output_dir=hdir, heatmap_entries={40: e_mtp}, worker_rank=1, num_workers=2)
+            merged = json.loads(hm_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["num_layers_present"], 2)
+            self.assertEqual(qtm.resolve_hot_k4_experts(33, 384, heatmap_path=hm_path, hot_k4_frac=0.05), set(range(19)))
+            self.assertEqual(qtm.resolve_hot_k4_experts(40, 128, heatmap_path=hm_path, hot_k4_frac=0.05), {2, 7, 11, 19, 42, 99})
+            self.assertEqual(qtm.resolve_hot_k4_experts(33, 384, heatmap_path=hm_path, hot_k4_frac=0.0), set())
+            self.assertEqual(qtm.resolve_hot_k4_experts(33, 384, explicit_experts=[0, 5, 9]), {0, 5, 9})
+            rc = qtm.main([
+                "--model-dir", "/tmp/none", "--output-dir", str(hdir / "out"),
+                "--native-layers", "", "--include-mtp", "--hot-k4-heatmap", str(hm_path),
+                "--hot-k4-frac", "0.05", "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+
+    def test_14_ldlq_w2_mode_cli_offline(self) -> None:
+        """Verify --ldlq-w2-mode choices (auto/ldlq/none) and default parse cleanly."""
+        parser = qtm.build_arg_parser()
+        default_ns = parser.parse_args(["--model-dir", "/tmp/m", "--output-dir", "/tmp/o"])
+        self.assertEqual(default_ns.ldlq_w2_mode, "auto")
+        for mode in ("auto", "ldlq", "none"):
+            rc = qtm.main([
+                "--model-dir", "/tmp/none", "--output-dir", "/tmp/out_w2",
+                "--native-layers", "", "--include-mtp", "--hessian-mode", "ldlq",
+                "--ldlq-w2-mode", mode, "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

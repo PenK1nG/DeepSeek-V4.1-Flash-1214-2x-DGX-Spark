@@ -1,0 +1,141 @@
+{
+  "timestamp_utc": "2026-12-16T02:31:09Z",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "base_url": "http://127.0.0.1:8001/v1",
+  "passed": 13,
+  "total": 13,
+  "results": [
+    {
+      "gate": "determinism",
+      "case": "temp0_x3",
+      "passed": true,
+      "detail": "exact_match=True (1 unique/3), sum_197=True, sample='2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37\\nSum: 197'",
+      "latency_s": 1.616,
+      "metrics": {
+        "exact_match": true,
+        "unique_outputs": 1,
+        "sum_197": true
+      }
+    },
+    {
+      "gate": "niah",
+      "case": "depth_1024_pos_50pct",
+      "passed": true,
+      "detail": "expected=K97T-VSZQ-4ZXU got='K97T-VSZQ-4ZXU'",
+      "latency_s": 0.75,
+      "metrics": {
+        "depth_tokens": 1024,
+        "position": 0.5
+      }
+    },
+    {
+      "gate": "niah",
+      "case": "depth_4096_pos_0pct",
+      "passed": true,
+      "detail": "expected=AZX7-EEHV-94TP got='AZX7-EEHV-94TP'",
+      "latency_s": 1.542,
+      "metrics": {
+        "depth_tokens": 4096,
+        "position": 0.0
+      }
+    },
+    {
+      "gate": "niah",
+      "case": "depth_4096_pos_50pct",
+      "passed": true,
+      "detail": "expected=2S5Y-2HB4-UY6D got='2S5Y-2HB4-UY6D'",
+      "latency_s": 1.612,
+      "metrics": {
+        "depth_tokens": 4096,
+        "position": 0.5
+      }
+    },
+    {
+      "gate": "niah",
+      "case": "depth_4096_pos_100pct",
+      "passed": true,
+      "detail": "expected=U5TW-MLBN-EAGF got='U5TW-MLBN-EAGF'",
+      "latency_s": 1.578,
+      "metrics": {
+        "depth_tokens": 4096,
+        "position": 1.0
+      }
+    },
+    {
+      "gate": "niah",
+      "case": "depth_16384_pos_0pct",
+      "passed": true,
+      "detail": "expected=H33D-EEDA-GDR8 got='H33D-EEDA-GDR8'",
+      "latency_s": 5.298,
+      "metrics": {
+        "depth_tokens": 16384,
+        "position": 0.0
+      }
+    },
+    {
+      "gate": "niah",
+      "case": "depth_16384_pos_50pct",
+      "passed": true,
+      "detail": "expected=EAXN-ZTH6-L2MD got='EAXN-ZTH6-L2MD'",
+      "latency_s": 5.333,
+      "metrics": {
+        "depth_tokens": 16384,
+        "position": 0.5
+      }
+    },
+    {
+      "gate": "niah",
+      "case": "depth_16384_pos_100pct",
+      "passed": true,
+      "detail": "expected=Q7LU-KFAB-P7JN got='Q7LU-KFAB-P7JN'",
+      "latency_s": 3.2,
+      "metrics": {
+        "depth_tokens": 16384,
+        "position": 1.0
+      }
+    },
+    {
+      "gate": "literal_tokenization",
+      "case": "tokenize_messages_no_control_id_leak",
+      "passed": true,
+      "detail": "only template boundary control IDs emitted (0 user literal leaks)",
+      "latency_s": 0.0,
+      "metrics": {
+        "token_count": 65,
+        "leaks": []
+      }
+    },
+    {
+      "gate": "literal_tokenization",
+      "case": "live_user_code_guard",
+      "passed": true,
+      "detail": "out='COUNT=6 SENTINEL=SAFE-LITERAL-7741' spurious_tool_calls=0",
+      "latency_s": 0.46,
+      "metrics": null
+    },
+    {
+      "gate": "literal_tokenization",
+      "case": "reject_raw_image_tag_in_user_text",
+      "passed": true,
+      "detail": "rejected raw <\uff5cdeepseek_image\uff5c> in user text with HTTP 400",
+      "latency_s": 0.004,
+      "metrics": null
+    },
+    {
+      "gate": "parallel_dsml_tools",
+      "case": "parallel_2_calls",
+      "passed": true,
+      "detail": "parsed 2 parallel tool calls: ['get_cluster_metric', 'read_sensor_log']",
+      "latency_s": 1.454,
+      "metrics": null
+    },
+    {
+      "gate": "multimodal_tool_blocks",
+      "case": "raw_image_tag_in_tool_guard",
+      "passed": true,
+      "detail": "chat_template rejected raw <\uff5cdeepseek_image\uff5c> in tool_result with HTTP 400 (Gotcha #3 expected)",
+      "latency_s": 0.0,
+      "metrics": null
+    }
+  ]
+}
