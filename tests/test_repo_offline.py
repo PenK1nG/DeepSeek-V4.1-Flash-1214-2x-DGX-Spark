@@ -23,7 +23,11 @@ sys.path.insert(0, str(ROOT / "evals"))
 import benchmark_1214  # noqa: E402
 import eval_1214  # noqa: E402
 import eval_realworld_scenarios  # noqa: E402
+import prefix_router  # noqa: E402
 import ring_download  # noqa: E402
+import spark_probe  # noqa: E402
+import spark_tune  # noqa: E402
+import step_breakdown  # noqa: E402
 
 
 class _MockOriginServer:
@@ -409,6 +413,7 @@ class EnvTemplateTests(unittest.TestCase):
             "MAX_PARALLEL_PREFILLS=1",
             "ENABLE_VISION=0",
             "APISERVER_MODE=colocated",
+            "APISERVER_MEMORY_LIMIT=8g",
             "ADAPTIVE_VERIFICATION_ROW_COST=0.035",
             "COPY_DRAFTS_MAX_DRAFTS=31",
             "B12X_P8_UNIFORM_GEN2=1",
@@ -421,11 +426,26 @@ class EnvTemplateTests(unittest.TestCase):
             "SPARK_TRELLISMX_FUSED_SP_DEQUANT=1",
             "SPARK_DSPARK_CHAINED=0",
             "SPARK_CROSS_SESSION_COPY=0",
+            "SPARK_CROSS_SESSION_QHASH=1",
+            "SPARK_CROSS_SESSION_NONGREEDY=1",
+            "SPARK_CROSS_SESSION_COPY_DIR=",
+            "SPARK_EXPERT_BUDGET=0",
+            "SPARK_EXPERT_BUDGET_P=0.95",
+            "SPARK_EXPERT_BUDGET_KCAP=0",
+            "SPARK_EXPERT_BUDGET_MAX_M=512",
+            "SPARK_EXPERT_BUDGET_CTRL=",
+            "SPARK_ATTACH_DIR=",
             "OMP_NUM_THREADS=2",
             "KV_NVME_ENABLE=",
             "KV_NVME_CAPACITY_GIB=64",
             "KV_NVME_QUEUE_DEPTH=16",
             "KV_NVME_VERIFY_CRC=1",
+            "SPARK_REPLICA_ID=",
+            "SPARK_KV_SHARED_DIR=",
+            "SPARK_KV_PEER_URLS=",
+            "ROUTER_BACKENDS=",
+            "ROUTER_PORT=8080",
+            "ROUTER_MAX_INFLIGHT_SKEW=2",
             "SPARK_TRELLISMX_CSF_INLINE_SCALES=auto",
             "SPARK_TRELLISMX_GROUPED_TILE_M=0",
             "SPARK_TRELLISMX_PREFILL_CHUNK=0",
@@ -450,6 +470,56 @@ class EnvTemplateTests(unittest.TestCase):
         ]
         for key in required_keys:
             self.assertIn(key, text, f"Missing required key {key} in .env.example")
+
+
+class EngineeringToolingF4Tests(unittest.TestCase):
+    def test_spark_probe_and_attach_offline(self) -> None:
+        self.assertEqual(spark_probe.run_offline_self_test(), 0)
+        rep = spark_probe.run_probe(ROOT)
+        self.assertEqual(rep["schema_version"], 1)
+        self.assertIn(rep["overall"], ("ready", "partial", "unavailable"))
+        names = {c["name"] for c in rep["checks"]}
+        self.assertIn("plugin_hook", names)
+        self.assertIn("cross_session_copy_hook", names)
+        self.assertIn("expert_budget_hook", names)
+        self.assertIn("attach_ledger", names)
+        self.assertIn("expert_budget_kernel", names)
+
+    def test_step_breakdown_interval_math_and_offline_self_test(self) -> None:
+        self.assertEqual(step_breakdown.run_offline_self_test(), 0)
+        # Verify exact set difference: comm [2, 8] \ compute [0, 5] = [5, 8] (dur = 3)
+        diff = step_breakdown.subtract_intervals([(2.0, 8.0)], [(0.0, 5.0)])
+        self.assertEqual(diff, [(5.0, 8.0)])
+        self.assertAlmostEqual(step_breakdown.interval_total(diff), 3.0)
+        self.assertEqual(step_breakdown.infer_rank_from_path(pathlib.Path("tp1_trace.json.gz"), 0), 1)
+
+    def test_spark_tune_parsing_and_offline_self_test(self) -> None:
+        arms = spark_tune.parse_features("cross_session_copy,custom_eb:SPARK_EXPERT_BUDGET=1;SPARK_EXPERT_BUDGET_P=0.92")
+        self.assertEqual([a["name"] for a in arms], ["baseline", "cross_session_copy", "custom_eb"])
+        self.assertTrue(arms[1]["lossless"])
+        self.assertFalse(arms[2]["lossless"])
+        self.assertEqual(arms[2]["env"]["SPARK_EXPERT_BUDGET_P"], "0.92")
+        self.assertGreaterEqual(len(spark_tune.load_prompts("builtin")), 4)
+        self.assertEqual(spark_tune.run_offline_self_test(), 0)
+
+    def test_prefix_router_f5_hashing_and_offline_self_test(self) -> None:
+        # Shared 256-tok-aligned system prompt produces identical affinity key across different user turns
+        sys_prompt = "SHARED_CODEBASE_CONTEXT " * 80
+        k1, _ = prefix_router.extract_prefix_keys(
+            {},
+            {"model": "DeepSeek-V4.1-Flash-1214", "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "Q1"}]},
+        )
+        k2, _ = prefix_router.extract_prefix_keys(
+            {},
+            {"model": "DeepSeek-V4.1-Flash-1214", "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "Q2"}]},
+        )
+        self.assertEqual(k1, k2)
+        # Prometheus metrics parser extracts running/waiting/kv_usage cleanly
+        r, w, kv = prefix_router.parse_prometheus_metrics(
+            "vllm:num_requests_running{m=\"x\"} 3.0\nvllm:num_requests_waiting 1\nvllm:kv_cache_usage_perc 0.42\n"
+        )
+        self.assertEqual((r, w, kv), (3.0, 1.0, 0.42))
+        self.assertEqual(prefix_router.run_offline_self_test(), 0)
 
 
 if __name__ == "__main__":

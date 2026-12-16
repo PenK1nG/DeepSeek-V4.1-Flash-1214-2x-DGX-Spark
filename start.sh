@@ -27,9 +27,9 @@
 #        100% raw native OCP MXFP4 + DS41EPK2 Mode-2 2-bit E8M0 LUT (-6.01 GiB/n)
 #        + io_uring O_DIRECT Two-Wave Split-MoE + PIECEWISE breakable graphs.
 #
-#  Opt-in Vision + PyAV Video (`ENABLE_VISION=1`, 524K context):
+#  Multimodal Vision + PyAV Video (`ENABLE_VISION=1`, 524K context):
 #    ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 \
-#      SPARK_ENGRAM_SLRU=0 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve
+#      SPARK_ENGRAM_SLRU_BUDGET_MIB=64 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve
 #
 #  GB10 / SM121 HARD SAFETY INVARIANTS (enforced by doctor & CI):
 #    * NEVER pass `--load-format dummy` (upcasts weights -> hard-freezes GB10)
@@ -68,6 +68,11 @@
 #    ./start.sh bench [args...]     # run scripts/benchmark_1214.py (baseline + c<=10 + APC)
 #    ./start.sh eval  [args...]     # run evals/eval_1214.py (determinism, NIAH, Gotcha #2/#3, DSML)
 #    ./start.sh realworld [args...] # run scripts/eval_realworld_scenarios.py (4 core + --vision)
+#    ./start.sh probe     [args...] # zero-GPU static pre-flight probe (hooks, .so libs, engine AST)
+#    ./start.sh attach    [args...] # live hook status via GET /v1/spark/status or SPARK_ATTACH_DIR
+#    ./start.sh breakdown [args...] # multi-rank Chrome trace decode-step & RoCE skew analyzer
+#    ./start.sh tune      [args...] # business-workload ablation tuner (plan|run|report|auto)
+#    ./start.sh router    [args...] # Layer 1 multi-pair prefix-affinity + bounded-load SSE router
 #    DRY_RUN=1 ./start.sh <cmd>     # validate config & print planned commands without touching hosts
 #
 #  Drop-in 1017 Gateway Compatibility (:8089 -> 127.0.0.1:8001):
@@ -242,6 +247,7 @@ HOST_BIND="${HOST_BIND:-0.0.0.0}"
 PORT="${PORT:-8001}"
 DIST_PORT="${DIST_PORT:-26400}"
 APISERVER_MODE="${APISERVER_MODE:-colocated}"
+APISERVER_MEMORY_LIMIT="${APISERVER_MEMORY_LIMIT:-8g}"
 DP_RPC_PORT="${DP_RPC_PORT:-13345}"
 API_KEY="${API_KEY:-}"
 
@@ -310,9 +316,27 @@ SPARK_TRELLISMX_OVERLAP_SHARED="${SPARK_TRELLISMX_OVERLAP_SHARED:-1}"
 SPARK_TRELLISMX_FUSED_SP_DEQUANT="${SPARK_TRELLISMX_FUSED_SP_DEQUANT:-1}"
 SPARK_LM_HEAD_FP8="${SPARK_LM_HEAD_FP8:-auto}"
 SPARK_ENGRAM_SLRU="${SPARK_ENGRAM_SLRU:-1}"
-SPARK_ENGRAM_SLRU_BUDGET_MIB="${SPARK_ENGRAM_SLRU_BUDGET_MIB:-128}"
+ENABLE_VISION="${ENABLE_VISION:-0}"
+if [[ -z "${SPARK_ENGRAM_SLRU_BUDGET_MIB:-}" ]]; then
+  if [[ "${ENABLE_VISION}" == "1" ]]; then
+    SPARK_ENGRAM_SLRU_BUDGET_MIB="64"
+  else
+    SPARK_ENGRAM_SLRU_BUDGET_MIB="128"
+  fi
+fi
 SPARK_DSPARK_CHAINED="${SPARK_DSPARK_CHAINED:-0}"
+# v0.4.0 Zero-Host-Sync Cross-Session Recall + qhash + non-greedy + Expert Budget + Attach Ledger
 SPARK_CROSS_SESSION_COPY="${SPARK_CROSS_SESSION_COPY:-0}"
+SPARK_CROSS_SESSION_QHASH="${SPARK_CROSS_SESSION_QHASH:-1}"
+SPARK_CROSS_SESSION_NONGREEDY="${SPARK_CROSS_SESSION_NONGREEDY:-1}"
+SPARK_CROSS_SESSION_COPY_DIR="${SPARK_CROSS_SESSION_COPY_DIR:-}"
+SPARK_EXPERT_BUDGET="${SPARK_EXPERT_BUDGET:-0}"
+SPARK_EXPERT_BUDGET_P="${SPARK_EXPERT_BUDGET_P:-0.95}"
+SPARK_EXPERT_BUDGET_KCAP="${SPARK_EXPERT_BUDGET_KCAP:-0}"
+SPARK_EXPERT_BUDGET_MAX_M="${SPARK_EXPERT_BUDGET_MAX_M:-512}"
+SPARK_EXPERT_BUDGET_CTRL="${SPARK_EXPERT_BUDGET_CTRL:-}"
+SPARK_ATTACH_DIR="${SPARK_ATTACH_DIR:-${HOME}/.cache/deepseek-v41-1214/attach}"
+WORKER_ATTACH_DIR="${WORKER_ATTACH_DIR:-}"
 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 
 # Persistent NVMe 500K KV Ring Store (csrc/kv_nvme_store + /v1/kv/prewarm)
@@ -321,6 +345,18 @@ WORKER_KV_NVME_DIR="${WORKER_KV_NVME_DIR:-}"
 KV_NVME_CAPACITY_GIB="${KV_NVME_CAPACITY_GIB:-64}"
 KV_NVME_QUEUE_DEPTH="${KV_NVME_QUEUE_DEPTH:-16}"
 KV_NVME_VERIFY_CRC="${KV_NVME_VERIFY_CRC:-1}"
+
+# Multi-Pair Spark Cluster Cache Reuse & Prefix Router (F5)
+SPARK_REPLICA_ID="${SPARK_REPLICA_ID:-}"
+SPARK_KV_SHARED_DIR="${SPARK_KV_SHARED_DIR:-}"
+WORKER_KV_SHARED_DIR="${WORKER_KV_SHARED_DIR:-}"
+SPARK_KV_PEER_URLS="${SPARK_KV_PEER_URLS:-}"
+SPARK_KV_PEER_API_KEY="${SPARK_KV_PEER_API_KEY:-}"
+SPARK_KV_PEER_TIMEOUT_S="${SPARK_KV_PEER_TIMEOUT_S:-}"
+ROUTER_BACKENDS="${ROUTER_BACKENDS:-}"
+ROUTER_HOST="${ROUTER_HOST:-0.0.0.0}"
+ROUTER_PORT="${ROUTER_PORT:-8080}"
+ROUTER_MAX_INFLIGHT_SKEW="${ROUTER_MAX_INFLIGHT_SKEW:-2}"
 
 ENC_PIN_RATIO="${ENC_PIN_RATIO:-1.0}"
 ENABLE_E8M0_LUT2="${ENABLE_E8M0_LUT2:-1}"
@@ -348,7 +384,6 @@ VLLM_DSV41_STRUCTURAL_DSML="${VLLM_DSV41_STRUCTURAL_DSML:-1}"
 TOKENIZER_MODE="${TOKENIZER_MODE:-deepseek_v41}"
 TOOL_CALL_PARSER="${TOOL_CALL_PARSER:-deepseek_v41}"
 REASONING_PARSER="${REASONING_PARSER:-deepseek_v41}"
-ENABLE_VISION="${ENABLE_VISION:-0}"
 
 # Architecture & fabric pins
 TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-12.1a}"
@@ -538,6 +573,12 @@ validate_config() {
     auto|mxfp8|scaled_mm|0|off|false) ;;
     *) error "SPARK_LM_HEAD_FP8 must be auto|mxfp8|scaled_mm|0 (got '${SPARK_LM_HEAD_FP8}')"; exit 1 ;;
   esac
+  for bool_var in SPARK_CROSS_SESSION_COPY SPARK_CROSS_SESSION_QHASH SPARK_CROSS_SESSION_NONGREEDY SPARK_EXPERT_BUDGET; do
+    case "${!bool_var}" in
+      0|1|true|false|on|off) ;;
+      *) error "${bool_var} must be 0|1|true|false|on|off (got '${!bool_var}')"; exit 1 ;;
+    esac
+  done
 
   # 3. Validate numeric engine levers & GB10 hard container memory cap
   python3 - \
@@ -557,7 +598,12 @@ validate_config() {
     "${VLLM_CUDA_PREALLOC_POOL_MIB}" \
     "${NCCL_BUFFSIZE}" \
     "${MEMGUARD_MIN_AVAIL_MIB}" \
-    "${MEMGUARD_POLL_SEC}" <<'PY'
+    "${MEMGUARD_POLL_SEC}" \
+    "${SPARK_EXPERT_BUDGET_P}" \
+    "${SPARK_EXPERT_BUDGET_KCAP}" \
+    "${SPARK_EXPERT_BUDGET_MAX_M}" \
+    "${ROUTER_PORT}" \
+    "${ROUTER_MAX_INFLIGHT_SKEW}" <<'PY'
 import re
 import sys
 
@@ -578,6 +624,11 @@ prealloc_mib = int(sys.argv[14])
 nccl_buffsize = int(sys.argv[15])
 memguard_min_mib = int(sys.argv[16])
 memguard_poll_sec = float(sys.argv[17])
+eb_p = float(sys.argv[18])
+eb_kcap = int(sys.argv[19])
+eb_max_m = int(sys.argv[20])
+router_port = int(sys.argv[21])
+router_skew = int(sys.argv[22])
 
 assert 0.0 <= enc_pin <= 1.0, f"ENC_PIN_RATIO must be in [0.0, 1.0], got {enc_pin}"
 assert 1 <= qd <= 128, f"NVME_URING_QD must be in [1, 128], got {qd}"
@@ -592,6 +643,11 @@ assert 0 <= prealloc_mib <= 8192, f"VLLM_CUDA_PREALLOC_POOL_MIB must be in [0, 8
 assert 65536 <= nccl_buffsize <= 67108864, f"NCCL_BUFFSIZE must be in [65536, 67108864], got {nccl_buffsize}"
 assert 512 <= memguard_min_mib <= 16384, f"MEMGUARD_MIN_AVAIL_MIB must be in [512, 16384], got {memguard_min_mib}"
 assert 0.05 <= memguard_poll_sec <= 5.0, f"MEMGUARD_POLL_SEC must be in [0.05, 5.0], got {memguard_poll_sec}"
+assert 0.50 <= eb_p <= 1.00, f"SPARK_EXPERT_BUDGET_P must be in [0.50, 1.00], got {eb_p}"
+assert 0 <= eb_kcap <= 384, f"SPARK_EXPERT_BUDGET_KCAP must be in [0, 384], got {eb_kcap}"
+assert 1 <= eb_max_m <= 4096, f"SPARK_EXPERT_BUDGET_MAX_M must be in [1, 4096], got {eb_max_m}"
+assert 1 <= router_port <= 65535, f"ROUTER_PORT must be in [1, 65535], got {router_port}"
+assert 1 <= router_skew <= 64, f"ROUTER_MAX_INFLIGHT_SKEW must be in [1, 64], got {router_skew}"
 
 m = re.fullmatch(r"(\d+)([gGmM])", mem_limit)
 assert m, f"DOCKER_MEMORY_LIMIT must be a safe GB10 cap like 112g (got {mem_limit!r})"
@@ -621,7 +677,7 @@ PY
     warn "TRANSPORT_MODE=tcp-ring disables RoCE AllReduce (overriding VLLM_ENABLE_ROCE_ALLREDUCE=1 -> 0)"
   fi
 
-  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_ENGRAM_SLRU SPARK_DSPARK_CHAINED SPARK_CROSS_SESSION_COPY KV_NVME_ENABLE KV_NVME_VERIFY_CRC; do
+  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_ENGRAM_SLRU SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC; do
     local val="${!flag_name}"
     case "${val}" in
       0|1) ;;
@@ -1179,6 +1235,13 @@ build_common_docker_env_args() {
     -e "SPARK_TRELLISMX_FUSED_SP_DEQUANT=${SPARK_TRELLISMX_FUSED_SP_DEQUANT}"
     -e "SPARK_DSPARK_CHAINED=${SPARK_DSPARK_CHAINED}"
     -e "SPARK_CROSS_SESSION_COPY=${SPARK_CROSS_SESSION_COPY}"
+    -e "SPARK_CROSS_SESSION_QHASH=${SPARK_CROSS_SESSION_QHASH}"
+    -e "SPARK_CROSS_SESSION_NONGREEDY=${SPARK_CROSS_SESSION_NONGREEDY}"
+    -e "SPARK_EXPERT_BUDGET=${SPARK_EXPERT_BUDGET}"
+    -e "SPARK_EXPERT_BUDGET_P=${SPARK_EXPERT_BUDGET_P}"
+    -e "SPARK_EXPERT_BUDGET_KCAP=${SPARK_EXPERT_BUDGET_KCAP}"
+    -e "SPARK_EXPERT_BUDGET_MAX_M=${SPARK_EXPERT_BUDGET_MAX_M}"
+    -e "SPARK_ATTACH_DIR=/tmp/spark-ds41-attach"
     -e "VLLM_DS41_EXPERT_SLOTS=${VLLM_DS41_EXPERT_SLOTS}"
     -e "VLLM_USE_BREAKABLE_CUDAGRAPH=${VLLM_USE_BREAKABLE_CUDAGRAPH}"
     -e "MAX_CUDAGRAPH_CAPTURE_SIZE=${MAX_CUDAGRAPH_CAPTURE_SIZE}"
@@ -1220,6 +1283,18 @@ build_common_docker_env_args() {
     if [[ -n "${SPARK_TRELLISMX_MAC_OVERRIDE}" ]]; then
       COMMON_DOCKER_ENV+=(-e "SPARK_TRELLISMX_MAC_OVERRIDE=${SPARK_TRELLISMX_MAC_OVERRIDE}")
     fi
+  fi
+  if [[ -n "${SPARK_REPLICA_ID}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_REPLICA_ID=${SPARK_REPLICA_ID}")
+  fi
+  if [[ -n "${SPARK_KV_PEER_URLS}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_KV_PEER_URLS=${SPARK_KV_PEER_URLS}")
+  fi
+  if [[ -n "${SPARK_KV_PEER_API_KEY}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_KV_PEER_API_KEY=${SPARK_KV_PEER_API_KEY}")
+  fi
+  if [[ -n "${SPARK_KV_PEER_TIMEOUT_S}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_KV_PEER_TIMEOUT_S=${SPARK_KV_PEER_TIMEOUT_S}")
   fi
 }
 
@@ -1650,8 +1725,31 @@ launch() {
   local head_kv_nvme_vol=() worker_kv_nvme_vol=()
   local worker_kv_dir="${WORKER_KV_NVME_DIR:-${worker_cache_root}/kv-nvme}"
   if [[ "${KV_NVME_ENABLE}" == "1" ]]; then
-    head_kv_nvme_vol=(-v "${KV_NVME_DIR}:/var/cache/deepseek-kv")
-    worker_kv_nvme_vol=(-v "${worker_kv_dir}:/var/cache/deepseek-kv")
+    head_kv_nvme_vol=(-v "${KV_NVME_DIR}:/var/cache/deepseek-kv" -e "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin")
+    worker_kv_nvme_vol=(-v "${worker_kv_dir}:/var/cache/deepseek-kv" -e "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin")
+  fi
+  local head_kv_shared_vol=() worker_kv_shared_vol=()
+  local worker_kv_shared_dir="${WORKER_KV_SHARED_DIR:-${SPARK_KV_SHARED_DIR}}"
+  if [[ -n "${SPARK_KV_SHARED_DIR}" ]]; then
+    head_kv_shared_vol=(-v "${SPARK_KV_SHARED_DIR}:/var/cache/deepseek-kv-shared" -e "SPARK_KV_SHARED_DIR=/var/cache/deepseek-kv-shared")
+    worker_kv_shared_vol=(-v "${worker_kv_shared_dir}:/var/cache/deepseek-kv-shared" -e "SPARK_KV_SHARED_DIR=/var/cache/deepseek-kv-shared")
+  fi
+
+  local worker_attach_dir="${WORKER_ATTACH_DIR:-${worker_cache_root}/attach}"
+  local head_attach_vol=(-v "${SPARK_ATTACH_DIR}:/tmp/spark-ds41-attach")
+  local worker_attach_vol=(-v "${worker_attach_dir}:/tmp/spark-ds41-attach")
+  local head_copy_dir_vol=()
+  if [[ -n "${SPARK_CROSS_SESSION_COPY_DIR}" ]]; then
+    head_copy_dir_vol=(-v "${SPARK_CROSS_SESSION_COPY_DIR}:/var/cache/deepseek-copy" -e "SPARK_CROSS_SESSION_COPY_DIR=/var/cache/deepseek-copy")
+  fi
+  local head_eb_ctrl_vol=() worker_eb_ctrl_vol=()
+  local head_eb_ctrl_dir="" worker_eb_ctrl_dir="" eb_ctrl_base=""
+  if [[ -n "${SPARK_EXPERT_BUDGET_CTRL}" ]]; then
+    head_eb_ctrl_dir="$(dirname "${SPARK_EXPERT_BUDGET_CTRL}")"
+    eb_ctrl_base="$(basename "${SPARK_EXPERT_BUDGET_CTRL}")"
+    worker_eb_ctrl_dir="${WORKER_EXPERT_BUDGET_CTRL_DIR:-${head_eb_ctrl_dir}}"
+    head_eb_ctrl_vol=(-v "${head_eb_ctrl_dir}:/var/cache/deepseek-eb-ctrl" -e "SPARK_EXPERT_BUDGET_CTRL=/var/cache/deepseek-eb-ctrl/${eb_ctrl_base}")
+    worker_eb_ctrl_vol=(-v "${worker_eb_ctrl_dir}:/var/cache/deepseek-eb-ctrl" -e "SPARK_EXPERT_BUDGET_CTRL=/var/cache/deepseek-eb-ctrl/${eb_ctrl_base}")
   fi
 
   local head_apiserver_args=()
@@ -1681,6 +1779,9 @@ launch() {
     -v "${WORKER_MODEL_DIR}:/models/raw:ro"
     ${worker_profile_vols[@]+"${worker_profile_vols[@]}"}
     ${worker_kv_nvme_vol[@]+"${worker_kv_nvme_vol[@]}"}
+    ${worker_kv_shared_vol[@]+"${worker_kv_shared_vol[@]}"}
+    ${worker_attach_vol[@]}
+    ${worker_eb_ctrl_vol[@]+"${worker_eb_ctrl_vol[@]}"}
     -v "${worker_cache_root}/triton:/root/.triton"
     -v "${worker_cache_root}/flashinfer:/root/.cache/flashinfer"
     -v "${worker_cache_root}/jit:/cache/jit"
@@ -1716,6 +1817,10 @@ launch() {
     -v "${MODEL_DIR}:/models/raw:ro"
     ${head_profile_vols[@]+"${head_profile_vols[@]}"}
     ${head_kv_nvme_vol[@]+"${head_kv_nvme_vol[@]}"}
+    ${head_kv_shared_vol[@]+"${head_kv_shared_vol[@]}"}
+    ${head_attach_vol[@]}
+    ${head_copy_dir_vol[@]+"${head_copy_dir_vol[@]}"}
+    ${head_eb_ctrl_vol[@]+"${head_eb_ctrl_vol[@]}"}
     -v "${TRITON_CACHE_DIR}:/root/.triton"
     -v "${FLASHINFER_CACHE_DIR}:/root/.cache/flashinfer"
     -v "${JIT_CACHE_DIR}:/cache/jit"
@@ -1746,8 +1851,12 @@ launch() {
     printf ' %q' "${head_docker_cmd[@]}"
     printf '\n'
     if [[ "${APISERVER_MODE}" == "offnode" ]]; then
-      info "[DRY_RUN] Off-node CPU APIServer (run on 3rd host — 0 MiB GPU, frees +1.57 GiB UMA on head):"
-      info "  vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
+      local offnode_kv_shared_flags=""
+      if [[ -n "${SPARK_KV_SHARED_DIR}" ]]; then
+        offnode_kv_shared_flags=" -v ${SPARK_KV_SHARED_DIR}:/var/cache/deepseek-kv-shared -e SPARK_KV_SHARED_DIR=/var/cache/deepseek-kv-shared"
+      fi
+      info "[DRY_RUN] Off-node CPU APIServer (run on 3rd host — --memory ${APISERVER_MEMORY_LIMIT}, 0 MiB GPU, frees +1.57 GiB UMA on head):"
+      info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
     fi
     if [[ "${MEMGUARD_ENABLE}" == "1" ]]; then
       info "[DRY_RUN] Host memguard watchdogs on head & ${WORKER_SSH}: SIGKILL container if MemAvailable < ${MEMGUARD_MIN_AVAIL_MIB} MiB (poll ${MEMGUARD_POLL_SEC}s)"
@@ -1756,9 +1865,20 @@ launch() {
     return 0
   fi
 
-  mkdir -p "${TRITON_CACHE_DIR}" "${FLASHINFER_CACHE_DIR}" \
+  mkdir -p "${TRITON_CACHE_DIR}" "${FLASHINFER_CACHE_DIR}" "${SPARK_ATTACH_DIR}" \
     "${JIT_CACHE_DIR}/tilelang" "${JIT_CACHE_DIR}/cuda" "${JIT_CACHE_DIR}/vllm" "${JIT_CACHE_DIR}/xdg"
-  wrun "mkdir -p '${worker_cache_root}/triton' '${worker_cache_root}/flashinfer' '${worker_cache_root}/jit/tilelang' '${worker_cache_root}/jit/cuda' '${worker_cache_root}/jit/vllm' '${worker_cache_root}/jit/xdg'"
+  wrun "mkdir -p '${worker_cache_root}/triton' '${worker_cache_root}/flashinfer' '${worker_attach_dir}' '${worker_cache_root}/jit/tilelang' '${worker_cache_root}/jit/cuda' '${worker_cache_root}/jit/vllm' '${worker_cache_root}/jit/xdg'"
+  if [[ -n "${SPARK_CROSS_SESSION_COPY_DIR}" ]]; then
+    mkdir -p "${SPARK_CROSS_SESSION_COPY_DIR}"
+  fi
+  if [[ -n "${SPARK_EXPERT_BUDGET_CTRL}" ]]; then
+    mkdir -p "${head_eb_ctrl_dir}"
+    wrun "mkdir -p '${worker_eb_ctrl_dir}'"
+  fi
+  if [[ -n "${SPARK_KV_SHARED_DIR}" ]]; then
+    mkdir -p "${SPARK_KV_SHARED_DIR}"
+    wrun "mkdir -p '${worker_kv_shared_dir}'"
+  fi
   if [[ "${KV_NVME_ENABLE}" == "1" ]]; then
     mkdir -p "${KV_NVME_DIR}"
     wrun "mkdir -p '${worker_kv_dir}'"
@@ -1823,8 +1943,12 @@ wait_ready() {
       if python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 2.0); s.close()' \
            "${HEAD_CX7_IP}" "${DP_RPC_PORT}" >/dev/null 2>&1; then
         ok "Headless EngineCore DP RPC listening on ${HEAD_CX7_IP}:${DP_RPC_PORT}"
-        info "Launch off-node CPU APIServer on your 3rd host (0 MiB GPU, frees +1.57 GiB UMA on head):"
-        info "  vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
+        local offnode_kv_shared_flags=""
+        if [[ -n "${SPARK_KV_SHARED_DIR}" ]]; then
+          offnode_kv_shared_flags=" -v ${SPARK_KV_SHARED_DIR}:/var/cache/deepseek-kv-shared -e SPARK_KV_SHARED_DIR=/var/cache/deepseek-kv-shared"
+        fi
+        info "Launch off-node CPU APIServer on your 3rd host (--memory ${APISERVER_MEMORY_LIMIT}, 0 MiB GPU, frees +1.57 GiB UMA on head):"
+        info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
         return 0
       fi
       if ! docker ps --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
@@ -2074,6 +2198,79 @@ cmd_realworld() {
     ${extra[@]+"${extra[@]}"}
 }
 
+cmd_probe() {
+  local extra=("$@")
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    info "[DRY_RUN] python3 ${SCRIPT_DIR}/scripts/spark_probe.py --repo-root ${SCRIPT_DIR} ${extra[*]+"${extra[*]}"}"
+    return 0
+  fi
+  exec python3 "${SCRIPT_DIR}/scripts/spark_probe.py" \
+    --repo-root "${SCRIPT_DIR}" \
+    ${extra[@]+"${extra[@]}"}
+}
+
+cmd_attach() {
+  local extra=("$@")
+  local status_url="${SPARK_STATUS_URL:-http://127.0.0.1:${PORT}/v1/spark/status}"
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    info "[DRY_RUN] python3 ${SCRIPT_DIR}/scripts/spark_probe.py --attach --status-url ${status_url} --attach-dir ${SPARK_ATTACH_DIR} ${extra[*]+"${extra[*]}"}"
+    return 0
+  fi
+  local auth_args=()
+  [[ -n "${EFFECTIVE_API_KEY}" ]] && auth_args=(--api-key "${EFFECTIVE_API_KEY}")
+  exec python3 "${SCRIPT_DIR}/scripts/spark_probe.py" \
+    --attach \
+    --status-url "${status_url}" \
+    --attach-dir "${SPARK_ATTACH_DIR}" \
+    ${auth_args[@]+"${auth_args[@]}"} \
+    ${extra[@]+"${extra[@]}"}
+}
+
+cmd_breakdown() {
+  local extra=("$@")
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    info "[DRY_RUN] python3 ${SCRIPT_DIR}/scripts/step_breakdown.py ${extra[*]+"${extra[*]}"}"
+    return 0
+  fi
+  exec python3 "${SCRIPT_DIR}/scripts/step_breakdown.py" ${extra[@]+"${extra[@]}"}
+}
+
+cmd_tune() {
+  local extra=("$@")
+  local base_url="http://127.0.0.1:${PORT}/v1"
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    info "[DRY_RUN] python3 ${SCRIPT_DIR}/scripts/spark_tune.py --base-url ${base_url} --model ${SERVED_MODEL_NAME} ${extra[*]+"${extra[*]}"}"
+    return 0
+  fi
+  local auth_args=()
+  [[ -n "${EFFECTIVE_API_KEY}" ]] && auth_args=(--api-key "${EFFECTIVE_API_KEY}")
+  exec python3 "${SCRIPT_DIR}/scripts/spark_tune.py" \
+    --base-url "${base_url}" \
+    --model "${SERVED_MODEL_NAME}" \
+    ${auth_args[@]+"${auth_args[@]}"} \
+    ${extra[@]+"${extra[@]}"}
+}
+
+cmd_router() {
+  local extra=("$@")
+  local backend_args=()
+  [[ -n "${ROUTER_BACKENDS}" ]] && backend_args=(--backends "${ROUTER_BACKENDS}")
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    local shown_backends="${ROUTER_BACKENDS:-http://pair-a:8001,http://pair-b:8001}"
+    info "[DRY_RUN] python3 ${SCRIPT_DIR}/scripts/prefix_router.py --host ${ROUTER_HOST} --port ${ROUTER_PORT} --max-inflight-skew ${ROUTER_MAX_INFLIGHT_SKEW} --backends ${shown_backends} ${extra[*]+"${extra[*]}"}"
+    return 0
+  fi
+  local auth_args=()
+  [[ -n "${EFFECTIVE_API_KEY}" ]] && auth_args=(--api-key "${EFFECTIVE_API_KEY}")
+  exec python3 "${SCRIPT_DIR}/scripts/prefix_router.py" \
+    --host "${ROUTER_HOST}" \
+    --port "${ROUTER_PORT}" \
+    --max-inflight-skew "${ROUTER_MAX_INFLIGHT_SKEW}" \
+    ${backend_args[@]+"${backend_args[@]}"} \
+    ${auth_args[@]+"${auth_args[@]}"} \
+    ${extra[@]+"${extra[@]}"}
+}
+
 # ---- CLI dispatch -----------------------------------------------------------
 ACTION="${1:-serve}"
 case "${ACTION}" in
@@ -2081,10 +2278,10 @@ case "${ACTION}" in
     sed -n '2,${/^#/!{/^$/!q;};p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
-  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld) ;;
+  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router) ;;
   *)
     error "unknown command: ${ACTION}"
-    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|--help]" >&2
+    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|--help]" >&2
     exit 1
     ;;
 esac
@@ -2104,4 +2301,9 @@ case "${ACTION}" in
   bench)     shift; cmd_bench "$@" ;;
   eval)      shift; cmd_eval "$@" ;;
   realworld) shift; cmd_realworld "$@" ;;
+  probe)     shift; cmd_probe "$@" ;;
+  attach)    shift; cmd_attach "$@" ;;
+  breakdown) shift; cmd_breakdown "$@" ;;
+  tune)      shift; cmd_tune "$@" ;;
+  router)    shift; cmd_router "$@" ;;
 esac

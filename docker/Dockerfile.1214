@@ -282,13 +282,14 @@ shutil.rmtree("/tmp/b12x-src", ignore_errors=True)
 print("Installed b12x at:", b12x_dst, "and compat package at:", compat_dst)
 PY
 
-# Install DeepSeek-V4.1-Flash-1214 v0.3 runtime stack:
+# Install DeepSeek-V4.1-Flash-1214 v0.4 runtime stack:
 #   - Boundary-safe <|DSML|> encoding + multimodal role="tool" content_blocks patch
-#   - spark_ds41_trellismx hooks (aux_stream overlap, /v1/kv/prewarm, online FP8 lm_head,
-#     chained DSpark + cross-session CopyDrafter, early L01 Engram prefetch + SLRU patch)
+#   - spark_ds41_trellismx hooks (aux_stream overlap, /v1/kv/prewarm + /v1/spark/status,
+#     online FP8 lm_head, zero-sync cross-session recall + non-greedy + 4-level qhash,
+#     opt-in single-CTA hot-expert budget, early L01 Engram prefetch + SLRU, attach ledger)
 #   - PyAV (`av`) + Pillow for multimodal image & video decoding (`ENABLE_VISION=1`)
 #   - Custom sm_121a CUDA/C++17 libraries: libkv_nvme_store.so, libengram_lru_cache.so,
-#     libfused_hadamard_mxfp8.so + b12x_gb10_opt.patch
+#     libfused_hadamard_mxfp8.so, libexpert_budget.so + b12x_gb10_opt.patch
 ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
       python3 -m pip install --no-cache-dir --prefer-binary \
@@ -301,15 +302,17 @@ COPY --from=repo-csrc \
      kv_nvme_store.h kv_nvme_store.cpp kv_nvme_store.py \
      engram_lru_cache.h engram_lru_cache.cpp engram_lru_cache.py \
      fused_hadamard_mxfp8.h fused_hadamard_mxfp8.cu fused_hadamard_mxfp8.py \
+     expert_budget_kernel.h expert_budget_kernel.cu expert_budget_kernel.py \
      Makefile /opt/deepseek-v41-1214/csrc/
 RUN set -eux; \
     fi_parent=$(python3 -c 'import importlib.util; from pathlib import Path; print(Path(importlib.util.find_spec("flashinfer").origin).resolve().parent.parent)'); \
     (cd "$fi_parent" && git apply /opt/deepseek-v41-1214/csrc/b12x_gb10_opt.patch); \
     make -C /opt/deepseek-v41-1214/csrc -j4 \
-      libkv_nvme_store.so libengram_lru_cache.so libfused_hadamard_mxfp8.so; \
+      libkv_nvme_store.so libengram_lru_cache.so libfused_hadamard_mxfp8.so libexpert_budget.so; \
     ldd /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "liburing.so"; \
     test -f /opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so; \
     test -f /opt/deepseek-v41-1214/csrc/build/libfused_hadamard_mxfp8.so; \
+    test -f /opt/deepseek-v41-1214/csrc/build/libexpert_budget.so; \
     python3 /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/engram_slru_patch.py; \
     rm -rf /opt/spark-ds41f/native/engram_rows /opt/spark-ds41f/native/*engram*.so
 RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs python3 - <<'PY'
@@ -385,10 +388,16 @@ ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/deepseek-v41-1214/patches:/o
     SPARK_ENGRAM_SLRU_BUDGET_MIB=128 \
     SPARK_LM_HEAD_FP8=auto \
     SPARK_CROSS_SESSION_COPY=0 \
+    SPARK_CROSS_SESSION_NONGREEDY=1 \
+    SPARK_CROSS_SESSION_QHASH=1 \
+    SPARK_EXPERT_BUDGET=0 \
+    SPARK_EXPERT_BUDGET_P=0.95 \
+    SPARK_ATTACH_DIR=/tmp/spark-ds41-attach \
     DS41_KV_STORE_LIB=/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so \
     SPARK_KV_NVME_LIB=/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so \
     DS41_ENGRAM_LRU_LIB=/opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so \
-    DS41_FUSED_HADAMARD_LIB=/opt/deepseek-v41-1214/csrc/build/libfused_hadamard_mxfp8.so
+    DS41_FUSED_HADAMARD_LIB=/opt/deepseek-v41-1214/csrc/build/libfused_hadamard_mxfp8.so \
+    DS41_EXPERT_BUDGET_LIB=/opt/deepseek-v41-1214/csrc/build/libexpert_budget.so
 
 # Clear upstream vllm-openai's `ENTRYPOINT ["vllm", "serve"]` so both
 # runtime-1214-trellismx and runtime-1214-ngc2607 accept the identical
@@ -420,6 +429,8 @@ import deepseek_v41_1214_encoding  # noqa: F401
 import spark_ds41_trellismx  # noqa: F401
 import engram_lru_cache  # noqa: F401
 import fused_hadamard_mxfp8  # noqa: F401
+import expert_budget_kernel  # noqa: F401
+assert expert_budget_kernel.is_available(), "libexpert_budget.so failed to load"
 from vllm.engine.arg_utils import EngineArgs
 
 # Verify in-tree P8 backend file hashes cleanly
@@ -460,6 +471,7 @@ expected_hooks = {
     "kv_prewarm_router_hook",
     "lm_head_fp8_hook",
     "cross_session_copy_hook",
+    "expert_budget_hook",
 }
 assert expected_hooks <= set(res), (expected_hooks - set(res), res)
 assert (
@@ -472,7 +484,10 @@ assert (
     and res["nvme_kv_connector_hook"]
     and res["kv_prewarm_router_hook"]
     and res["lm_head_fp8_hook"]
+    and res["expert_budget_hook"]
 ), res
+import shutil
+shutil.rmtree("/tmp/spark-ds41-attach", ignore_errors=True)
 print("ALL Stage 8 build checks PASSED!")
 PY
 
@@ -718,7 +733,7 @@ RUN env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
         "protobuf>=5.29.6" "pillow>=11.0.0" "av>=14.0.0" \
         "loguru" "jmespath" "pyjwt" "opentelemetry-semantic-conventions"
 
-# Install DeepSeek-V4.1-Flash-1214 v0.3 patches, GB10 b12x Gen-2 patch, custom C++/CUDA libs & plugin entry points
+# Install DeepSeek-V4.1-Flash-1214 v0.4 patches, GB10 b12x Gen-2 patch, custom C++/CUDA libs & plugin entry points
 COPY --from=repo-patches deepseek_v41_1214_encoding.py /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py
 COPY --from=repo-patches spark_ds41_trellismx /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/
 COPY --from=repo-csrc b12x_gb10_opt.patch /opt/deepseek-v41-1214/csrc/b12x_gb10_opt.patch
@@ -726,15 +741,17 @@ COPY --from=repo-csrc \
      kv_nvme_store.h kv_nvme_store.cpp kv_nvme_store.py \
      engram_lru_cache.h engram_lru_cache.cpp engram_lru_cache.py \
      fused_hadamard_mxfp8.h fused_hadamard_mxfp8.cu fused_hadamard_mxfp8.py \
+     expert_budget_kernel.h expert_budget_kernel.cu expert_budget_kernel.py \
      Makefile /opt/deepseek-v41-1214/csrc/
 RUN set -eux; \
     fi_parent=$(python3 -c 'import importlib.util; from pathlib import Path; print(Path(importlib.util.find_spec("flashinfer").origin).resolve().parent.parent)'); \
     (cd "$fi_parent" && git apply /opt/deepseek-v41-1214/csrc/b12x_gb10_opt.patch); \
     make -C /opt/deepseek-v41-1214/csrc -j4 \
-      libkv_nvme_store.so libengram_lru_cache.so libfused_hadamard_mxfp8.so; \
+      libkv_nvme_store.so libengram_lru_cache.so libfused_hadamard_mxfp8.so libexpert_budget.so; \
     ldd /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "liburing.so"; \
     test -f /opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so; \
     test -f /opt/deepseek-v41-1214/csrc/build/libfused_hadamard_mxfp8.so; \
+    test -f /opt/deepseek-v41-1214/csrc/build/libexpert_budget.so; \
     python3 /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/engram_slru_patch.py
 RUN python3 - <<'PY'
 import sysconfig
@@ -782,10 +799,16 @@ ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/deepseek-v41-1214/patches:/o
     SPARK_ENGRAM_SLRU_BUDGET_MIB=128 \
     SPARK_LM_HEAD_FP8=auto \
     SPARK_CROSS_SESSION_COPY=0 \
+    SPARK_CROSS_SESSION_NONGREEDY=1 \
+    SPARK_CROSS_SESSION_QHASH=1 \
+    SPARK_EXPERT_BUDGET=0 \
+    SPARK_EXPERT_BUDGET_P=0.95 \
+    SPARK_ATTACH_DIR=/tmp/spark-ds41-attach \
     DS41_KV_STORE_LIB=/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so \
     SPARK_KV_NVME_LIB=/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so \
     DS41_ENGRAM_LRU_LIB=/opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so \
-    DS41_FUSED_HADAMARD_LIB=/opt/deepseek-v41-1214/csrc/build/libfused_hadamard_mxfp8.so
+    DS41_FUSED_HADAMARD_LIB=/opt/deepseek-v41-1214/csrc/build/libfused_hadamard_mxfp8.so \
+    DS41_EXPERT_BUDGET_LIB=/opt/deepseek-v41-1214/csrc/build/libexpert_budget.so
 
 # Preserve NGC's `/opt/nvidia/nvidia_entrypoint.sh` (enables CUDA Forward
 # Compatibility on GB10 host drivers and execs `"$@"` directly, matching
@@ -821,6 +844,8 @@ import deepseek_v41_1214_encoding  # noqa: F401
 import spark_ds41_trellismx  # noqa: F401
 import engram_lru_cache  # noqa: F401
 import fused_hadamard_mxfp8  # noqa: F401
+import expert_budget_kernel  # noqa: F401
+assert expert_budget_kernel.is_available(), "libexpert_budget.so failed to load"
 import transformers  # noqa: F401
 import huggingface_hub  # noqa: F401
 import huggingface_hub.file_download  # noqa: F401
@@ -883,6 +908,7 @@ expected_hooks = {
     "kv_prewarm_router_hook",
     "lm_head_fp8_hook",
     "cross_session_copy_hook",
+    "expert_budget_hook",
 }
 assert expected_hooks <= set(res), (expected_hooks - set(res), res)
 assert (
@@ -895,7 +921,10 @@ assert (
     and res["nvme_kv_connector_hook"]
     and res["kv_prewarm_router_hook"]
     and res["lm_head_fp8_hook"]
+    and res["expert_budget_hook"]
 ), res
+import shutil
+shutil.rmtree("/tmp/spark-ds41-attach", ignore_errors=True)
 print("ALL NGC 26.07 Stage checks PASSED!")
 PY
 

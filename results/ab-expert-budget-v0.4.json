@@ -1,0 +1,199 @@
+{
+  "release": "v0.4.0",
+  "hardware": "2x NVIDIA DGX Spark (GB10 sm_121a, 121.69 GiB UMA/node) + off-node APIServer",
+  "model": "DeepSeek-V4.1-Flash-1214 (43/43L real-Hessian LDLQ 3.0389 bpw)",
+  "mode": "live_zero_reboot_ctrl_json_inside_full_cudagraphs",
+  "regimes": [
+    {
+      "label": "p1.00_lossless_baseline",
+      "armed": false,
+      "p": 1.0,
+      "c1": {
+        "c": 1,
+        "wall_s": 4.16,
+        "total_completion_tokens": 192,
+        "mean_user_dec_tps": 49.12,
+        "agg_e2e_tps": 46.15,
+        "mean_ttft_s": 0.2698
+      },
+      "c4": {
+        "c": 4,
+        "wall_s": 7.43,
+        "total_completion_tokens": 768,
+        "mean_user_dec_tps": 28.85,
+        "agg_e2e_tps": 103.37,
+        "mean_ttft_s": 0.465
+      },
+      "c6": {
+        "c": 6,
+        "wall_s": 9.362,
+        "total_completion_tokens": 1152,
+        "mean_user_dec_tps": 22.83,
+        "agg_e2e_tps": 123.06,
+        "mean_ttft_s": 0.531
+      },
+      "eval_passed": 6,
+      "eval_total": 6,
+      "eval_gates": [
+        {
+          "gate": "determinism",
+          "case": "temp0_x3",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "tokenize_messages_no_control_id_leak",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "live_user_code_guard",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "reject_raw_image_tag_in_user_text",
+          "passed": true
+        },
+        {
+          "gate": "parallel_dsml_tools",
+          "case": "parallel_2_calls",
+          "passed": true
+        },
+        {
+          "gate": "multimodal_tool_blocks",
+          "case": "raw_image_tag_in_tool_guard",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "label": "p0.95_optin",
+      "armed": true,
+      "p": 0.95,
+      "c1": {
+        "c": 1,
+        "wall_s": 4.224,
+        "total_completion_tokens": 192,
+        "mean_user_dec_tps": 48.23,
+        "agg_e2e_tps": 45.45,
+        "mean_ttft_s": 0.2638
+      },
+      "c4": {
+        "c": 4,
+        "wall_s": 7.672,
+        "total_completion_tokens": 768,
+        "mean_user_dec_tps": 27.7,
+        "agg_e2e_tps": 100.11,
+        "mean_ttft_s": 0.426
+      },
+      "c6": {
+        "c": 6,
+        "wall_s": 8.94,
+        "total_completion_tokens": 1152,
+        "mean_user_dec_tps": 23.79,
+        "agg_e2e_tps": 128.87,
+        "mean_ttft_s": 0.5094
+      },
+      "eval_passed": 6,
+      "eval_total": 6,
+      "eval_gates": [
+        {
+          "gate": "determinism",
+          "case": "temp0_x3",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "tokenize_messages_no_control_id_leak",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "live_user_code_guard",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "reject_raw_image_tag_in_user_text",
+          "passed": true
+        },
+        {
+          "gate": "parallel_dsml_tools",
+          "case": "parallel_2_calls",
+          "passed": true
+        },
+        {
+          "gate": "multimodal_tool_blocks",
+          "case": "raw_image_tag_in_tool_guard",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "label": "p0.90_optin",
+      "armed": true,
+      "p": 0.9,
+      "c1": {
+        "c": 1,
+        "wall_s": 4.482,
+        "total_completion_tokens": 192,
+        "mean_user_dec_tps": 45.18,
+        "agg_e2e_tps": 42.84,
+        "mean_ttft_s": 0.2542
+      },
+      "c4": {
+        "c": 4,
+        "wall_s": 7.771,
+        "total_completion_tokens": 768,
+        "mean_user_dec_tps": 26.79,
+        "agg_e2e_tps": 98.83,
+        "mean_ttft_s": 0.4528
+      },
+      "c6": {
+        "c": 6,
+        "wall_s": 8.643,
+        "total_completion_tokens": 1152,
+        "mean_user_dec_tps": 24.87,
+        "agg_e2e_tps": 133.29,
+        "mean_ttft_s": 0.4978
+      },
+      "eval_passed": 6,
+      "eval_total": 6,
+      "eval_gates": [
+        {
+          "gate": "determinism",
+          "case": "temp0_x3",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "tokenize_messages_no_control_id_leak",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "live_user_code_guard",
+          "passed": true
+        },
+        {
+          "gate": "literal_tokenization",
+          "case": "reject_raw_image_tag_in_user_text",
+          "passed": true
+        },
+        {
+          "gate": "parallel_dsml_tools",
+          "case": "parallel_2_calls",
+          "passed": true
+        },
+        {
+          "gate": "multimodal_tool_blocks",
+          "case": "raw_image_tag_in_tool_guard",
+          "passed": true
+        }
+      ]
+    }
+  ],
+  "live_hot_switch_verified": true,
+  "post_disarm_lossless_bit_exact": true
+}

@@ -129,15 +129,15 @@ Upgrading from isotropic (`v0.1`/`v0.2`) to full-model engine-exact Hessians (`3
 
 Live forensic accounting from real 763B 2× Spark `TP=2` bring-up (`VLLM_CUDA_PREALLOC_POOL_MIB=0`, `SPARK_DS41F_ENGRAM_PACKED_DIR=""` + `EngramDiskRows(pin_scales=False)` reclaiming `+5.72 GiB/node`, zero-mmap `P8NativeTPMoE` sequential pinned load eliminating `+86.5 GiB` private-mmap leak, lazy zero-torch autoload reclaiming `+0.57 GiB` `resource_tracker` RSS):
 
-| Memory Component (Per Node, `121.69 GiB` Host) | `v0.1` Colocated (`KV=1.1G`) | `v0.2` Off-Node (`KV=1.05G`) | **`v0.3` Text Prod (`KV=0.90G`, `SLRU=128M`, MXFP8 `lm_head`)** | **`v0.3` `ENABLE_VISION=1` (`KV=0.68G`, `M=2048`, `SLRU=0`)** |
+| Memory Component (Per Node, `121.69 GiB` Host) | `v0.1` Colocated (`KV=1.1G`) | `v0.2` Off-Node (`KV=1.05G`) | **`v0.3` Text Prod (`KV=0.90G`, `SLRU=128M`)** | **`v0.4` Multimodal Prod (`ENABLE_VISION=1`, `KV=0.68G`, `SLRU=64M`, `COPY=1`)** |
 |---|---:|---:|---:|---:|
 | `40L` `b12x P8` CSF TrellisMX (`96.153 GiB/rank`) | `96.15 GiB` | `96.15 GiB` | **`96.15 GiB`** *(43L LDLQ)* | **`96.15 GiB`** *(43L LDLQ)* |
 | Native Non-MoE + `lm_head` (+ ViT when Vision ON) | `5.51 GiB` | `5.51 GiB` | **`5.20 GiB`** *(`-315.3 MiB/rank` online MXFP8 `lm_head`)* | **`5.65 GiB`** *(`+0.45 GiB` ViT/Aligner; MXFP8 `lm_head`)* |
 | Resident 3L 5-Token `DSpark` (`mtp.0..2` LDLQ) | `2.75 GiB` | `2.75 GiB` | **`2.75 GiB`** *(`-27.5%` MTP MSE vs iso)* | **`2.75 GiB`** |
-| Packed CSA2 RAM KV Cache (`890 B/tok`) | `1.10 GiB` | `1.05 GiB` | **`0.90 GiB`** (`681,790` RAM tok + `64 GiB` NVMe ring) | **`0.68 GiB`** (`576,495` RAM tok = `1.10×` 524K) |
-| Sparse `FULL_DECODE_ONLY` Graphs + Runtime + SLRU | `~3.6 GiB` | `~3.2 GiB` | **`~3.1 GiB`** *(54 sparse graphs + `128 MiB` SLRU)* | **`~2.9 GiB`** *(`M=2048`, `SLRU=0`, `max_seqs=6`)* |
-| **Live Steady `MemAvailable` (Worker · Rank 1)** | `3.94–4.00 GiB` | `4.08–4.22 GiB` | **`3.78 GiB`** (`0` swap) | **`3.72 GiB`** (`0` swap) |
-| **Live Steady `MemAvailable` (Head · Rank 0)** | `2.05–2.44 GiB` | `2.20–2.71 GiB` | **`2.41–2.53 GiB`** (`0` swap) | **`1.83 GiB`** *(brief `1.17 GiB` pre-FP8 peak → `MEMGUARD=768`)* |
+| Packed CSA2 RAM KV Cache (`890 B/tok`) | `1.10 GiB` | `1.05 GiB` | **`0.90 GiB`** (`681,790` RAM tok + `64 GiB` NVMe ring) | **`0.68 GiB`** (`576,495` RAM tok = `1.10×` 524K + `64 GiB` NVMe) |
+| Sparse `FULL_DECODE_ONLY` Graphs + Runtime + SLRU | `~3.6 GiB` | `~3.2 GiB` | **`~3.1 GiB`** *(54 sparse graphs + `128 MiB` SLRU)* | **`~3.0 GiB`** *(`M=2048`, `SLRU=64 MiB`, `SEQS=6`, 16-slot pinned ring)* |
+| **Live Steady `MemAvailable` (Worker · Rank 1)** | `3.94–4.00 GiB` | `4.08–4.22 GiB` | **`3.78 GiB`** (`0` swap) | **`3.56 GiB`** (`0` swap) |
+| **Live Steady `MemAvailable` (Head · Rank 0)** | `2.05–2.44 GiB` | `2.20–2.71 GiB` | **`2.41–2.53 GiB`** (`0` swap) | **`1.53 GiB`** *(Off-Node API `1.121 GiB` RSS / `8 GiB` cap; `MEMGUARD=768`)* |
 
 ---
 
@@ -195,11 +195,31 @@ Exact `DeepSeek-V4.1-Flash-1214` packed DSA KV cache block geometry (`block_size
 | **Decode `aux_stream` `shared_experts` Overlap (`hybrid_moe.py`)** | Combined with MXFP8 `lm_head`, cuts live `c=1` step latency **`50.83 → 44.70 ms` (`-12.1%`)**; gated to `not oversize` to prevent prefill activation stacking | **ON by default** (`SPARK_TRELLISMX_OVERLAP_SHARED=1`) |
 | **Fused SP MXFP8 Dequant (`ds41_mxfp8_dequant_bf16` in `csrc/fused_hadamard_mxfp8.{cu,py}`)** | Single-pass 128-bit `uint4` kernel: **`2.31×` less LPDDR5X traffic** (`140 → 60.6 MiB/layer`), 1 launch vs 4, eliminates `80 MiB/layer` transient allocator churn on 500K SP prefill | **ON by default** (`SPARK_TRELLISMX_FUSED_SP_DEQUANT=1`) |
 | **Chained 2-Block DSpark & Cross-Session CopyDrafter (`results/ab-chained-xcopy-v0.3.json`)** | `3/3` SHA-256 bit-exact at `temp=0`, `0` errors; **`-7.3%..-14.7%` vs `k=5`** because Python `.cpu()`/`.item()` synchronization stalls `--async-scheduling` | **OFF by default** (`SPARK_DSPARK_CHAINED=0`, `SPARK_CROSS_SESSION_COPY=0`) |
-| **`csrc/engram_lru_cache.{h,cpp,py}`** (Scan-resistant SLRU + 2-hash Bloom Doorkeeper) | **`19.6 ns/row` (`4.71 µs` per `c=10` step)** on Grace ARM64 (`shards=1`); **`100.0%` Protected survival** under `25×` cold prefill scan; `1.24×` fewer post-scan Zipfian NVMe misses | **ON by default** (`SPARK_ENGRAM_SLRU=1`, `128 MiB`; `0` for `ENABLE_VISION=1`) |
+| **`csrc/engram_lru_cache.{h,cpp,py}`** (Scan-resistant SLRU + 2-hash Bloom Doorkeeper) | **`19.6 ns/row` (`4.71 µs` per `c=10` step)** on Grace ARM64 (`shards=1`); **`100.0%` Protected survival** under `25×` cold prefill scan; `1.24×` fewer post-scan Zipfian NVMe misses | **ON by default** (`SPARK_ENGRAM_SLRU=1`, `128 MiB`; `64 MiB` for `ENABLE_VISION=1`) |
 | **`csrc/fused_hadamard_mxfp8.{cu,py}`** (Fused `SwiGLU(±10)*rw → H128/H512 → MXFP8`) | `w13 H512` @ `M=4096`: **`311.2 µs`** vs `683.7 µs` unfused (**`2.20×`**, **`204.3 GB/s` = `96.3%`** GB10 DRAM BW); `M=6`: **`5.9 µs`** (`4.3 µs` graphed); `w2 SwiGLU+H128`: **`2.08×–2.40×`** (`191.8 GB/s`) | **9/9 GPU tests PASS** (`sf_mm=0, fp8_mm=0`, CUDA Graph bit-exact) |
 | **`csrc/e8m0_lut_unpack.cu`** (`DS41EPK2` Mode-2 2-bit LUT, archival `native-4.25bpw`) | `c=1 (E=6)`: **`30.7 µs`** (`9.1 µs` warm L2) · `c=8`: **`175.8 µs`** · `c=32`: **`614.1 µs`** · `c=64 (E=384)`: **`1,200.9 µs` (`221.0 GB/s`)** | **100.000% bit-exact** (384/384 real `1214` MTP experts) |
 | **`csrc/uring_expert_io.cpp`** (Raw `io_uring` `O_DIRECT` → UVA) | Cold-NAND `8.57 MiB` random: **`11.24 GiB/s` (`QD=2`)** / **`11.03 GiB/s` (`QD=4`)**; `LayerStreamRing`: **`13.08 GiB/s`**; cold-NAND `EngramBatchReader`: **`242,493 IOPS` (`3,973 MB/s`, `QD=32`)**, warm `RWF_NOWAIT`: **`0.100 ms`** | **128/128 GPU zero-copy CRC32 PASS** |
 | **`patches/deepseek_v41_1214_encoding.py`** (`1017 → 1214` encoding parity) | Fixes all 4 gaps in canonical vLLM `de7cf7f8` + `spark-ds41f` patch `0009` (`_Prompt` + `_literal_tokenizer()`, assistant-only grounding `129271..129278`, multimodal `role="tool"` `content_blocks`, strict raw `<｜deepseek_image｜>` rejection) | **`11/11 PASS`** on real `1214` golden fixtures |
+
+### 4.4 `v0.4.0` Zero-Host-Sync Recall, Single-CTA Expert Budget Kernel, F4 Tooling & F5 Multi-Pair Cache Reuse
+
+- **F1 + F2 Zero-Host-Sync Cross-Session Recall + 4-Level `qhash` + Non-Greedy Lossless (`patches/spark_ds41_trellismx/cross_session_copy_hook.py`, `results/ab-cross-session-v0.4.json`):**
+  - Replaces `v0.3`'s blocking `.cpu()`/`.item()` calls with a 16-slot pinned D2H snapshot ring (`lag_steps=1`, CUDA `event.query()` drain), pinned H2D staging ring + lockstep TP=2 broadcast, and pure-tensor GPU `device_merge()` (`anchor_check_len=4` eliminating post-divergence single-token false positives, `515`-token wide continuation window).
+  - **Measured on 2× GB10 (`ENABLE_VISION=1`, `SLRU=64M`):** Cold unique prose **`50.46 → 53.36 tok/s` (`+5.75%`, 0 sync stall)**; 4-level `qhash` JSON repeat **`101.12 → 287.85 tok/s` (`2.85×`, `28.12 tok/step`, SHA-256 bit-exact)**; standalone Python repeat **`88.51 → 160.91 tok/s` (`1.82×`, `10.71 tok/step`)**; APC-bust `tail32` **`96.10 tok/s` (`1.09×`)** & `tail128` **`76.91 → 90.38 tok/s` (`1.18×`)**; lossless non-greedy `T=0.7` **`5.47 tok/step` (`max_pos=26` = 27-token burst)**.
+- **F3 Clean-Room Single-CTA Batch Hot-Expert Budget (`csrc/expert_budget_kernel.{h,cu,py}`, `expert_budget_hook.py`):**
+  - Single-CTA `sm_121a` kernel (`grid=(1,1,1), block=(256,1,1)`, `4,896 B` SMEM, `0` spills, `0` allocs, L2-coherent `__ldcg`/`__stcg` `at_calls` lockstep TP switch) operating in-place inside already-captured `FULL_DECODE_ONLY` CUDA Graphs (`E=384, K=6`, skipping `E=128` MTP & `M > max_m`).
+  - **Real GB10 Microbenchmark (`results/expert-budget-kernel-v0.4-gb10.json`, `13/13` GPU bit-exact parity + CUDA Graph tests PASS):**
+
+| Batch `M` | Pass-Through (`armed=0`) | Active `p=0.95` (`µs`, experts cut) | Active `p=0.90` (`µs`, experts cut) |
+|---:|---:|---:|---:|
+| `1` | `1.01 µs` | `19.36 µs` (`6→5`, `-16.7%`) | `19.32 µs` (`6→4`, `-33.3%`) |
+| `6` | `1.03 µs` | `19.92 µs` (`25→19`, `-24.0%`) | `19.94 µs` (`21→16`, `-23.8%`) |
+| `32` | `1.05 µs` | `21.43 µs` (`78→56`, `-28.2%`) | `21.44 µs` (`74→44`, `-40.5%`) |
+| `60` | `1.07 µs` | `22.73 µs` (`111→75`, `-32.4%`) | `22.46 µs` (`108→62`, `-42.6%`) |
+| `512` | `1.20 µs` | `34.31 µs` (`304→164`, `-46.1%`) | `33.71 µs` (`310→124`, `-60.0%`) |
+
+  - **Live Zero-Reboot Pareto (`results/ab-expert-budget-v0.4.json`):** At low batch (`c=1`), the `~0.80 ms/step` 40-layer kernel budget slightly outweighs pruning 1–6 experts (`49.12 → 48.23 [-1.8%] → 45.18 [-8.0%]`); at higher concurrency (`c=6`), cutting `28%–41%` of active experts yields net **`+4.7%` (`123.06 → 128.87 tok/s` @ `p=0.95`)** and **`+8.3%` (`133.29 tok/s` @ `p=0.90`)** with **`6/6` eval PASS** and **`post_disarm_lossless_bit_exact=true`** — hence `SPARK_EXPERT_BUDGET=0` remains the 100% lossless default while exposing zero-reboot opt-in for high-concurrency bursts.
+- **F4 Engineering Tooling & F5 3-Layer Multi-Pair Cache Reuse:** `attach_ledger.py` + `GET /v1/spark/status` (`results/spark-status-v0.4.json`, `0` fallbacks, `6` management routes), zero-GPU `scripts/spark_probe.py`, multi-rank Chrome trace `scripts/step_breakdown.py`, workload auto-tuner `scripts/spark_tune.py` (`winner=cross_session_copy`, `1.389×` live), and 3-layer multi-pair reuse (`scripts/prefix_router.py` + L3 `SKV3`/`SKVB` KV block endpoints + per-replica `qhash` sync; details in [`docs/MULTI_PAIR_CLUSTER.md`](MULTI_PAIR_CLUSTER.md)).
 
 ---
 

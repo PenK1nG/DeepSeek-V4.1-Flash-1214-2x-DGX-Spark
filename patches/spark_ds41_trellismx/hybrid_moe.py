@@ -32,6 +32,7 @@ from typing import Any
 from .config import (
     DEFAULT_ENCODER_TRANSFORM_SHA256,
     DS41_NUM_BACKBONE_LAYERS,
+    DS41_NUM_EXPERTS,
     DS41_SWIGLU_LIMIT,
     TrellisMXHybridConfig,
     extract_layer_index_from_prefix,
@@ -879,6 +880,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
     _is_zero_shard: bool = False
     _slot_cache: Any = None
     _next_lookahead: Any = None
+    _num_experts: int = DS41_NUM_EXPERTS
+    _expert_budget_ctrl: Any = None
 
     def __init__(
         self,
@@ -911,6 +914,14 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         self._workspace_pool = workspace_pool or _GLOBAL_WORKSPACE_POOL
         self._max_scratch_nbytes = 0
         self._prepared_max_tokens = int(self.hybrid_config.max_tokens)
+        self._num_experts = int(getattr(moe_config, "num_experts", DS41_NUM_EXPERTS) or DS41_NUM_EXPERTS)
+        self._expert_budget_ctrl: Any | None = None
+        if self.layer_idx < DS41_NUM_BACKBONE_LAYERS and self._num_experts == DS41_NUM_EXPERTS:
+            from .expert_budget_hook import get_expert_budget_controller
+
+            ctrl = get_expert_budget_controller()
+            if ctrl.config.hook_active:
+                self._expert_budget_ctrl = ctrl
 
     @property
     def expects_unquantized_inputs(self) -> bool:
@@ -1026,6 +1037,10 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         self._workspace_pool.ensure_bf16_in(device, self._prepared_max_tokens, hidden)
         self._workspace_pool.ensure_i32_ids(device, self._prepared_max_tokens, topk)
         self._workspace_pool.ensure_f32_weights(device, self._prepared_max_tokens, topk)
+
+        # Eagerly pin device ctrl/sched/stats buffers for opt-in F3 expert budget BEFORE CUDA Graph capture
+        if self._expert_budget_ctrl is not None and self._expert_budget_ctrl.config.hook_active:
+            self._expert_budget_ctrl.prepare_device(device)
 
         # Preserve 3-D shapes on device="meta" (0 bytes VRAM) so vLLM FusedMoEModularKernel
         # shape inspection (w1.shape -> E, 2I, H/2) remains intact; if any parameter was
@@ -1171,6 +1186,33 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             )[:m]
             buf_w.copy_(weights_f32)
             weights_f32 = buf_w
+
+        # Opt-in F3 single-CTA batch hot-expert budget (default OFF -> 0 overhead).
+        # Strictly skips 128-expert MTP draft layers & batches > effective_max_m.
+        eb_ctrl = self._expert_budget_ctrl
+        if eb_ctrl is not None and eb_ctrl.config.hook_active:
+            # Flush any pending live JSON control update even on eager prefill (M > max_m)
+            if eb_ctrl._pending_cmd is not None:
+                eb_ctrl.flush_pending_for_device(device)
+            if m <= eb_ctrl.effective_max_m:
+                eff_experts = (
+                    int(global_num_experts) if int(global_num_experts) > 0 else self._num_experts
+                )
+                if eff_experts == DS41_NUM_EXPERTS:
+                    # Stage into workspace pool so caller-owned router buffers are never mutated in-place
+                    if ids_i32 is topk_ids:
+                        buf_ids = self._workspace_pool.ensure_i32_ids(
+                            device, m, topk, ephemeral=oversize
+                        )[:m]
+                        buf_ids.copy_(ids_i32)
+                        ids_i32 = buf_ids
+                    if weights_f32 is topk_weights:
+                        buf_w = self._workspace_pool.ensure_f32_weights(
+                            device, m, topk, ephemeral=oversize
+                        )[:m]
+                        buf_w.copy_(weights_f32)
+                        weights_f32 = buf_w
+                    eb_ctrl.apply_in_place(ids_i32, weights_f32, num_experts=eff_experts)
 
         # Select target BF16 output tensor (direct into `output` when compatible, else pooled staging)
         direct_out_ok = (

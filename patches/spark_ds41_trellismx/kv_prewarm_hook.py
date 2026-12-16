@@ -31,6 +31,7 @@ import os
 import threading
 import time
 from typing import Any
+import zlib
 
 logger = logging.getLogger(__name__)
 
@@ -291,13 +292,134 @@ async def execute_kv_prewarm(
         }
 
 
+def execute_kv_block_get(
+    sha256: str, *, shared_dir: str | None = None, ring_path: str | None = None
+) -> tuple[int, bytes | dict[str, Any], dict[str, str]]:
+    """Core handler for ``GET /v1/kv/blocks/{sha256}`` (testable offline without FastAPI)."""
+    from .nvme_kv_connector import is_valid_sha256_hex, read_local_or_shared_block
+
+    key_norm = str(sha256 or "").strip().lower()
+    if not is_valid_sha256_hex(key_norm):
+        return 400, {"status": "error", "error": "sha256 must be 64 lowercase hex characters"}, {}
+    blob = read_local_or_shared_block(key_norm, shared_dir=shared_dir, ring_path=ring_path)
+    if blob is None:
+        return 404, {"status": "not_found", "sha256": key_norm}, {}
+    crc = zlib.crc32(blob) & 0xFFFFFFFF
+    return (
+        200,
+        blob,
+        {
+            "X-Spark-KV-SHA256": key_norm,
+            "X-Spark-KV-CRC32": f"{crc:08x}",
+            "X-Spark-KV-Bytes": str(len(blob)),
+        },
+    )
+
+
+def execute_kv_blocks_has(
+    payload: dict[str, Any], *, shared_dir: str | None = None, ring_path: str | None = None
+) -> tuple[int, dict[str, Any]]:
+    """Core handler for ``POST /v1/kv/blocks/has`` (batch existence probe)."""
+    from .nvme_kv_connector import MAX_KV_PEER_FETCH_KEYS, has_local_or_shared_blocks
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+        return 400, {"status": "error", "error": "JSON object with 'keys' list required"}
+    raw_keys = [str(k).strip().lower() for k in payload["keys"][:MAX_KV_PEER_FETCH_KEYS]]
+    present = has_local_or_shared_blocks(
+        raw_keys, shared_dir=shared_dir, ring_path=ring_path
+    )
+    return 200, {"present": present, "requested": len(raw_keys), "found": len(present)}
+
+
+def execute_kv_blocks_fetch(
+    payload: dict[str, Any],
+    *,
+    shared_dir: str | None = None,
+    ring_path: str | None = None,
+    as_json: bool = False,
+    max_response_bytes: int | None = None,
+) -> tuple[int, bytes | dict[str, Any], str]:
+    """Core handler for ``POST /v1/kv/blocks/fetch`` (binary ``SKVB`` or JSON metadata)."""
+    from .nvme_kv_connector import (
+        MAX_KV_PEER_FETCH_KEYS,
+        MAX_KV_PEER_RESPONSE_BYTES,
+        SKVB_HEADER_STRUCT,
+        SKVB_ITEM_STRUCT,
+        encode_skvb_batch,
+        is_valid_sha256_hex,
+        read_local_or_shared_block,
+    )
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+        return (
+            400,
+            {"status": "error", "error": "JSON object with 'keys' list required"},
+            "application/json",
+        )
+    raw_keys = [str(k).strip().lower() for k in payload["keys"][:MAX_KV_PEER_FETCH_KEYS]]
+    if any(not is_valid_sha256_hex(k) for k in raw_keys):
+        return (
+            400,
+            {"status": "error", "error": "All keys must be 64 lowercase hex characters"},
+            "application/json",
+        )
+    # Deduplicate preserving order so malicious/duplicate key lists never amplify RAM
+    unique_keys = list(dict.fromkeys(raw_keys))
+    byte_budget = (
+        MAX_KV_PEER_RESPONSE_BYTES
+        if max_response_bytes is None
+        else max(SKVB_HEADER_STRUCT.size, int(max_response_bytes))
+    )
+    items: list[tuple[bytes, bytes | None]] = []
+    found_keys: list[str] = []
+    missing_keys: list[str] = []
+    total_bytes = 0
+    encoded_bytes = SKVB_HEADER_STRUCT.size
+    budget_exhausted = False
+    for k_hex in unique_keys:
+        if budget_exhausted:
+            items.append((bytes.fromhex(k_hex), None))
+            missing_keys.append(k_hex)
+            continue
+        blob = read_local_or_shared_block(
+            k_hex, shared_dir=shared_dir, ring_path=ring_path
+        )
+        if blob is not None:
+            needed = SKVB_ITEM_STRUCT.size + len(blob)
+            if encoded_bytes + needed > byte_budget:
+                budget_exhausted = True
+                items.append((bytes.fromhex(k_hex), None))
+                missing_keys.append(k_hex)
+                continue
+            encoded_bytes += needed
+            items.append((bytes.fromhex(k_hex), blob))
+            found_keys.append(k_hex)
+            total_bytes += len(blob)
+        else:
+            encoded_bytes += SKVB_ITEM_STRUCT.size
+            items.append((bytes.fromhex(k_hex), None))
+            missing_keys.append(k_hex)
+    if as_json:
+        return (
+            200,
+            {
+                "found": found_keys,
+                "missing": missing_keys,
+                "total_bytes": total_bytes,
+                "truncated_by_budget": budget_exhausted,
+            },
+            "application/json",
+        )
+    return 200, encode_skvb_batch(items), "application/octet-stream"
+
+
 def attach_kv_prewarm_router(app: Any) -> bool:
-    """Attach ``POST /v1/kv/prewarm`` and ``GET /v1/kv/stats`` to a FastAPI app."""
+    """Attach KV prewarm, stats, spark status, and peer KV block routes to a FastAPI app."""
     if getattr(app, "_ds41_1214_kv_prewarm_attached", False):
         return True
     try:
         from fastapi import APIRouter, Request
-        from fastapi.responses import JSONResponse
+        from fastapi.responses import JSONResponse, Response
     except ImportError:
         return False
 
@@ -346,9 +468,94 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     kv_stats_endpoint.__annotations__ = {"return": JSONResponse}
     router.add_api_route("/v1/kv/stats", kv_stats_endpoint, methods=["GET"])
 
+    async def spark_status_endpoint():  # type: ignore[no-untyped-def]
+        from .attach_ledger import build_spark_status_payload
+
+        return JSONResponse(status_code=200, content=build_spark_status_payload())
+
+    spark_status_endpoint.__annotations__ = {"return": JSONResponse}
+    router.add_api_route("/v1/spark/status", spark_status_endpoint, methods=["GET"])
+
+    async def kv_block_get_endpoint(sha256: str):  # type: ignore[no-untyped-def]
+        code, body, hdrs = execute_kv_block_get(sha256)
+        if code == 200 and isinstance(body, (bytes, bytearray)):
+            return Response(
+                content=bytes(body),
+                status_code=200,
+                media_type="application/octet-stream",
+                headers=hdrs,
+            )
+        return JSONResponse(status_code=code, content=body)
+
+    kv_block_get_endpoint.__annotations__ = {"sha256": str, "return": Response}
+    router.add_api_route("/v1/kv/blocks/{sha256}", kv_block_get_endpoint, methods=["GET"])
+
+    async def kv_blocks_has_endpoint(raw_request):  # type: ignore[no-untyped-def]
+        try:
+            body = await raw_request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "error": f"Invalid JSON body: {exc}"},
+            )
+        code, res = execute_kv_blocks_has(body)
+        return JSONResponse(status_code=code, content=res)
+
+    kv_blocks_has_endpoint.__annotations__ = {
+        "raw_request": Request,
+        "return": JSONResponse,
+    }
+    router.add_api_route("/v1/kv/blocks/has", kv_blocks_has_endpoint, methods=["POST"])
+
+    async def kv_blocks_fetch_endpoint(raw_request):  # type: ignore[no-untyped-def]
+        try:
+            body = await raw_request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "error": f"Invalid JSON body: {exc}"},
+            )
+        as_json = str(raw_request.query_params.get("format", "")).lower() == "json"
+        code, data, media = execute_kv_blocks_fetch(body, as_json=as_json)
+        if code == 200 and media == "application/octet-stream" and isinstance(data, (bytes, bytearray)):
+            return Response(
+                content=bytes(data),
+                status_code=200,
+                media_type="application/octet-stream",
+            )
+        return JSONResponse(status_code=code, content=data)
+
+    kv_blocks_fetch_endpoint.__annotations__ = {
+        "raw_request": Request,
+        "return": Response,
+    }
+    router.add_api_route("/v1/kv/blocks/fetch", kv_blocks_fetch_endpoint, methods=["POST"])
+
     app.include_router(router)
     app._ds41_1214_kv_prewarm_attached = True
-    logger.info("Registered POST /v1/kv/prewarm and GET /v1/kv/stats endpoints")
+    try:
+        from .attach_ledger import record_hook_status
+
+        record_hook_status(
+            "kv_prewarm_router_hook",
+            "on",
+            detail={
+                "routes": [
+                    "POST /v1/kv/prewarm",
+                    "GET /v1/kv/stats",
+                    "GET /v1/spark/status",
+                    "GET /v1/kv/blocks/{sha256}",
+                    "POST /v1/kv/blocks/has",
+                    "POST /v1/kv/blocks/fetch",
+                ]
+            },
+            flush=True,
+        )
+    except Exception:
+        pass
+    logger.info(
+        "Registered /v1/kv/prewarm, /v1/kv/stats, /v1/spark/status, and /v1/kv/blocks/* endpoints"
+    )
     return True
 
 

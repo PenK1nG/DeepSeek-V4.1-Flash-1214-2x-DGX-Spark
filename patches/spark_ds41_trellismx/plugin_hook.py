@@ -49,6 +49,7 @@ _STATE: dict[str, bool] = {
     "kv_prewarm_router_hook": False,
     "lm_head_fp8_hook": False,
     "cross_session_copy_hook": False,
+    "expert_budget_hook": False,
 }
 
 _ROUTED_EXPERT_WEIGHT_RE = re.compile(
@@ -616,11 +617,146 @@ def install_post_load_memory_trim_hook(model_runner_cls: Any | None = None) -> b
     return True
 
 
+def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
+    """Populate the per-PID attach ledger for all 16 hooks and emit one summary line."""
+    from .attach_ledger import emit_startup_attach_summary, record_hook_status
+
+    def _env_on(name: str, default: str = "1") -> bool:
+        return os.environ.get(name, default).strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+
+    trellismx_enabled = TrellisMXHybridConfig.from_env().enabled
+    lm_head_mode = os.environ.get("SPARK_LM_HEAD_FP8", "auto").strip().lower()
+    lm_head_on = lm_head_mode not in ("0", "false", "no", "off")
+
+    # Hooks that do not self-record detailed telemetry are classified here cleanly
+    specs: list[tuple[str, bool, str, str, str]] = [
+        (
+            "cli_hook",
+            True,
+            "vllm.engine.arg_utils not importable",
+            "Run inside vLLM environment",
+            "",
+        ),
+        (
+            "encoding_hook",
+            _env_on("ENABLE_1214_ENCODING_PATCH", "1"),
+            "deepseek_v41_1214_encoding unavailable",
+            "Ensure patches/deepseek_v41_1214_encoding.py is on PYTHONPATH",
+            "ENABLE_1214_ENCODING_PATCH=0",
+        ),
+        (
+            "quant_hook",
+            trellismx_enabled,
+            "spark_ds41.model.quant_config not importable",
+            "Run inside spark-ds41f worker container",
+            "SPARK_TRELLISMX_DIR unset (native MXFP4 mode)",
+        ),
+        (
+            "loader_hook",
+            trellismx_enabled,
+            "spark_ds41 DirectModelLoader not importable",
+            "Run inside spark-ds41f worker container",
+            "SPARK_TRELLISMX_DIR unset (native MXFP4 mode)",
+        ),
+        (
+            "pynccl_uint32_hook",
+            True,
+            "vllm PyNcclCommunicator not importable",
+            "Run inside vLLM GPU worker container",
+            "",
+        ),
+        (
+            "engram_pin_scales_hook",
+            True,
+            "spark_ds41 Engram module not importable",
+            "Run inside spark-ds41f worker container",
+            "",
+        ),
+        (
+            "sink_merge_slice_hook",
+            True,
+            "spark_ds41 SinkSampler not importable",
+            "Run inside spark-ds41f worker container",
+            "",
+        ),
+        (
+            "post_load_trim_hook",
+            _env_on("SPARK_TRELLISMX_POST_LOAD_TRIM", "1"),
+            "vllm GPUModelRunner not importable",
+            "Run inside vLLM GPU worker container",
+            "SPARK_TRELLISMX_POST_LOAD_TRIM=0",
+        ),
+        (
+            "sparse_cudagraph_hook",
+            _env_on("SPARK_SPARSE_CUDAGRAPH", "1"),
+            "vllm CudagraphManager not importable",
+            "Run inside vLLM GPU worker container",
+            "SPARK_SPARSE_CUDAGRAPH=0",
+        ),
+        (
+            "dspark_chained_hook",
+            _env_on("SPARK_DSPARK_CHAINED", "0"),
+            "spark_ds41 DSparkSpeculator not importable",
+            "Run inside spark-ds41f GPU worker container",
+            "SPARK_DSPARK_CHAINED=0 (opt-in disabled)",
+        ),
+        (
+            "nvme_kv_connector_hook",
+            True,
+            "vllm OffloadingSpecFactory not importable",
+            "Run inside vLLM container with OffloadingConnector",
+            "",
+        ),
+        (
+            "engram_early_prefetch_hook",
+            _env_on("SPARK_ENGRAM_EARLY_PREFETCH", "1"),
+            "spark_ds41 Engram prefetch target not importable",
+            "Run inside spark-ds41f GPU worker container",
+            "SPARK_ENGRAM_EARLY_PREFETCH=0",
+        ),
+        (
+            "kv_prewarm_router_hook",
+            True,
+            "vllm api_server routers not importable in this process",
+            "Expected on GPU worker; active on APIServer process",
+            "",
+        ),
+        (
+            "lm_head_fp8_hook",
+            lm_head_on,
+            "vllm LogitsProcessor not importable",
+            "Run inside vLLM GPU worker container",
+            "SPARK_LM_HEAD_FP8=off",
+        ),
+    ]
+    for name, cfg_enabled, off_reason, off_fix, idle_reason in specs:
+        ok = bool(results.get(name, False))
+        if ok and cfg_enabled:
+            record_hook_status(name, "on")
+        elif ok:
+            record_hook_status(name, "idle", reason=idle_reason)
+        elif not cfg_enabled and idle_reason:
+            record_hook_status(name, "idle", reason=idle_reason)
+        else:
+            record_hook_status(name, "off", reason=off_reason, fix=off_fix)
+
+    try:
+        emit_startup_attach_summary()
+    except Exception:
+        logger.debug("Startup attach summary emission skipped", exc_info=True)
+
+
 def register_1214_stack() -> dict[str, bool]:
     """Entry point registered under ``vllm.general_plugins`` (and safe via sitecustomize)."""
     from .cross_session_copy_hook import install_cross_session_copy_hook
     from .dspark_chained_hook import install_dspark_chained_hook
     from .engram_prefetch_hook import install_engram_early_prefetch_hook
+    from .expert_budget_hook import install_expert_budget_hook
     from .kv_prewarm_hook import install_kv_prewarm_router_hook
     from .lm_head_fp8_hook import install_lm_head_fp8_hook
     from .nvme_kv_connector import install_nvme_kv_connector_hook
@@ -646,6 +782,7 @@ def register_1214_stack() -> dict[str, bool]:
         "kv_prewarm_router_hook": install_kv_prewarm_router_hook(),
         "lm_head_fp8_hook": lm_head_ok,
         "cross_session_copy_hook": install_cross_session_copy_hook(),
+        "expert_budget_hook": install_expert_budget_hook(),
     }
     for key in (
         "sparse_cudagraph_hook",
@@ -655,8 +792,10 @@ def register_1214_stack() -> dict[str, bool]:
         "kv_prewarm_router_hook",
         "lm_head_fp8_hook",
         "cross_session_copy_hook",
+        "expert_budget_hook",
     ):
         _STATE[key] = results[key]
+    _record_stack_attach_ledger(results)
     return results
 
 

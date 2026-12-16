@@ -52,10 +52,15 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+import secrets
+import socket
 import struct
 import threading
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 import zlib
 
 logger = logging.getLogger(__name__)
@@ -148,6 +153,719 @@ SPARK_NVME_METRIC_EVICTIONS: str = "vllm:spark_nvme_kv_evictions"
 SPARK_NVME_METRIC_RESIDENT_BLOCKS: str = "vllm:spark_nvme_kv_resident_blocks"
 
 _ACTIVE_MANAGERS: list[Any] = []
+_ACTIVE_WORKERS: list[Any] = []
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SKV3_MAGIC: bytes = b"SKV3"
+SKV3_HEADER_STRUCT = struct.Struct("<4sIII")  # magic, version, payload_len, crc32
+SKVB_MAGIC: bytes = b"SKVB"
+SKVB_HEADER_STRUCT = struct.Struct("<4sI")  # magic, item_count
+SKVB_ITEM_STRUCT = struct.Struct("<32sBII")  # sha_raw, found(0/1), crc32, payload_len
+MAX_KV_PEER_FETCH_KEYS: int = 256
+MAX_KV_PEER_RESPONSE_BYTES: int = 128 * 1024 * 1024
+_DS41_IDX_MAGIC: bytes = b"DS41KVI1"
+_DS41_IDX_VERSION: int = 1
+_DS41_IDX_HDR_STRUCT = struct.Struct("<8sIIQQQQII8s")
+_DS41_IDX_REC_STRUCT = struct.Struct("<32sQIIIIQ")
+
+
+def _crc32c_pure_py(data: bytes | memoryview) -> int:
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if (crc & 1) else 0)
+    return (~crc) & 0xFFFFFFFF
+
+
+def _crc32c_verify_bytes(data: bytes | memoryview) -> int:
+    """Compute Castagnoli CRC32C via ``csrc.kv_nvme_store._crc32c_fast`` or pure Python."""
+    for mod_name in ("csrc.kv_nvme_store", "kv_nvme_store"):
+        try:
+            mod = __import__(mod_name, fromlist=["_crc32c_fast"])
+            fn = getattr(mod, "_crc32c_fast", None)
+            if callable(fn):
+                return int(fn(data))
+        except Exception:
+            continue
+    return _crc32c_pure_py(data)
+
+
+class _ReadOnlyRingIndexCache:
+    """Cross-process, lock-free cached reader for local ``DS41KVI1`` ``.idx`` & ``.idx.json`` rings.
+
+    Enables Topology A (``SPARK_KV_PEER_URLS`` without ``SPARK_KV_SHARED_DIR``) inside vLLM v1's
+    separate ``APIServer`` OS process AND with native ``libkv_nvme_store.so`` workers. Every
+    block read performs post-``pread`` CRC32C/CRC32 verification so concurrent ring wraps return
+    ``None`` cleanly and never serve torn bytes.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # idx_path_str -> (mtime_ns, size, {sha_hex: (offset, payload_len, crc, crc_kind)})
+        self._cache: dict[str, tuple[int, int, dict[str, tuple[int, int, int, str]]]] = {}
+
+    def _load_binary_idx(
+        self, idx_path: Path
+    ) -> dict[str, tuple[int, int, int, str]] | None:
+        try:
+            raw = idx_path.read_bytes()
+        except OSError:
+            return None
+        if len(raw) < _DS41_IDX_HDR_STRUCT.size:
+            return None
+        (
+            magic,
+            version,
+            _block_align,
+            _capacity_bytes,
+            _write_cursor,
+            _generation,
+            num_entries,
+            table_crc,
+            header_crc,
+            _reserved,
+        ) = _DS41_IDX_HDR_STRUCT.unpack_from(raw, 0)
+        if magic != _DS41_IDX_MAGIC or version != _DS41_IDX_VERSION:
+            return None
+        hdr_zeroed = bytearray(raw[: _DS41_IDX_HDR_STRUCT.size])
+        struct.pack_into("<I", hdr_zeroed, 52, 0)
+        if _crc32c_verify_bytes(hdr_zeroed) != header_crc:
+            return None
+        table = memoryview(raw)[_DS41_IDX_HDR_STRUCT.size :]
+        if len(table) != num_entries * _DS41_IDX_REC_STRUCT.size:
+            return None
+        if num_entries > 0 and _crc32c_verify_bytes(table) != table_crc:
+            return None
+        entries: dict[str, tuple[int, int, int, str]] = {}
+        rec_sz = _DS41_IDX_REC_STRUCT.size
+        for i in range(num_entries):
+            key_raw, offset, payload_bytes, _aligned_bytes, rec_crc, _flags, _lru_seq = (
+                _DS41_IDX_REC_STRUCT.unpack_from(table, i * rec_sz)
+            )
+            entries[bytes(key_raw).hex()] = (
+                int(offset),
+                int(payload_bytes),
+                int(rec_crc),
+                "crc32c",
+            )
+        return entries
+
+    def _load_json_idx(
+        self, idx_path: Path
+    ) -> dict[str, tuple[int, int, int, str]] | None:
+        try:
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        raw_entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(raw_entries, list):
+            return None
+        entries: dict[str, tuple[int, int, int, str]] = {}
+        for item in raw_entries:
+            if not isinstance(item, list) or len(item) != 2:
+                continue
+            k_hex, rec = item
+            if not isinstance(k_hex, str) or not isinstance(rec, list) or len(rec) < 4:
+                continue
+            entries[k_hex.lower()] = (int(rec[0]), int(rec[1]), int(rec[3]), "crc32")
+        return entries
+
+    def get_entries(self, ring_path: str) -> dict[str, tuple[int, int, int, str]]:
+        if not ring_path:
+            return {}
+        for suffix, is_bin in ((".idx", True), (".idx.json", False)):
+            idx_path = Path(f"{ring_path}{suffix}")
+            try:
+                st = idx_path.stat()
+            except OSError:
+                continue
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+            key_s = str(idx_path)
+            with self._lock:
+                cached = self._cache.get(key_s)
+                if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+                    return cached[2]
+            parsed = self._load_binary_idx(idx_path) if is_bin else self._load_json_idx(idx_path)
+            if parsed is not None:
+                with self._lock:
+                    if len(self._cache) > 16:
+                        self._cache.clear()
+                    self._cache[key_s] = (sig[0], sig[1], parsed)
+                return parsed
+        return {}
+
+    def read_block(self, ring_path: str, sha_hex: str) -> bytes | None:
+        if not ring_path or not is_valid_sha256_hex(sha_hex):
+            return None
+        entries = self.get_entries(ring_path)
+        rec = entries.get(sha_hex)
+        if rec is None:
+            return None
+        offset, payload_len, expected_crc, crc_kind = rec
+        if payload_len <= 0 or offset < 0:
+            return None
+        fd = -1
+        try:
+            fd = os.open(str(ring_path), os.O_RDONLY)
+            blob = os.pread(fd, payload_len, offset)
+        except OSError:
+            return None
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if len(blob) != payload_len:
+            return None
+        actual_crc = (
+            _crc32c_verify_bytes(blob)
+            if crc_kind == "crc32c"
+            else (zlib.crc32(blob) & 0xFFFFFFFF)
+        )
+        if actual_crc != expected_crc:
+            # Concurrent ring wrap or corruption -> fail closed cleanly!
+            return None
+        return blob
+
+
+_RO_RING_CACHE = _ReadOnlyRingIndexCache()
+
+
+def _resolve_local_ring_path(ring_path: str | None = None) -> str:
+    if ring_path is not None:
+        return str(ring_path).strip()
+    return os.environ.get("SPARK_NVME_KV_RING_PATH", "/var/cache/deepseek-kv/kv_ring.bin").strip()
+
+
+def is_valid_sha256_hex(value: Any) -> bool:
+    """Return True strictly for lowercase 64-hex-char SHA-256 keys (path-traversal proof)."""
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.match(value))
+
+
+def encode_skv3_block(payload: bytes) -> bytes:
+    """Wrap raw KV block bytes in the verified ``SKV3`` L3 disk envelope."""
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    return SKV3_HEADER_STRUCT.pack(SKV3_MAGIC, 1, len(payload), crc) + payload
+
+
+def decode_skv3_block(raw: bytes, *, verify_crc: bool = True) -> bytes | None:
+    """Validate and unwrap an ``SKV3`` L3 disk block, returning ``None`` on corruption."""
+    if len(raw) < SKV3_HEADER_STRUCT.size:
+        return None
+    magic, version, plen, expected_crc = SKV3_HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != SKV3_MAGIC or version != 1:
+        return None
+    payload = raw[SKV3_HEADER_STRUCT.size :]
+    if len(payload) != plen:
+        return None
+    if verify_crc and (zlib.crc32(payload) & 0xFFFFFFFF) != expected_crc:
+        return None
+    return payload
+
+
+def encode_skvb_batch(items: list[tuple[bytes, bytes | None]]) -> bytes:
+    """Encode a binary ``SKVB`` peer-fetch response for zero-base64 200GbE transfer."""
+    parts: list[bytes] = [SKVB_HEADER_STRUCT.pack(SKVB_MAGIC, len(items))]
+    for sha_raw, payload in items:
+        if len(sha_raw) != 32:
+            raise ValueError("sha_raw must be 32 bytes")
+        if payload is None:
+            parts.append(SKVB_ITEM_STRUCT.pack(sha_raw, 0, 0, 0))
+        else:
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            parts.append(SKVB_ITEM_STRUCT.pack(sha_raw, 1, crc, len(payload)))
+            parts.append(payload)
+    return b"".join(parts)
+
+
+def decode_skvb_batch(
+    raw: bytes, *, verify_crc: bool = True
+) -> tuple[dict[bytes, bytes], int]:
+    """Decode an ``SKVB`` binary response -> ``({sha_raw: payload}, crc_errors)``."""
+    if len(raw) < SKVB_HEADER_STRUCT.size:
+        return {}, 0
+    magic, count = SKVB_HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != SKVB_MAGIC or count > MAX_KV_PEER_FETCH_KEYS * 2:
+        return {}, 0
+    pos = SKVB_HEADER_STRUCT.size
+    out: dict[bytes, bytes] = {}
+    crc_errors = 0
+    for _ in range(count):
+        if pos + SKVB_ITEM_STRUCT.size > len(raw):
+            break
+        sha_raw, found, expected_crc, plen = SKVB_ITEM_STRUCT.unpack_from(raw, pos)
+        pos += SKVB_ITEM_STRUCT.size
+        if found == 0:
+            continue
+        if pos + plen > len(raw):
+            crc_errors += 1
+            break
+        payload = raw[pos : pos + plen]
+        pos += plen
+        if verify_crc and (zlib.crc32(payload) & 0xFFFFFFFF) != expected_crc:
+            crc_errors += 1
+            continue
+        out[sha_raw] = payload
+    return out, crc_errors
+
+
+_CUDART_LIB: Any = None
+_CUDART_CHECKED: bool = False
+_CUDA_MEMCPY_DEFAULT: int = 4
+
+
+def _get_cudart() -> Any:
+    global _CUDART_LIB, _CUDART_CHECKED
+    if _CUDART_CHECKED:
+        return _CUDART_LIB
+    _CUDART_CHECKED = True
+    for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12"):
+        try:
+            lib = ctypes.CDLL(lib_name)
+            lib.cudaMemcpy.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+            ]
+            lib.cudaMemcpy.restype = ctypes.c_int
+            _CUDART_LIB = lib
+            return lib
+        except OSError:
+            continue
+    return None
+
+
+def _copy_segments_to_bytes(segments: list[tuple[int, int]]) -> bytes:
+    """Copy multi-segment KV block (host or CUDA UMA/device ptrs) into contiguous bytes."""
+    total = sum(int(sz) for _, sz in segments)
+    if total <= 0:
+        return b""
+    cudart = _get_cudart()
+    if cudart is not None:
+        buf = (ctypes.c_ubyte * total)()
+        base_dst = ctypes.addressof(buf)
+        pos = 0
+        ok = True
+        for ptr, sz in segments:
+            sz_i = int(sz)
+            if sz_i <= 0:
+                continue
+            rc = cudart.cudaMemcpy(
+                ctypes.c_void_p(base_dst + pos),
+                ctypes.c_void_p(int(ptr)),
+                ctypes.c_size_t(sz_i),
+                ctypes.c_int(_CUDA_MEMCPY_DEFAULT),
+            )
+            if rc != 0:
+                ok = False
+                break
+            pos += sz_i
+        if ok:
+            return bytes(buf)
+    return b"".join(ctypes.string_at(int(ptr), int(sz)) for ptr, sz in segments if int(sz) > 0)
+
+
+def _copy_bytes_to_segments(blob: bytes, segments: list[tuple[int, int]]) -> bool:
+    """Scatter contiguous bytes back into multi-segment KV pointers (host or CUDA)."""
+    total = sum(int(sz) for _, sz in segments)
+    if len(blob) != total:
+        return False
+    if total == 0:
+        return True
+    cudart = _get_cudart()
+    if cudart is not None:
+        src_buf = (ctypes.c_ubyte * total).from_buffer_copy(blob)
+        base_src = ctypes.addressof(src_buf)
+        pos = 0
+        ok = True
+        for ptr, sz in segments:
+            sz_i = int(sz)
+            if sz_i <= 0:
+                continue
+            rc = cudart.cudaMemcpy(
+                ctypes.c_void_p(int(ptr)),
+                ctypes.c_void_p(base_src + pos),
+                ctypes.c_size_t(sz_i),
+                ctypes.c_int(_CUDA_MEMCPY_DEFAULT),
+            )
+            if rc != 0:
+                ok = False
+                break
+            pos += sz_i
+        if ok:
+            return True
+    pos = 0
+    for ptr, sz in segments:
+        sz_i = int(sz)
+        if sz_i > 0:
+            ctypes.memmove(int(ptr), blob[pos : pos + sz_i], sz_i)
+            pos += sz_i
+    return True
+
+
+def _parse_peer_urls(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw]
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for url in items:
+        if not url:
+            continue
+        if not (url.startswith("http://") or url.startswith("https://")):
+            continue
+        clean = url.rstrip("/")
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+class SharedTierKVClient:
+    """Layer 2 Cross-Pair L3 Shared Disk (`SPARK_KV_SHARED_DIR`) + Peer HTTP Fetch (`SPARK_KV_PEER_URLS`).
+
+    Zero overhead when both ``shared_dir`` and ``peer_urls`` are unset.
+    """
+
+    def __init__(
+        self,
+        *,
+        shared_dir: str = "",
+        peer_urls: list[str] | tuple[str, ...] | str = (),
+        peer_api_key: str = "",
+        peer_timeout_s: float = 2.0,
+        replica_id: str = "",
+        verify_crc: bool = True,
+    ) -> None:
+        self.shared_dir: Path | None = Path(shared_dir) if str(shared_dir).strip() else None
+        self.peer_urls: list[str] = _parse_peer_urls(peer_urls)
+        self.peer_api_key: str = str(peer_api_key or "").strip()
+        self.peer_timeout_s: float = max(0.2, min(30.0, float(peer_timeout_s)))
+        self.replica_id: str = str(replica_id or "").strip()
+        self.verify_crc: bool = bool(verify_crc)
+
+        self._lock = threading.Lock()
+        self._peer_failures: dict[str, int] = {u: 0 for u in self.peer_urls}
+        self._peer_backoff_until: dict[str, float] = {u: 0.0 for u in self.peer_urls}
+        # Short-TTL cache for peer presence probes so repeated scheduler lookups stay O(1)
+        self._peer_has_cache: dict[str, tuple[bool, float]] = {}
+
+        # Telemetry counters
+        self.l3_hits = 0
+        self.l3_writes = 0
+        self.peer_hits = 0
+        self.peer_bytes_fetched = 0
+        self.peer_errors = 0
+        self.crc_errors = 0
+        self.promoted_to_local_nvme = 0
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        extra: Mapping[str, Any] | None = None,
+        verify_crc: bool = True,
+    ) -> "SharedTierKVClient":
+        cfg = dict(extra or {})
+        shared_dir = str(
+            cfg.get("shared_dir", os.environ.get("SPARK_KV_SHARED_DIR", ""))
+        ).strip()
+        peer_urls = cfg.get("peer_urls", os.environ.get("SPARK_KV_PEER_URLS", ""))
+        peer_api_key = str(
+            cfg.get("peer_api_key", os.environ.get("SPARK_KV_PEER_API_KEY", ""))
+        ).strip()
+        timeout_raw = cfg.get(
+            "peer_timeout_s", os.environ.get("SPARK_KV_PEER_TIMEOUT_S", "2.0")
+        )
+        try:
+            timeout_s = float(timeout_raw)
+        except (TypeError, ValueError):
+            timeout_s = 2.0
+        replica_id = str(
+            cfg.get("replica_id", os.environ.get("SPARK_REPLICA_ID", ""))
+        ).strip()
+        return cls(
+            shared_dir=shared_dir,
+            peer_urls=peer_urls,
+            peer_api_key=peer_api_key,
+            peer_timeout_s=timeout_s,
+            replica_id=replica_id,
+            verify_crc=verify_crc,
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self.shared_dir is not None or bool(self.peer_urls)
+
+    def _block_path(self, sha_hex: str) -> Path | None:
+        if self.shared_dir is None or not is_valid_sha256_hex(sha_hex):
+            return None
+        return self.shared_dir / "blocks" / sha_hex[:2] / f"{sha_hex}.kv"
+
+    def has_block_l3(self, sha_bytes: bytes) -> bool:
+        if self.shared_dir is None or len(sha_bytes) != 32:
+            return False
+        p = self._block_path(sha_bytes.hex())
+        return p is not None and p.is_file()
+
+    def write_block_l3(self, sha_bytes: bytes, payload: bytes) -> bool:
+        """Atomic write-once L3 block persistence (zero file locks across pairs)."""
+        if self.shared_dir is None or len(sha_bytes) != 32 or not payload:
+            return False
+        target = self._block_path(sha_bytes.hex())
+        if target is None:
+            return False
+        if target.is_file():
+            return True
+        node_tag = re.sub(
+            r"[^A-Za-z0-9_-]",
+            "_",
+            self.replica_id or socket.gethostname() or "node",
+        )[:32] or "node"
+        tmp = (
+            target.parent
+            / f".{target.name}.{node_tag}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        )
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(encode_skv3_block(payload))
+            os.replace(tmp, target)
+            with self._lock:
+                self.l3_writes += 1
+            return True
+        except OSError:
+            logger.debug("L3 shared KV write skipped for %s", target, exc_info=True)
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            return False
+
+    def read_block_l3(self, sha_bytes: bytes) -> bytes | None:
+        if self.shared_dir is None or len(sha_bytes) != 32:
+            return None
+        target = self._block_path(sha_bytes.hex())
+        if target is None or not target.is_file():
+            return None
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            return None
+        payload = decode_skv3_block(raw, verify_crc=self.verify_crc)
+        if payload is None:
+            with self._lock:
+                self.crc_errors += 1
+            return None
+        with self._lock:
+            self.l3_hits += 1
+        return payload
+
+    def _active_peers(self) -> list[str]:
+        now = time.monotonic()
+        with self._lock:
+            return [u for u in self.peer_urls if now >= self._peer_backoff_until.get(u, 0.0)]
+
+    def _record_peer_ok(self, url: str) -> None:
+        with self._lock:
+            self._peer_failures[url] = 0
+            self._peer_backoff_until[url] = 0.0
+
+    def _record_peer_err(self, url: str) -> None:
+        with self._lock:
+            self.peer_errors += 1
+            fails = self._peer_failures.get(url, 0) + 1
+            self._peer_failures[url] = fails
+            if fails >= 3:
+                self._peer_backoff_until[url] = time.monotonic() + 15.0
+
+    def _headers(self, *, content_type: str = "application/json") -> dict[str, str]:
+        hdrs = {"Content-Type": content_type}
+        if self.peer_api_key:
+            hdrs["Authorization"] = f"Bearer {self.peer_api_key}"
+        return hdrs
+
+    def has_block_peer(self, sha_bytes: bytes) -> bool:
+        """Probe configured peers via ``POST /v1/kv/blocks/has`` with circuit breaker & TTL cache."""
+        if not self.peer_urls or len(sha_bytes) != 32:
+            return False
+        sha_hex = sha_bytes.hex()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._peer_has_cache.get(sha_hex)
+            if cached is not None and now < cached[1]:
+                return cached[0]
+        body = json.dumps({"keys": [sha_hex]}).encode("utf-8")
+        found = False
+        for peer in self._active_peers():
+            try:
+                req = urllib.request.Request(
+                    f"{peer}/v1/kv/blocks/has",
+                    data=body,
+                    headers=self._headers(),
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=self.peer_timeout_s) as resp:
+                    data = json.loads(resp.read(65_536).decode("utf-8"))
+                self._record_peer_ok(peer)
+                present = data.get("present") if isinstance(data, dict) else None
+                if isinstance(present, list) and sha_hex in present:
+                    found = True
+                    break
+            except Exception:
+                self._record_peer_err(peer)
+        with self._lock:
+            if len(self._peer_has_cache) > 8192:
+                self._peer_has_cache.clear()
+            self._peer_has_cache[sha_hex] = (found, now + (5.0 if found else 1.0))
+        return found
+
+    def fetch_blocks(self, sha_keys: list[bytes]) -> dict[bytes, bytes]:
+        """Fetch missing KV blocks from L3 shared dir first, then HTTP peers (binary ``SKVB``)."""
+        found: dict[bytes, bytes] = {}
+        remaining: list[bytes] = []
+        for sha in sha_keys:
+            if sha in found:
+                continue
+            blob = self.read_block_l3(sha)
+            if blob is not None:
+                found[sha] = blob
+            else:
+                remaining.append(sha)
+
+        if not remaining or not self.peer_urls:
+            return found
+
+        for peer in self._active_peers():
+            if not remaining:
+                break
+            # Fetch in bounded chunks of MAX_KV_PEER_FETCH_KEYS
+            still_missing: list[bytes] = []
+            for start in range(0, len(remaining), MAX_KV_PEER_FETCH_KEYS):
+                chunk = remaining[start : start + MAX_KV_PEER_FETCH_KEYS]
+                payload_json = json.dumps({"keys": [k.hex() for k in chunk]}).encode("utf-8")
+                try:
+                    req = urllib.request.Request(
+                        f"{peer}/v1/kv/blocks/fetch",
+                        data=payload_json,
+                        headers=self._headers(),
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=self.peer_timeout_s) as resp:
+                        raw = resp.read(MAX_KV_PEER_RESPONSE_BYTES)
+                    decoded, n_crc_err = decode_skvb_batch(raw, verify_crc=self.verify_crc)
+                    self._record_peer_ok(peer)
+                    if n_crc_err:
+                        with self._lock:
+                            self.crc_errors += n_crc_err
+                    for k in chunk:
+                        blob = decoded.get(k)
+                        if blob is not None:
+                            found[k] = blob
+                            with self._lock:
+                                self.peer_hits += 1
+                                self.peer_bytes_fetched += len(blob)
+                            # Mirror peer-fetched block into L3 if shared_dir is also mounted
+                            if self.shared_dir is not None:
+                                self.write_block_l3(k, blob)
+                        else:
+                            still_missing.append(k)
+                except Exception:
+                    self._record_peer_err(peer)
+                    still_missing.extend(chunk)
+            remaining = still_missing
+        return found
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "shared_dir_configured": self.shared_dir is not None,
+                "peer_count": len(self.peer_urls),
+                "replica_id": self.replica_id,
+                "l3_hits": self.l3_hits,
+                "l3_writes": self.l3_writes,
+                "peer_hits": self.peer_hits,
+                "peer_bytes_fetched": self.peer_bytes_fetched,
+                "peer_errors": self.peer_errors,
+                "crc_errors": self.crc_errors,
+                "promoted_to_local_nvme": self.promoted_to_local_nvme,
+            }
+
+
+def read_local_or_shared_block(
+    sha_hex: str, *, shared_dir: str | None = None, ring_path: str | None = None
+) -> bytes | None:
+    """Read a verified KV block by 64-hex SHA-256 from workers, local persisted ring, or L3 shared dir."""
+    if not is_valid_sha256_hex(sha_hex):
+        return None
+    sha_raw = bytes.fromhex(sha_hex)
+    # 1. Check active local NVMe workers (co-located head/worker)
+    for worker in list(_ACTIVE_WORKERS):
+        try:
+            blob = worker.read_local_block_bytes(sha_raw)
+            if blob is not None:
+                return blob
+        except Exception:
+            continue
+    # 2. Cross-process read-only local NVMe ring reader (Topology A inside APIServer + native DS41KVI1!)
+    local_ring = _resolve_local_ring_path(ring_path)
+    if local_ring:
+        blob = _RO_RING_CACHE.read_block(local_ring, sha_hex)
+        if blob is not None:
+            return blob
+    # 3. Check L3 shared dir (works on BOTH off-node APIServer and co-located nodes!)
+    sdir = shared_dir if shared_dir is not None else os.environ.get("SPARK_KV_SHARED_DIR", "").strip()
+    if sdir:
+        client = SharedTierKVClient(shared_dir=sdir)
+        blob = client.read_block_l3(sha_raw)
+        if blob is not None:
+            return blob
+    return None
+
+
+def has_local_or_shared_blocks(
+    sha_hex_list: list[str], *, shared_dir: str | None = None, ring_path: str | None = None
+) -> list[str]:
+    """Return subset of valid 64-hex SHA-256 keys present locally, in local ring, or in L3 shared dir."""
+    valid_hex = list(
+        dict.fromkeys(
+            k for k in sha_hex_list[:MAX_KV_PEER_FETCH_KEYS] if is_valid_sha256_hex(k)
+        )
+    )
+    if not valid_hex:
+        return []
+    present: set[str] = set()
+    sha_raws = [bytes.fromhex(k) for k in valid_hex]
+    for worker in list(_ACTIVE_WORKERS):
+        try:
+            hits = worker.store.contains_batch(sha_raws)
+            for k_hex, is_hit in zip(valid_hex, hits):
+                if is_hit:
+                    present.add(k_hex)
+        except Exception:
+            continue
+    local_ring = _resolve_local_ring_path(ring_path)
+    if local_ring and len(present) < len(valid_hex):
+        entries = _RO_RING_CACHE.get_entries(local_ring)
+        if entries:
+            for k_hex in valid_hex:
+                if k_hex in entries:
+                    present.add(k_hex)
+    sdir = shared_dir if shared_dir is not None else os.environ.get("SPARK_KV_SHARED_DIR", "").strip()
+    if sdir and len(present) < len(valid_hex):
+        client = SharedTierKVClient(shared_dir=sdir)
+        for k_hex, k_raw in zip(valid_hex, sha_raws):
+            if k_hex not in present and client.has_block_l3(k_raw):
+                present.add(k_hex)
+    return [k for k in valid_hex if k in present]
 
 
 def get_active_nvme_kv_stats() -> list[dict[str, Any]]:
@@ -494,6 +1212,23 @@ class _PosixFallbackKVStore:
         with self._lock:
             return [k.hex() in self._entries for k in keys]
 
+    def read_block_bytes(self, key: bytes) -> bytes | None:
+        """Read and CRC-verify a stored block directly into a Python ``bytes`` buffer."""
+        with self._lock:
+            rec = self._entries.get(key.hex())
+            if rec is None:
+                return None
+            offset, payload_len, _slot_len, expected_crc = rec
+            blob = os.pread(self._fd, payload_len, offset)
+            if len(blob) != payload_len:
+                return None
+            if self.verify_crc and (zlib.crc32(blob) & 0xFFFFFFFF) != expected_crc:
+                self._crc_errors += 1
+                return None
+            self._entries.move_to_end(key.hex())
+            self._bytes_read += payload_len
+            return blob
+
     def list_keys(self) -> list[bytes]:
         with self._lock:
             return [bytes.fromhex(k) for k in self._entries]
@@ -667,6 +1402,7 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         capacity_bytes: int = 256 * (1024**3),
         direct: bool = True,
         blocks_per_chunk: int = 1,
+        shared_tier: SharedTierKVClient | None = None,
     ) -> None:
         self.ring_path = str(ring_path)
         self.max_entries = max(1024, int(max_entries))
@@ -674,8 +1410,13 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         self.capacity_bytes = int(capacity_bytes)
         self.direct = bool(direct)
         self.blocks_per_chunk = max(1, int(blocks_per_chunk))
+        self.shared_tier: SharedTierKVClient = (
+            shared_tier if shared_tier is not None else SharedTierKVClient.from_env()
+        )
         if _HAS_VLLM_OFFLOAD:
             self.medium = _Medium.STORAGE
+        # Thread-safe LRU guard (Worker background promotions call _remember_sha)
+        self._lock = threading.Lock()
         # Map 32-byte sha256 -> None (LRU order)
         self._present: OrderedDict[bytes, None] = OrderedDict()
         self._storing: set[bytes] = set()
@@ -693,35 +1434,46 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
             self._remember_sha(k)
         _ACTIVE_MANAGERS.append(self)
         logger.info(
-            "SparkNVMeOffloadingManager initialized from %s (%d persisted blocks)",
+            "SparkNVMeOffloadingManager initialized from %s (%d persisted blocks, shared_tier=%s)",
             self.ring_path,
             len(self._present),
+            self.shared_tier.enabled,
         )
 
     def _remember_sha(self, sha_key: bytes) -> None:
-        self._present[sha_key] = None
-        self._present.move_to_end(sha_key)
-        while len(self._present) > self.max_entries:
-            self._present.popitem(last=False)
-            self._total_evictions += 1
-            self._delta_evictions += 1
+        with self._lock:
+            self._present[sha_key] = None
+            self._present.move_to_end(sha_key)
+            while len(self._present) > self.max_entries:
+                self._present.popitem(last=False)
+                self._total_evictions += 1
+                self._delta_evictions += 1
 
     def on_new_request(self, req_context: Any) -> Any:
         return _RequestOffloadingContext() if _HAS_VLLM_OFFLOAD else {}
 
     def lookup(self, key: Any, req_context: Any) -> Any:
         sha = offload_key_to_sha256(key, namespace=self.namespace)
-        if sha in self._present:
-            self._present.move_to_end(sha)
-            self._total_hits += 1
-            self._delta_hits += 1
-            return _LookupResult.HIT if _HAS_VLLM_OFFLOAD else "HIT"
-        if sha in self._storing:
-            self._total_hits += 1
-            self._delta_hits += 1
-            return _LookupResult.HIT_PENDING if _HAS_VLLM_OFFLOAD else "HIT_PENDING"
-        self._total_misses += 1
-        self._delta_misses += 1
+        with self._lock:
+            if sha in self._present:
+                self._present.move_to_end(sha)
+                self._total_hits += 1
+                self._delta_hits += 1
+                return _LookupResult.HIT if _HAS_VLLM_OFFLOAD else "HIT"
+            if sha in self._storing:
+                self._total_hits += 1
+                self._delta_hits += 1
+                return _LookupResult.HIT_PENDING if _HAS_VLLM_OFFLOAD else "HIT_PENDING"
+        # Layer 2 Multi-Pair Fallback outside lock: L3 shared disk -> Peer HTTP check
+        if self.shared_tier.enabled:
+            if self.shared_tier.has_block_l3(sha) or self.shared_tier.has_block_peer(sha):
+                with self._lock:
+                    self._total_hits += 1
+                    self._delta_hits += 1
+                return _LookupResult.HIT if _HAS_VLLM_OFFLOAD else "HIT"
+        with self._lock:
+            self._total_misses += 1
+            self._delta_misses += 1
         return _LookupResult.MISS if _HAS_VLLM_OFFLOAD else "MISS"
 
     def get_load_source(self, key: Any, req_context: Any) -> Any:
@@ -731,10 +1483,11 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         return SparkNVMeLoadStoreSpec(list(keys))
 
     def complete_load(self, keys: Collection[Any], req_context: Any) -> None:
-        for key in keys:
-            sha = offload_key_to_sha256(key, namespace=self.namespace)
-            if sha in self._present:
-                self._present.move_to_end(sha)
+        with self._lock:
+            for key in keys:
+                sha = offload_key_to_sha256(key, namespace=self.namespace)
+                if sha in self._present:
+                    self._present.move_to_end(sha)
 
     def prepare_store(
         self,
@@ -744,11 +1497,12 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         trigger: Any = None,
     ) -> Any:
         keys_to_store: list[Any] = []
-        for k in keys:
-            sha = offload_key_to_sha256(k, namespace=self.namespace)
-            if sha not in self._present and sha not in self._storing:
-                self._storing.add(sha)
-                keys_to_store.append(k)
+        with self._lock:
+            for k in keys:
+                sha = offload_key_to_sha256(k, namespace=self.namespace)
+                if sha not in self._present and sha not in self._storing:
+                    self._storing.add(sha)
+                    keys_to_store.append(k)
         spec = SparkNVMeLoadStoreSpec(keys_to_store)
         if _HAS_VLLM_OFFLOAD:
             return _PrepareStoreOutput(
@@ -766,13 +1520,19 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         trigger: Any = None,
         success: bool = True,
     ) -> None:
-        for k in keys:
-            sha = offload_key_to_sha256(k, namespace=self.namespace)
-            self._storing.discard(sha)
-            if success:
-                self._remember_sha(sha)
-                self._total_stores += 1
-                self._delta_stores += 1
+        with self._lock:
+            for k in keys:
+                sha = offload_key_to_sha256(k, namespace=self.namespace)
+                self._storing.discard(sha)
+                if success:
+                    self._present[sha] = None
+                    self._present.move_to_end(sha)
+                    while len(self._present) > self.max_entries:
+                        self._present.popitem(last=False)
+                        self._total_evictions += 1
+                        self._delta_evictions += 1
+                    self._total_stores += 1
+                    self._delta_stores += 1
 
     def config_info(self) -> list[dict[str, str]]:
         """Report static NVMe KV offload facts for ``vllm:kv_offload_config_info``."""
@@ -787,47 +1547,52 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
 
     def snapshot_stats(self) -> dict[str, Any]:
         """Return cumulative NVMe manager telemetry for ``GET /v1/kv/stats`` and tests."""
-        total_lookups = self._total_hits + self._total_misses
-        return {
-            "backend": "spark_nvme_io_uring",
-            "ring_path": self.ring_path,
-            "capacity_gib": round(self.capacity_bytes / (1024**3), 2),
-            "io_mode": "o_direct" if self.direct else "buffered",
-            "resident_blocks": len(self._present),
-            "in_flight_stores": len(self._storing),
-            "hits_total": self._total_hits,
-            "misses_total": self._total_misses,
-            "hit_rate": round(self._total_hits / total_lookups, 4) if total_lookups else 0.0,
-            "stores_total": self._total_stores,
-            "evictions_total": self._total_evictions,
-        }
+        with self._lock:
+            total_lookups = self._total_hits + self._total_misses
+            out = {
+                "backend": "spark_nvme_io_uring",
+                "ring_path": self.ring_path,
+                "capacity_gib": round(self.capacity_bytes / (1024**3), 2),
+                "io_mode": "o_direct" if self.direct else "buffered",
+                "resident_blocks": len(self._present),
+                "in_flight_stores": len(self._storing),
+                "hits_total": self._total_hits,
+                "misses_total": self._total_misses,
+                "hit_rate": round(self._total_hits / total_lookups, 4) if total_lookups else 0.0,
+                "stores_total": self._total_stores,
+                "evictions_total": self._total_evictions,
+            }
+        out["shared_tier"] = self.shared_tier.snapshot_stats()
+        return out
 
     def get_stats(self) -> Any:
         """Emit NVMe KV metrics into vLLM's ``OffloadingConnectorStats`` -> ``/metrics``."""
         if not _HAS_VLLM_OFFLOAD:
             return self.snapshot_stats()
         stats = _OffloadingConnectorStats()
-        if not self._config_info_emitted:
-            stats.set_info(self.config_info())
-            self._config_info_emitted = True
-        stats.set_gauge(SPARK_NVME_METRIC_RESIDENT_BLOCKS, len(self._present))
-        if self._delta_hits:
-            stats.increase_counter(SPARK_NVME_METRIC_HITS, self._delta_hits)
-            self._delta_hits = 0
-        if self._delta_misses:
-            stats.increase_counter(SPARK_NVME_METRIC_MISSES, self._delta_misses)
-            self._delta_misses = 0
-        if self._delta_stores:
-            stats.increase_counter(SPARK_NVME_METRIC_STORES, self._delta_stores)
-            self._delta_stores = 0
-        if self._delta_evictions:
-            stats.increase_counter(SPARK_NVME_METRIC_EVICTIONS, self._delta_evictions)
-            self._delta_evictions = 0
+        with self._lock:
+            if not self._config_info_emitted:
+                stats.set_info(self.config_info())
+                self._config_info_emitted = True
+            stats.set_gauge(SPARK_NVME_METRIC_RESIDENT_BLOCKS, len(self._present))
+            if self._delta_hits:
+                stats.increase_counter(SPARK_NVME_METRIC_HITS, self._delta_hits)
+                self._delta_hits = 0
+            if self._delta_misses:
+                stats.increase_counter(SPARK_NVME_METRIC_MISSES, self._delta_misses)
+                self._delta_misses = 0
+            if self._delta_stores:
+                stats.increase_counter(SPARK_NVME_METRIC_STORES, self._delta_stores)
+                self._delta_stores = 0
+            if self._delta_evictions:
+                stats.increase_counter(SPARK_NVME_METRIC_EVICTIONS, self._delta_evictions)
+                self._delta_evictions = 0
         return stats
 
     def reset_cache(self) -> None:
-        self._present.clear()
-        self._storing.clear()
+        with self._lock:
+            self._present.clear()
+            self._storing.clear()
 
     def shutdown(self) -> None:
         try:
@@ -902,10 +1667,14 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         namespace: str = "ds41v2",
         sync_every_n_stores: int = 0,
         sync_debounce_s: float = 1.5,
+        shared_tier: SharedTierKVClient | None = None,
     ) -> None:
         self.store = store
         self.blocks_per_chunk = max(1, int(blocks_per_chunk))
         self.namespace = namespace
+        self.shared_tier: SharedTierKVClient = (
+            shared_tier if shared_tier is not None else SharedTierKVClient.from_env()
+        )
         # sync_every_n_stores=0 disables inline fsync() on the hot serving path
         # (relying on the idle-debounced background flusher + shutdown sync).
         self.sync_every_n_stores = max(0, int(sync_every_n_stores))
@@ -916,13 +1685,32 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         self._dirty_index = False
         self._closed = False
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="spark-nvme-kv")
+        self._l3_pool = (
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="spark-kv-l3")
+            if self.shared_tier.enabled
+            else None
+        )
         self._jobs: dict[int, _PendingNVMeJob] = {}
+        _ACTIVE_WORKERS.append(self)
         try:
             import atexit
 
             atexit.register(self._flush_index_safe)
         except Exception:
             pass
+
+    def read_local_block_bytes(self, sha_raw: bytes) -> bytes | None:
+        """Read a verified block from the local L2 NVMe ring store (for peer HTTP serving)."""
+        if self._closed or len(sha_raw) != 32:
+            return None
+        fn = getattr(self.store, "read_block_bytes", None)
+        if callable(fn):
+            return fn(sha_raw)
+        # Fallback to read-only ring reader (handles native libkv_nvme_store DS41KVI1 `.idx`!)
+        rpath = str(getattr(self.store, "ring_path", "") or "").strip()
+        if rpath:
+            return _RO_RING_CACHE.read_block(rpath, sha_raw.hex())
+        return None
 
     def _flush_index_safe(self) -> None:
         with self._sync_lock:
@@ -987,20 +1775,89 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
             io_t0 = time.perf_counter()
             if is_store:
                 native_id = self.store.submit_write_vbatch(sha_keys, segs_list)
-            else:
+                ok, nbytes = self.store.wait(native_id)
+                io_elapsed = max(1e-6, time.perf_counter() - io_t0)
+                if ok:
+                    if self.sync_every_n_stores > 0:
+                        with self._sync_lock:
+                            self._store_count += 1
+                            should_sync = (self._store_count % self.sync_every_n_stores) == 0
+                        if should_sync:
+                            self.store.sync_index()
+                    else:
+                        self._schedule_debounced_index_sync()
+                    # Non-blocking L3 shared-storage mirror (atomic write-once, zero locks)
+                    if self.shared_tier.shared_dir is not None and self._l3_pool is not None:
+                        blobs: list[tuple[bytes, bytes]] = []
+                        for sha, segs in zip(sha_keys, segs_list):
+                            if not self.shared_tier.has_block_l3(sha):
+                                blob = _copy_segments_to_bytes(segs)
+                                if blob:
+                                    blobs.append((sha, blob))
+                        if blobs:
+                            def _mirror(items: list[tuple[bytes, bytes]] = blobs) -> None:
+                                for s_k, b_val in items:
+                                    self.shared_tier.write_block_l3(s_k, b_val)
+
+                            self._l3_pool.submit(_mirror)
+                return bool(ok), int(nbytes), io_elapsed
+
+            # Load path: fast-path local NVMe when shared_tier is disabled
+            if not self.shared_tier.enabled:
                 native_id = self.store.submit_read_vbatch(sha_keys, segs_list)
-            ok, nbytes = self.store.wait(native_id)
-            io_elapsed = max(1e-6, time.perf_counter() - io_t0)
-            if is_store and ok:
-                if self.sync_every_n_stores > 0:
-                    with self._sync_lock:
-                        self._store_count += 1
-                        should_sync = (self._store_count % self.sync_every_n_stores) == 0
-                    if should_sync:
-                        self.store.sync_index()
+                ok, nbytes = self.store.wait(native_id)
+                io_elapsed = max(1e-6, time.perf_counter() - io_t0)
+                return bool(ok), int(nbytes), io_elapsed
+
+            # Multi-pair load: serve local L2 NVMe hits directly, fetch misses from L3/peers
+            local_mask = self.store.contains_batch(sha_keys)
+            local_keys: list[bytes] = []
+            local_segs: list[list[tuple[int, int]]] = []
+            remote_items: list[tuple[bytes, list[tuple[int, int]]]] = []
+            for sha, segs, is_local in zip(sha_keys, segs_list, local_mask):
+                if is_local:
+                    local_keys.append(sha)
+                    local_segs.append(segs)
                 else:
-                    self._schedule_debounced_index_sync()
-            return bool(ok), int(nbytes), io_elapsed
+                    remote_items.append((sha, segs))
+
+            ok = True
+            total_bytes = 0
+            if local_keys:
+                native_id = self.store.submit_read_vbatch(local_keys, local_segs)
+                loc_ok, loc_bytes = self.store.wait(native_id)
+                ok = ok and bool(loc_ok)
+                total_bytes += int(loc_bytes)
+
+            if remote_items:
+                fetched = self.shared_tier.fetch_blocks([sha for sha, _ in remote_items])
+                promote_keys: list[bytes] = []
+                promote_segs: list[list[tuple[int, int]]] = []
+                for sha, segs in remote_items:
+                    blob = fetched.get(sha)
+                    if blob is None or not _copy_bytes_to_segments(blob, segs):
+                        ok = False
+                    else:
+                        total_bytes += len(blob)
+                        promote_keys.append(sha)
+                        promote_segs.append(segs)
+                # Auto-promote fetched blocks into local L2 NVMe ring!
+                if promote_keys:
+                    try:
+                        p_id = self.store.submit_write_vbatch(promote_keys, promote_segs)
+                        p_ok, _ = self.store.wait(p_id)
+                        if p_ok:
+                            self._schedule_debounced_index_sync()
+                            with self.shared_tier._lock:
+                                self.shared_tier.promoted_to_local_nvme += len(promote_keys)
+                            for mgr in list(_ACTIVE_MANAGERS):
+                                for pk in promote_keys:
+                                    mgr._remember_sha(pk)
+                    except Exception:
+                        logger.debug("L3/peer -> local NVMe promotion skipped", exc_info=True)
+
+            io_elapsed = max(1e-6, time.perf_counter() - io_t0)
+            return bool(ok), int(total_bytes), io_elapsed
 
         fut = self._pool.submit(_run)
         self._jobs[int(job_id)] = _PendingNVMeJob(
@@ -1078,6 +1935,10 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
             if timer is not None:
                 timer.cancel()
         try:
+            _ACTIVE_WORKERS.remove(self)
+        except ValueError:
+            pass
+        try:
             for pending in list(self._jobs.values()):
                 try:
                     pending.future.result()
@@ -1085,6 +1946,8 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                     pass
             self._jobs.clear()
             self._pool.shutdown(wait=True)
+            if self._l3_pool is not None:
+                self._l3_pool.shutdown(wait=True)
         finally:
             self.store.close()
 
@@ -1150,6 +2013,9 @@ class SparkNVMeOffloadingSpec(_OffloadingSpec):  # type: ignore[misc]
         self.register_cuda = bool(extra.get("register_cuda", True))
         self.cpuset = extra.get("cpuset")
         self.namespace = str(extra.get("namespace", "ds41v2"))
+        self._shared_tier = SharedTierKVClient.from_env(
+            extra=extra, verify_crc=self.verify_crc
+        )
         self._manager: SparkNVMeOffloadingManager | None = None
         self._worker: SparkNVMeOffloadingWorker | None = None
 
@@ -1161,6 +2027,7 @@ class SparkNVMeOffloadingSpec(_OffloadingSpec):  # type: ignore[misc]
                 capacity_bytes=self.capacity_bytes,
                 direct=self.direct,
                 blocks_per_chunk=self._blocks_per_chunk,
+                shared_tier=self._shared_tier,
             )
         return self._manager
 
@@ -1180,6 +2047,7 @@ class SparkNVMeOffloadingSpec(_OffloadingSpec):  # type: ignore[misc]
                 store=store,
                 blocks_per_chunk=self._blocks_per_chunk,
                 namespace=self.namespace,
+                shared_tier=self._shared_tier,
             )
         return self._worker
 

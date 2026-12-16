@@ -1171,7 +1171,7 @@ class TestGB10TrellisMXAndTileLangGPU(unittest.TestCase):
 
         # Verify all 15/15 hooks activate under live CUDA/vLLM runtime
         reg = register_1214_stack()
-        self.assertEqual(len(reg), 15, reg)
+        self.assertEqual(len(reg), 16, reg)
         self.assertTrue(all(reg.values()), reg)
 
         device = torch.device("cuda:0")
@@ -2431,6 +2431,1120 @@ class TestV03EngineUpgradesOffline(unittest.TestCase):
         self.assertTrue(csc_mod.install_cross_session_copy_hook(copy_drafter_cls=_FakeCD2, bank=bank))
         _, _, kw_out = _FakeCD2().propose([0], [[1]], [[0.5]], extra_kw=42)
         self.assertEqual(kw_out, 42)
+
+    def test_v04_zero_sync_cross_session_ring_and_device_merge(self) -> None:
+        import ast
+        import inspect
+        import textwrap
+        from patches.spark_ds41_trellismx.cross_session_copy_hook import (
+            AsyncSnapshotRing,
+            CrossSessionCopyBank,
+            CrossSessionCopyConfig,
+            ZeroSyncCrossSessionCoordinator,
+            device_merge,
+        )
+
+        # 1. Static AST zero-host-sync guard on hot decode path (real calls, not docstrings)
+        forbidden_methods = {"cpu", "item", "synchronize"}
+        for fn in (
+            device_merge,
+            ZeroSyncCrossSessionCoordinator.step_prepare_alloc,
+            ZeroSyncCrossSessionCoordinator.step_propose,
+            AsyncSnapshotRing.enqueue,
+            AsyncSnapshotRing.poll_ready,
+        ):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    self.assertNotIn(
+                        node.func.attr,
+                        forbidden_methods,
+                        f"Forbidden .{node.func.attr}() host sync in {fn.__name__}",
+                    )
+
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed locally; tensor device_merge tested on GPU/torch env")
+
+        # 2. Pure-tensor device_merge: lagged offset recovery, anchor check, divergence reject, stock copy guard
+        gamma = 12
+        w_cap = 24
+        plan = torch.zeros((4, 2 + w_cap), dtype=torch.int64)
+        # Row 0: lagged L=10, window=[109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120]
+        # True GPU len=13 (offset o=3), last_sampled=112 == W[3] -> expects [113..120] (8 tokens >= 6)!
+        win0 = [109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120]
+        plan[0, 0] = 10
+        plan[0, 1] = len(win0)
+        plan[0, 2 : 2 + len(win0)] = torch.tensor(win0, dtype=torch.int64)
+
+        # Row 1: same window, true GPU len=13, BUT diverged (last_sampled=999 != W[3]=112) -> must NOT swap!
+        plan[1] = plan[0]
+
+        # Row 2: valid anchor match, BUT stock CopyDrafter already matched -> must NOT override!
+        plan[2] = plan[0]
+
+        # Row 3: valid anchor match at offset o=0, non-greedy T=0.8 -> swaps when allow_nongreedy=True
+        plan[3] = plan[0]
+
+        total_len = torch.tensor([13, 13, 13, 10], dtype=torch.int32)
+        last_sampled = torch.tensor([112, 999, 112, 109], dtype=torch.int32)
+        drafts = torch.full((4, gamma), -1, dtype=torch.int64)
+        drafts[:, :5] = torch.tensor(
+            [[1, 2, 3, 4, 5], [11, 12, 13, 14, 15], [21, 22, 23, 24, 25], [31, 32, 33, 34, 35]],
+            dtype=torch.int64,
+        )
+        # Row 2 has stock CopyDrafter continuation past col 5
+        drafts[2, 5:10] = torch.tensor([26, 27, 28, 29, 30], dtype=torch.int64)
+        conf = torch.full((4, gamma), 0.5, dtype=torch.float32)
+        planned = torch.full((4, gamma), 0.5, dtype=torch.float32)
+        alloc = torch.tensor([5, 5, 10, 5], dtype=torch.int32)
+        temps = torch.tensor([0.0, 0.0, 0.0, 0.8], dtype=torch.float32)
+
+        d_out, c_out, p_out, mask = device_merge(
+            plan_gpu=plan,
+            total_len_gpu=total_len,
+            last_sampled_gpu=last_sampled,
+            draft_tokens=drafts,
+            confidences=conf,
+            planned=planned,
+            num_draft_steps=5,
+            min_continuation=6,
+            prior_confidence=1.0,
+            temperature_gpu=temps,
+            allow_nongreedy=True,
+            has_draft_logits=False,
+            alloc_gpu=alloc,
+            apply_drafts=True,
+        )
+        self.assertEqual(mask.tolist(), [True, False, False, True])
+        # Row 0 swapped cleanly with W[4..11] = 113..120, tail padded -1, conf=1.0 on valid cols
+        self.assertEqual(d_out[0, :8].tolist(), [113, 114, 115, 116, 117, 118, 119, 120])
+        self.assertEqual(d_out[0, 8:].tolist(), [-1, -1, -1, -1])
+        self.assertEqual(c_out[0, :8].tolist(), [1.0] * 8)
+        self.assertEqual(c_out[0, 8:].tolist(), [0.0] * 4)
+        self.assertEqual(p_out[0, :8].tolist(), [1.0] * 8)
+        self.assertEqual(int(alloc[0]), 8)
+        # Row 1 diverged -> untouched DSpark drafts
+        self.assertEqual(d_out[1, :5].tolist(), [11, 12, 13, 14, 15])
+        self.assertEqual(int(alloc[1]), 5)
+        # Row 2 stock CopyDrafter -> untouched!
+        self.assertEqual(d_out[2, :10].tolist(), [21, 22, 23, 24, 25, 26, 27, 28, 29, 30])
+        # Row 3 T=0.8 non-greedy -> swapped cleanly with W[1..11] = 110..120 (11 tokens)!
+        self.assertEqual(d_out[3, :11].tolist(), [110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120])
+        self.assertEqual(int(alloc[3]), 11)
+
+        # 3. End-to-end 16-slot AsyncSnapshotRing + TP=2 broadcast synchronization (LAG_STEPS=3)
+        cfg = CrossSessionCopyConfig(
+            enabled=True,
+            nongreedy=True,
+            qhash_enabled=True,
+            ngram_size=8,
+            min_continuation=6,
+            max_drafts=16,
+            ring_slots=16,
+            lag_steps=3,
+            max_offset=32,
+            snap_tail_len=32,
+        )
+        bank0 = CrossSessionCopyBank(cfg)
+        bank1 = CrossSessionCopyBank(cfg)
+        # Seed bank0 ONLY (simulating Rank 0 owning CPU history while Rank 1 gets plans via TP broadcast)
+        shared_seq = list(range(500, 560))
+        bank0.ingest_tokens(shared_seq)
+
+        shared_bcast: list[Any] = [None]
+
+        def _bcast_r0(tensor, src=0):
+            shared_bcast[0] = tensor.clone()
+
+        def _bcast_r1(tensor, src=0):
+            tensor.copy_(shared_bcast[0])
+
+        coord0 = ZeroSyncCrossSessionCoordinator(
+            bank=bank0, max_reqs=4, lookahead=16, device=torch.device("cpu"),
+            tp_broadcast_fn=_bcast_r0, tp_rank=0, tp_world_size=2,
+        )
+        coord1 = ZeroSyncCrossSessionCoordinator(
+            bank=bank1, max_reqs=4, lookahead=16, device=torch.device("cpu"),
+            tp_broadcast_fn=_bcast_r1, tp_rank=1, tp_world_size=2,
+        )
+        all_toks = torch.zeros((4, 128), dtype=torch.int32)
+        all_toks[0, :12] = torch.tensor(shared_seq[:12], dtype=torch.int32)
+        t_lens = torch.tensor([12, 0, 0, 0], dtype=torch.int32)
+        req_states = SimpleNamespace(
+            all_token_ids=SimpleNamespace(gpu=all_toks),
+            total_len=SimpleNamespace(gpu=t_lens),
+            max_num_reqs=4,
+        )
+        idx = torch.tensor([0], dtype=torch.int64)
+        # Run 4 steps (LAG_STEPS=3): step 1 snapshot drains at step 4 and produces TP-identical drafts!
+        for step_i in range(4):
+            cur_len = 12 + step_i
+            all_toks[0, cur_len - 1] = shared_seq[cur_len - 1]
+            t_lens[0] = cur_len
+            alloc0 = torch.tensor([5], dtype=torch.int32)
+            alloc1 = torch.tensor([5], dtype=torch.int32)
+            st0 = coord0.step_prepare_alloc(
+                idx_mapping=idx, req_states=req_states, alloc_gpu=alloc0, num_draft_steps=5
+            )
+            st1 = coord1.step_prepare_alloc(
+                idx_mapping=idx, req_states=req_states, alloc_gpu=alloc1, num_draft_steps=5
+            )
+            d0 = torch.full((1, 16), -1, dtype=torch.int64)
+            d1 = torch.full((1, 16), -1, dtype=torch.int64)
+            c0 = torch.zeros((1, 16), dtype=torch.float32)
+            c1 = torch.zeros((1, 16), dtype=torch.float32)
+            p0 = torch.zeros((1, 16), dtype=torch.float32)
+            p1 = torch.zeros((1, 16), dtype=torch.float32)
+            coord0.step_propose(cached_step=st0, drafts=d0, confidences=c0, planned=p0, num_draft_steps=5)
+            coord1.step_propose(cached_step=st1, drafts=d1, confidences=c1, planned=p1, num_draft_steps=5)
+            self.assertEqual(d0.tolist(), d1.tolist(), f"TP rank divergence at step {step_i}")
+            self.assertEqual(alloc0.tolist(), alloc1.tolist())
+            if step_i == 3:
+                # By step 4, lagged snapshot (L=12) drained; offset o=3 -> drafts start at shared_seq[15]!
+                self.assertEqual(d0[0, :16].tolist(), shared_seq[15:31])
+                self.assertEqual(int(alloc0[0]), 16)
+        self.assertGreaterEqual(bank0.stats.ring_drained, 1)
+        self.assertEqual(bank0.stats.ring_overruns, 0)
+        self.assertEqual(bank0.stats.tp_broadcasts, 4)
+
+    def test_v04_nongreedy_lossless_rejection_sampling_and_gate(self) -> None:
+        import math
+        import random
+        from patches.spark_ds41_trellismx.cross_session_copy_hook import (
+            device_merge,
+            verify_onehot_rejection_sampling_distribution,
+        )
+
+        # 1. Exact analytical proof: for any temperature > 0 and any arbitrary draft token d,
+        # one-hot rejection sampling (draft_logits=None) preserves target p(x) to machine precision.
+        raw_logits = [2.4, 1.8, 0.9, -0.3, -1.5, 0.2, 1.1, -2.0]
+        for temp in (0.3, 0.7, 1.0, 1.6):
+            scaled = [x / temp for x in raw_logits]
+            mx = max(scaled)
+            exps = [math.exp(x - mx) for x in scaled]
+            z = sum(exps)
+            target_p = [e / z for e in exps]
+            for d in range(len(target_p)):
+                emitted = verify_onehot_rejection_sampling_distribution(target_p, d)
+                max_err = max(abs(a - b) for a, b in zip(emitted, target_p))
+                self.assertLess(max_err, 1e-12, f"T={temp} d={d} max_err={max_err}")
+
+        # 2. Monte-Carlo verification (50,000 draws) with a deliberately low-prob cross-session draft
+        rng = random.Random(20261216)
+        target_p = [0.35, 0.25, 0.18, 0.12, 0.07, 0.03]
+        draft_d = 4  # p(d) = 0.07 (low-prob draft!)
+        counts = [0] * len(target_p)
+        resid_weights = [0.0 if i == draft_d else target_p[i] for i in range(len(target_p))]
+        resid_sum = sum(resid_weights)
+        resid_cdf = []
+        acc = 0.0
+        for w in resid_weights:
+            acc += w / resid_sum
+            resid_cdf.append(acc)
+        n_trials = 50_000
+        for _ in range(n_trials):
+            if rng.random() < target_p[draft_d]:
+                counts[draft_d] += 1
+            else:
+                u = rng.random()
+                for idx, c in enumerate(resid_cdf):
+                    if u <= c:
+                        counts[idx] += 1
+                        break
+        tvd = 0.5 * sum(abs(counts[i] / n_trials - target_p[i]) for i in range(len(target_p)))
+        self.assertLess(tvd, 0.01)
+
+        # 3. Verify fail-closed gate when allow_nongreedy=False OR has_draft_logits=True
+        try:
+            import torch
+        except ImportError:
+            return
+        win = [10, 11, 12, 13, 14, 15, 16, 17]
+        plan = torch.zeros((2, 2 + len(win)), dtype=torch.int64)
+        for r in range(2):
+            plan[r, 0] = 5
+            plan[r, 1] = len(win)
+            plan[r, 2:] = torch.tensor(win, dtype=torch.int64)
+        tlen = torch.tensor([5, 5], dtype=torch.int32)
+        last = torch.tensor([10, 10], dtype=torch.int32)
+        temps = torch.tensor([0.0, 0.7], dtype=torch.float32)
+
+        # Non-greedy enabled + one-hot drafts (draft_logits=None) -> both T=0 & T=0.7 eligible
+        _, _, _, m_on = device_merge(
+            plan_gpu=plan, total_len_gpu=tlen, last_sampled_gpu=last,
+            draft_tokens=torch.full((2, 8), -1, dtype=torch.int64),
+            confidences=torch.zeros((2, 8)), planned=torch.zeros((2, 8)),
+            num_draft_steps=5, min_continuation=6, temperature_gpu=temps,
+            allow_nongreedy=True, has_draft_logits=False,
+        )
+        self.assertEqual(m_on.tolist(), [True, True])
+
+        # allow_nongreedy=False -> only T=0 eligible
+        _, _, _, m_off = device_merge(
+            plan_gpu=plan, total_len_gpu=tlen, last_sampled_gpu=last,
+            draft_tokens=torch.full((2, 8), -1, dtype=torch.int64),
+            confidences=torch.zeros((2, 8)), planned=torch.zeros((2, 8)),
+            num_draft_steps=5, min_continuation=6, temperature_gpu=temps,
+            allow_nongreedy=False, has_draft_logits=False,
+        )
+        self.assertEqual(m_off.tolist(), [True, False])
+
+        # has_draft_logits=True (stochastic drafter) -> MUST fail closed to T=0 only!
+        _, _, _, m_dl = device_merge(
+            plan_gpu=plan, total_len_gpu=tlen, last_sampled_gpu=last,
+            draft_tokens=torch.full((2, 8), -1, dtype=torch.int64),
+            confidences=torch.zeros((2, 8)), planned=torch.zeros((2, 8)),
+            num_draft_steps=5, min_continuation=6, temperature_gpu=temps,
+            allow_nongreedy=True, has_draft_logits=True,
+        )
+        self.assertEqual(m_dl.tolist(), [True, False])
+
+    def test_v04_qhash_4level_first_token_realign_and_persistence(self) -> None:
+        from patches.spark_ds41_trellismx.cross_session_copy_hook import (
+            CrossSessionCopyBank,
+            CrossSessionCopyConfig,
+            QHashStore,
+            ZeroSyncCrossSessionCoordinator,
+            compute_qhash_keys,
+            realign_qhash_continuation,
+        )
+
+        # 1. 4-level hierarchical prompt-hash matching (full / tail512 / tail128 / tail32)
+        prompt = list(range(1000, 1600))  # 600 tokens
+        output = list(range(5000, 5040))  # 40 tokens
+        keys = compute_qhash_keys(prompt)
+        self.assertEqual([lv for lv, _ in keys], ["full", "tail512", "tail128", "tail32"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = QHashStore(max_entries=64, min_continuation=6, persist_dir=tmp)
+            self.assertEqual(store.record_completion(prompt, output, persist_now=True), 4)
+
+            h_full = store.probe(prompt)
+            self.assertIsNotNone(h_full)
+            assert h_full is not None
+            self.assertEqual(h_full.level, "full")
+            self.assertEqual(h_full.continuation, tuple(output))
+
+            p_t512 = [99999] * 50 + prompt[50:]
+            h_512 = store.probe(p_t512)
+            assert h_512 is not None
+            self.assertEqual(h_512.level, "tail512")
+
+            p_t128 = [88888] * 400 + prompt[400:]
+            h_128 = store.probe(p_t128)
+            assert h_128 is not None
+            self.assertEqual(h_128.level, "tail128")
+
+            p_t32 = [77777] * 550 + prompt[550:]
+            h_32 = store.probe(p_t32)
+            assert h_32 is not None
+            self.assertEqual(h_32.level, "tail32")
+
+            self.assertIsNone(store.probe([42] * 100))
+
+            # Disk persistence across restart
+            reloaded = QHashStore(max_entries=64, min_continuation=6, persist_dir=tmp)
+            h_reload = reloaded.probe(prompt)
+            self.assertIsNotNone(h_reload)
+            assert h_reload is not None
+            self.assertEqual(h_reload.continuation, tuple(output))
+
+            # Bounded LRU eviction check
+            for i in range(80):
+                store.record_completion([i + 10_000] * 40, list(range(i, i + 10)))
+            self.assertLessEqual(len(store), 64)
+
+        # 2. 4-token rolling re-alignment after mid-response divergence
+        diverged_recent = [9001, 9002, 9003, 5012, 5013, 5014, 5015]
+        pos = realign_qhash_continuation(diverged_recent, output, realign_ngram=4, min_remaining=6)
+        self.assertEqual(pos, 16)
+        self.assertEqual(output[pos : pos + 6], [5016, 5017, 5018, 5019, 5020, 5021])
+        self.assertIsNone(realign_qhash_continuation([1, 2, 3, 4], output, realign_ngram=4))
+
+        # 3. Token #1 immediate drafting on request arrival (before any decode step!)
+        try:
+            import torch
+        except ImportError:
+            return
+        cfg = CrossSessionCopyConfig(
+            enabled=True, qhash_enabled=True, min_continuation=6, max_drafts=16, lag_steps=3
+        )
+        bank = CrossSessionCopyBank(cfg)
+        bank.record_qhash_completion(prompt, output)
+        coord = ZeroSyncCrossSessionCoordinator(
+            bank=bank, max_reqs=4, lookahead=16, device=torch.device("cpu"), tp_rank=0, tp_world_size=1
+        )
+        hit = coord.on_request_added(0, prompt_tokens=prompt)
+        self.assertIsNotNone(hit)
+        prefix_k = coord.anchor_check_len
+        self.assertEqual(int(coord._plan_cpu[0, 0]), len(prompt) - (prefix_k - 1))
+        # Window[0..prefix_k-1] are prompt[-prefix_k:] anchors; Window[prefix_k..] are output[0..] from token #1!
+        self.assertEqual(coord._plan_cpu[0, 2 : 2 + prefix_k].tolist(), prompt[-prefix_k:])
+        self.assertEqual(
+            coord._plan_cpu[0, 2 + prefix_k : 2 + prefix_k + 16].tolist(), output[:16]
+        )
+
+    def test_v04_expert_budget_hook_ctrl_schedule_and_mtp_skip(self) -> None:
+        from patches.spark_ds41_trellismx.expert_budget_hook import (
+            ExpertBudgetConfig,
+            ExpertBudgetController,
+            install_expert_budget_hook,
+            parse_control_file_payload,
+            should_apply_expert_budget,
+        )
+
+        # 1. Default OFF (100% lossless default)
+        old_eb = os.environ.pop("SPARK_EXPERT_BUDGET", None)
+        old_ctrl = os.environ.pop("SPARK_EXPERT_BUDGET_CTRL", None)
+        try:
+            cfg_def = ExpertBudgetConfig.from_env()
+            self.assertFalse(cfg_def.enabled)
+            self.assertFalse(cfg_def.hook_active)
+            self.assertFalse(should_apply_expert_budget(num_experts=384, m_tokens=32, config=cfg_def))
+        finally:
+            if old_eb is not None:
+                os.environ["SPARK_EXPERT_BUDGET"] = old_eb
+            if old_ctrl is not None:
+                os.environ["SPARK_EXPERT_BUDGET_CTRL"] = old_ctrl
+
+        # 2. Backbone-only (E=384) & M <= max_m gating (explicitly skips E=128 MTP & M>max_m prefill)
+        cfg_on = ExpertBudgetConfig(enabled=True, p=0.80, kcap=0, max_m=512, min_m=1)
+        self.assertTrue(should_apply_expert_budget(num_experts=384, m_tokens=64, config=cfg_on))
+        self.assertFalse(should_apply_expert_budget(num_experts=128, m_tokens=64, config=cfg_on))
+        self.assertFalse(should_apply_expert_budget(num_experts=384, m_tokens=513, config=cfg_on))
+        self.assertFalse(should_apply_expert_budget(num_experts=384, m_tokens=0, config=cfg_on))
+
+        # 3. End-to-end CPU-ref controller execution: verifies expert reduction, row-sum conservation,
+        # MTP skip, and synchronized JSON control file `at_calls` lockstep transition!
+        csrc_dir = str(REPO_ROOT / "csrc")
+        if csrc_dir not in sys.path:
+            sys.path.insert(0, csrc_dir)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl_path = Path(tmp) / "eb_ctrl.json"
+            # Start disarmed (armed=0) with scheduled lockstep switch at call #3!
+            ctrl_path.write_text(
+                json.dumps({"armed": True, "p": 0.75, "kcap": 4, "max_m": 512, "at_calls": 3}),
+                encoding="utf-8",
+            )
+            cfg_sched = ExpertBudgetConfig(
+                enabled=False, p=0.95, kcap=0, max_m=512, ctrl_file=str(ctrl_path)
+            )
+            controller = ExpertBudgetController(cfg_sched)
+            try:
+                self.assertTrue(controller.kernel_module_available)
+                state = controller.prepare_device("python")
+                self.assertIsNotNone(state)
+
+                # Build 8 tokens x 6 experts with skewed hot experts (0..3 hot, 100..130 cold tail)
+                def _make_batch():
+                    ids = [
+                        [0, 1, 2, 3, 100 + r, 200 + r] for r in range(8)
+                    ]
+                    ws = [
+                        [0.40, 0.25, 0.18, 0.10, 0.04, 0.03] for _ in range(8)
+                    ]
+                    return ids, ws
+
+                # MTP layer (E=128) is skipped completely (call_count does NOT advance)
+                mtp_ids, mtp_ws = _make_batch()
+                self.assertFalse(controller.apply_in_place(mtp_ids, mtp_ws, num_experts=128))
+                self.assertEqual(state.call_count(), 0)
+
+                # Calls 1 & 2: armed=0 pass-through (tensors untouched!)
+                for c_idx in (1, 2):
+                    ids_b, ws_b = _make_batch()
+                    orig_ids = [list(r) for r in ids_b]
+                    orig_ws = [list(r) for r in ws_b]
+                    self.assertTrue(controller.apply_in_place(ids_b, ws_b, num_experts=384))
+                    self.assertEqual(ids_b, orig_ids, f"Call {c_idx} should be bit-identical pass-through")
+                    self.assertEqual(ws_b, orig_ws)
+
+                # Call 3: `at_calls=3` commits armed=1, p=0.75, kcap=4 -> drops cold tail & preserves row sum!
+                ids3, ws3 = _make_batch()
+                orig_sums = [sum(r) for r in ws3]
+                self.assertTrue(controller.apply_in_place(ids3, ws3, num_experts=384))
+                unique_after = {e for row in ids3 for e in row}
+                self.assertLessEqual(len(unique_after), 4)
+                for r_i, row_w in enumerate(ws3):
+                    self.assertAlmostEqual(sum(row_w), orig_sums[r_i], places=5)
+                exported = controller.export_stats()
+                self.assertEqual(exported["applied_ctrl_updates"], 1)
+                self.assertEqual(exported["devices"]["python"]["total"]["calls"], 3)
+                self.assertEqual(exported["devices"]["python"]["total"]["active_calls"], 1)
+            finally:
+                controller.stop()
+
+        parsed = parse_control_file_payload({"armed": "1", "p": 0.90, "at_calls": 42}, cfg_on)
+        self.assertTrue(parsed["armed"])
+        self.assertAlmostEqual(parsed["p"], 0.90)
+        self.assertEqual(parsed["at_calls"], 42)
+        self.assertTrue(install_expert_budget_hook(reload_from_env=True))
+
+        # 4. Verify Dockerfile.1214 builds libexpert_budget.so & checks expert_budget_hook in both stages
+        dockerfile_text = (REPO_ROOT / "docker" / "Dockerfile.1214").read_text(encoding="utf-8")
+        self.assertGreaterEqual(dockerfile_text.count("libexpert_budget.so"), 4)
+        self.assertGreaterEqual(dockerfile_text.count("DS41_EXPERT_BUDGET_LIB="), 2)
+        self.assertGreaterEqual(dockerfile_text.count('"expert_budget_hook"'), 2)
+
+    def test_v04_attach_ledger_merge_status_endpoint_and_zero_torch_autoload(self) -> None:
+        import asyncio
+        import subprocess
+        from patches.spark_ds41_trellismx.attach_ledger import (
+            AttachLedger,
+            build_spark_status_payload,
+            merge_process_ledgers,
+            read_attach_directory,
+        )
+        from patches.spark_ds41_trellismx.kv_prewarm_hook import attach_kv_prewarm_router
+
+        # 1. Per-PID atomic write + fallback tracking + summary line
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = AttachLedger(attach_dir=tmp)
+            ledger.record("lm_head_fp8_hook", "on", detail={"backend": "mxfp8"})
+            ledger.record("expert_budget_hook", "idle", reason="SPARK_EXPERT_BUDGET=0", fix="Set SPARK_EXPERT_BUDGET=1")
+            ledger.record("kv_prewarm_router_hook", "off", reason="worker process")
+            ledger.increment_fallback("cross_session_copy_hook", reason="ring overrun", flush=False)
+            out_file = ledger.flush()
+            self.assertIsNotNone(out_file)
+            assert out_file is not None
+            self.assertTrue(out_file.is_file())
+            line = ledger.format_summary_line()
+            self.assertIn("[spark_ds41_trellismx] attach (pid ", line)
+            self.assertIn("lm_head_fp8_hook", line)
+
+            # 2. Multi-process merge precedence (on > idle > off) + stale dead PID filtering
+            peer_alive = {
+                "schema_version": 1,
+                "pid": os.getppid(),
+                "role": "apiserver",
+                "tp_rank": None,
+                "updated_at": 1700000000.0,
+                "hooks": {
+                    "kv_prewarm_router_hook": {"status": "on", "reason": "", "fix": "", "fallbacks": 0, "detail": {}},
+                    "lm_head_fp8_hook": {"status": "off", "reason": "cpu apiserver", "fix": "", "fallbacks": 0, "detail": {}},
+                    "cross_session_copy_hook": {"status": "idle", "reason": "", "fix": "", "fallbacks": 2, "detail": {}},
+                },
+            }
+            peer_dead = {
+                "schema_version": 1,
+                "pid": 99999999,
+                "role": "worker",
+                "tp_rank": 1,
+                "updated_at": 1600000000.0,
+                "hooks": {
+                    "ghost_hook": {"status": "on", "reason": "", "fix": "", "fallbacks": 99, "detail": {}},
+                },
+            }
+            (Path(tmp) / f"{os.getppid()}.json").write_text(json.dumps(peer_alive), encoding="utf-8")
+            (Path(tmp) / "99999999.json").write_text(json.dumps(peer_dead), encoding="utf-8")
+
+            live_only = read_attach_directory(tmp, include_stale=False)
+            live_pids = {p["pid"] for p in live_only}
+            self.assertNotIn(99999999, live_pids)
+            self.assertIn(os.getpid(), live_pids)
+
+            merged = merge_process_ledgers([ledger.snapshot(), peer_alive])
+            self.assertEqual(merged["kv_prewarm_router_hook"]["status"], "on")
+            self.assertEqual(merged["lm_head_fp8_hook"]["status"], "on")
+            self.assertEqual(merged["expert_budget_hook"]["status"], "idle")
+            self.assertEqual(merged["cross_session_copy_hook"]["fallbacks"], 3)
+
+            payload = build_spark_status_payload(attach_dir=tmp)
+            self.assertEqual(payload["schema_version"], 1)
+            self.assertEqual(payload["version"], "v0.4.0")
+            self.assertIn("hooks", payload)
+            self.assertIn("processes", payload)
+            self.assertIn("summary", payload)
+            self.assertNotIn("ghost_hook", payload["hooks"])
+
+        # 3. Verify GET /v1/spark/status route attaches cleanly on FastAPI (if installed)
+        try:
+            from fastapi import FastAPI
+        except ImportError:
+            FastAPI = None  # type: ignore[assignment]
+        if FastAPI is not None:
+            app = FastAPI()
+            self.assertTrue(attach_kv_prewarm_router(app))
+            route_map = {getattr(r, "path", None): r for r in app.routes}
+            self.assertIn("/v1/spark/status", route_map)
+            ep = route_map["/v1/spark/status"].endpoint
+            resp = asyncio.run(ep())
+            self.assertEqual(resp.status_code, 200)
+            body = json.loads(resp.body.decode("utf-8"))
+            self.assertEqual(body["schema_version"], 1)
+            self.assertEqual(body["version"], "v0.4.0")
+
+        # 4. Zero-torch autoload invariant across all v0.4.0 modules
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{REPO_ROOT / 'patches'}:{REPO_ROOT / 'csrc'}"
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; "
+                    "import spark_ds41_trellismx; "
+                    "from spark_ds41_trellismx import attach_ledger, cross_session_copy_hook, expert_budget_hook, plugin_hook; "
+                    "plugin_hook.install_lazy_cli_import_hook(); "
+                    "assert 'torch' not in sys.modules, 'torch eagerly imported!'; "
+                    "print('ZERO_TORCH_OK')"
+                ),
+            ],
+            env=env,
+            text=True,
+        )
+        self.assertIn("ZERO_TORCH_OK", out)
+
+    def test_v04_audit_p0_p1_p2_regression(self) -> None:
+        import inspect
+        import time
+        from patches.spark_ds41_trellismx import (
+            cross_session_copy_hook as csc_mod,
+            expert_budget_hook as eb_mod,
+            hybrid_moe as hm_mod,
+        )
+
+        # P0-1, P0-2, P0-3, P0-4, P1-5, P2-2 static source invariants (always run even without torch)
+        spa_src = inspect.getsource(csc_mod.ZeroSyncCrossSessionCoordinator.step_prepare_alloc)
+        self.assertIn("valid_idx", spa_src)
+        self.assertIn("safe_idx", spa_src)
+        self.assertIn("max_drafts=eff_max_drafts", spa_src)
+        self.assertIn("valid_row_mask=valid_idx", spa_src)
+        self.assertIn('getattr(stock_chosen_gpu, "ndim", 1)', spa_src)
+        # Rank-0 drain/enqueue is isolated in try/except before plans_all = sync_plans_h2d_and_broadcast
+        self.assertLess(
+            spa_src.index("self._drain_and_update_cpu()"),
+            spa_src.index("plans_all = self.sync_plans_h2d_and_broadcast()"),
+        )
+        self.assertIn("except Exception:", spa_src)
+
+        sync_src = inspect.getsource(csc_mod.ZeroSyncCrossSessionCoordinator.sync_plans_h2d_and_broadcast)
+        self.assertIn("_plan_h2d_ring_cpu", sync_src)
+        self.assertIn("_plan_h2d_events", sync_src)
+
+        enq_src = inspect.getsource(csc_mod.AsyncSnapshotRing.enqueue)
+        self.assertIn("valid_idx", enq_src)
+        self.assertIn("safe_idx", enq_src)
+        self.assertIn("sanitized_slots", enq_src)
+
+        # P1-5: No per-step CrossSessionCopyConfig.from_env() inside prepare_alloc/propose hooks
+        inst_src = inspect.getsource(csc_mod.install_cross_session_copy_hook)
+        after_prepare_def = inst_src.split("def _wrapped_prepare_alloc", 1)[1]
+        self.assertNotIn("CrossSessionCopyConfig.from_env()", after_prepare_def)
+        # P2-2: draft_sample_method != "greedy" fail-closed check
+        self.assertIn("draft_sample_method", inst_src)
+
+        # P2-2: Dockerfile.1214 cleans /tmp/spark-ds41-attach in both stages
+        df_text = (REPO_ROOT / "docker" / "Dockerfile.1214").read_text(encoding="utf-8")
+        self.assertGreaterEqual(df_text.count('shutil.rmtree("/tmp/spark-ds41-attach"'), 2)
+
+        # P1-1: ExpertBudgetController immediately flushes ctrl_file updates to initialized states
+        # (even without apply_in_place being called, e.g. during 100% FULL CUDA Graph replay)
+        csrc_dir = str(REPO_ROOT / "csrc")
+        if csrc_dir not in sys.path:
+            sys.path.insert(0, csrc_dir)
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl_path = Path(tmp) / "live_ctrl.json"
+            ctrl_path.write_text(
+                json.dumps({"armed": False, "p": 0.95, "at_calls": 0}), encoding="utf-8"
+            )
+            eb_cfg = eb_mod.ExpertBudgetConfig(
+                enabled=False, p=0.95, max_m=512, ctrl_file=str(ctrl_path)
+            )
+            eb_ctrl = eb_mod.ExpertBudgetController(eb_cfg)
+            try:
+                st = eb_ctrl.prepare_device("python")
+                self.assertIsNotNone(st)
+                assert st is not None
+                # Edit ctrl_file while steady-state CUDA graphs run (no apply_in_place call!)
+                ctrl_path.write_text(
+                    json.dumps({"armed": True, "p": 0.85, "kcap": 32, "max_m": 512, "at_calls": 100}),
+                    encoding="utf-8",
+                )
+                os.utime(ctrl_path, (time.time() + 2.0, time.time() + 2.0))
+                self.assertTrue(eb_ctrl.poll_ctrl_file())
+                # Must already be flushed into state.sched with ZERO apply_in_place calls!
+                cfg_snap = st.read_config()
+                self.assertTrue(cfg_snap["pending_switch"])
+                self.assertEqual(cfg_snap["at_calls"], 100)
+                self.assertAlmostEqual(cfg_snap["next_p"], 0.85, places=4)
+                self.assertEqual(cfg_snap["next_kcap"], 32)
+            finally:
+                eb_ctrl.stop()
+
+        # Verify hybrid_moe flushes pending control command even on eager prefill (M > max_m)
+        hm_apply_src = inspect.getsource(hm_mod.TrellisMXTileLangHybridExperts.apply)
+        self.assertIn("flush_pending_for_device", hm_apply_src)
+        self.assertLess(
+            hm_apply_src.index("flush_pending_for_device"),
+            hm_apply_src.index("m <= eb_ctrl.effective_max_m"),
+        )
+
+        # Live tensor checks for P0-1..P0-4 & P1-5 when torch is installed
+        try:
+            import torch
+        except ImportError:
+            return
+
+        cfg = csc_mod.CrossSessionCopyConfig(
+            enabled=True, nongreedy=True, qhash_enabled=True,
+            ngram_size=8, min_continuation=6, max_drafts=31, ring_slots=8, lag_steps=1,
+        )
+        bank0 = csc_mod.CrossSessionCopyBank(cfg)
+        bank1 = csc_mod.CrossSessionCopyBank(cfg)
+        seq = list(range(100, 160))
+        bank0.ingest_tokens(seq)
+
+        bcast_calls = [0, 0]
+        shared_plan: list[Any] = [None]
+
+        def _b0(t, src=0):
+            bcast_calls[0] += 1
+            shared_plan[0] = t.clone()
+
+        def _b1(t, src=0):
+            bcast_calls[1] += 1
+            t.copy_(shared_plan[0])
+
+        c0 = csc_mod.ZeroSyncCrossSessionCoordinator(
+            bank=bank0, max_reqs=4, lookahead=12, device=torch.device("cpu"),
+            tp_broadcast_fn=_b0, tp_rank=0, tp_world_size=2,
+        )
+        c1 = csc_mod.ZeroSyncCrossSessionCoordinator(
+            bank=bank1, max_reqs=4, lookahead=12, device=torch.device("cpu"),
+            tp_broadcast_fn=_b1, tp_rank=1, tp_world_size=2,
+        )
+        # P1-5: Rank 1 on_request_added/finished must be a no-op (never pollutes bank1)
+        self.assertIsNone(c1.on_request_added(0, prompt_tokens=seq[:20]))
+        self.assertFalse(c1.on_request_finished(0))
+        self.assertEqual(bank1.stats.ingested_sequences, 0)
+
+        # Seed slot 0 on Rank 0 via prompt qhash/ngram
+        c0.on_request_added(0, prompt_tokens=seq[:12])
+
+        # P0-1: Inject Rank-0 _drain_and_update_cpu error -> broadcast MUST STILL run on BOTH ranks!
+        def _boom(*args, **kwargs):
+            raise RuntimeError("simulated rank0 drain error")
+
+        c0._drain_and_update_cpu = _boom  # type: ignore[method-assign]
+
+        all_toks = torch.zeros((4, 64), dtype=torch.int32)
+        all_toks[0, :12] = torch.tensor(seq[:12], dtype=torch.int32)
+        t_lens = torch.tensor([12, 0, 0, 0], dtype=torch.int32)
+        req_states = SimpleNamespace(
+            all_token_ids=SimpleNamespace(gpu=all_toks),
+            total_len=SimpleNamespace(gpu=t_lens),
+            max_num_reqs=4,
+        )
+        # P0-3 + P0-4: Negative -1 & OOB 999 idx_mapping + 1D chosen + lookahead=12 cap!
+        bad_idx = torch.tensor([-1, 0, 999], dtype=torch.int64)
+        chosen_1d = torch.tensor([-1, -1, -1], dtype=torch.int32)
+        alloc0 = torch.tensor([5, 5, 5], dtype=torch.int32)
+        alloc1 = torch.tensor([5, 5, 5], dtype=torch.int32)
+        st0 = c0.step_prepare_alloc(
+            idx_mapping=bad_idx, req_states=req_states, alloc_gpu=alloc0,
+            num_draft_steps=5, stock_chosen_gpu=chosen_1d,
+        )
+        st1 = c1.step_prepare_alloc(
+            idx_mapping=bad_idx, req_states=req_states, alloc_gpu=alloc1,
+            num_draft_steps=5, stock_chosen_gpu=chosen_1d,
+        )
+        self.assertEqual(bcast_calls, [1, 1], "Both TP ranks must hit broadcast in lockstep")
+        # Row 0 (-1) and Row 2 (999) untouched; Row 1 (slot 0) widened strictly to lookahead=12 (never 31!)
+        self.assertEqual(alloc0.tolist(), [5, 12, 5])
+        self.assertEqual(alloc1.tolist(), [5, 12, 5])
+        self.assertIsNotNone(st0)
+        self.assertIsNotNone(st1)
+
+    def test_v04_copy_four_token_anchor_guard_and_wide_512_window(self) -> None:
+        from patches.spark_ds41_trellismx import cross_session_copy_hook as csc_mod
+
+        cfg = csc_mod.CrossSessionCopyConfig.from_env()
+        self.assertEqual(cfg.lag_steps, 1)
+        self.assertGreaterEqual(cfg.max_offset, 480)
+        self.assertGreaterEqual(cfg.window_width, 512)
+        self.assertEqual(cfg.anchor_check_len, 4)
+
+        try:
+            import torch
+        except ImportError:
+            return
+
+        # Build a 300-token qhash continuation and verify:
+        # 1. Exact 4-token anchor match succeeds at token #1 AND at +180 tokens (past old 96-tok cliff!).
+        # 2. Diverged history whose final single token happens to match W[o] is REJECTED by 4-token guard!
+        cfg_on = csc_mod.CrossSessionCopyConfig(
+            enabled=True, nongreedy=True, qhash_enabled=True,
+            ngram_size=8, min_continuation=6, max_drafts=31,
+            lag_steps=1, max_offset=480, anchor_check_len=4,
+        )
+        bank = csc_mod.CrossSessionCopyBank(cfg_on)
+        prompt = list(range(1000, 1040))
+        cont = list(range(2000, 2300))
+        self.assertGreater(bank.record_qhash_completion(prompt, cont), 0)
+
+        coord = csc_mod.ZeroSyncCrossSessionCoordinator(
+            bank=bank, max_reqs=4, lookahead=31, device=torch.device("cpu"),
+            tp_rank=0, tp_world_size=1,
+        )
+        hit = coord.on_request_added(0, prompt_tokens=prompt)
+        self.assertIsNotNone(hit)
+        coord.sync_plans_h2d_and_broadcast()
+
+        all_toks = torch.zeros((4, 512), dtype=torch.int32)
+        all_toks[0, :40] = torch.tensor(prompt, dtype=torch.int32)
+        all_toks[0, 40:220] = torch.tensor(cont[:180], dtype=torch.int32)
+        # Slot 0 at offset +180 (len=220, well past old 96-tok window!) -> ALL 4 anchors match!
+        t_lens = torch.tensor([220, 0, 0, 0], dtype=torch.int32)
+        req_states = SimpleNamespace(
+            all_token_ids=SimpleNamespace(gpu=all_toks),
+            total_len=SimpleNamespace(gpu=t_lens),
+            max_num_reqs=4,
+        )
+        idx = torch.tensor([0], dtype=torch.int64)
+        alloc = torch.tensor([5], dtype=torch.int32)
+        step = coord.step_prepare_alloc(
+            idx_mapping=idx, req_states=req_states, alloc_gpu=alloc, num_draft_steps=5
+        )
+        self.assertEqual(alloc[0].item(), 31)
+        drafts = torch.full((1, 31), -1, dtype=torch.int64)
+        confs = torch.zeros((1, 31), dtype=torch.float32)
+        planned = torch.zeros((1, 31), dtype=torch.float32)
+        drafts, confs, planned = coord.step_propose(
+            cached_step=step, drafts=drafts, confidences=confs, planned=planned, num_draft_steps=5
+        )
+        self.assertEqual(drafts[0, :10].tolist(), cont[180:190])
+
+        # Now corrupt token at len-2 (e.g. diverged generation that coincidentally hits same last_sampled!)
+        all_toks[0, 218] = 999999  # last_sampled (219) STILL matches cont[179], but 218 differs!
+        alloc_fp = torch.tensor([5], dtype=torch.int32)
+        step_fp = coord.step_prepare_alloc(
+            idx_mapping=idx, req_states=req_states, alloc_gpu=alloc_fp, num_draft_steps=5
+        )
+        self.assertEqual(alloc_fp[0].item(), 5, "4-token anchor guard MUST reject 1-token false positive!")
+        drafts_fp = torch.full((1, 31), -1, dtype=torch.int64)
+        drafts_fp[0, :5] = torch.tensor([11, 12, 13, 14, 15], dtype=torch.int64)
+        confs_fp = torch.zeros((1, 31), dtype=torch.float32)
+        planned_fp = torch.zeros((1, 31), dtype=torch.float32)
+        drafts_fp, _, _ = coord.step_propose(
+            cached_step=step_fp, drafts=drafts_fp, confidences=confs_fp, planned=planned_fp, num_draft_steps=5
+        )
+        self.assertEqual(drafts_fp[0, :5].tolist(), [11, 12, 13, 14, 15])
+        self.assertEqual(drafts_fp[0, 5].item(), -1)
+
+    def test_v04_f5_layer2_shared_kv_l3_and_peer_http_fetch(self) -> None:
+        import ctypes
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import json
+        import threading
+        import tempfile
+        from patches.spark_ds41_trellismx.kv_prewarm_hook import (
+            execute_kv_block_get,
+            execute_kv_blocks_fetch,
+            execute_kv_blocks_has,
+        )
+        from patches.spark_ds41_trellismx.nvme_kv_connector import (
+            SharedTierKVClient,
+            SparkNVMeLoadStoreSpec,
+            SparkNVMeOffloadingManager,
+            SparkNVMeOffloadingWorker,
+            offload_key_to_sha256,
+            open_kv_nvme_store,
+        )
+
+        seg_sizes = [4096, 8192, 2048]
+        total_sz = sum(seg_sizes)
+        key_a = SimpleNamespace(group_id=0, block_hash=b"f5-layer2-block-0001")
+        sha_a = offload_key_to_sha256(key_a, namespace="ds41v2")
+        sha_a_hex = sha_a.hex()
+
+        src_bufs = []
+        src_segs = []
+        for idx, sz in enumerate(seg_sizes):
+            raw = bytes(((idx * 53 + b * 7) & 0xFF) for b in range(sz))
+            cbuf = (ctypes.c_ubyte * sz).from_buffer_copy(raw)
+            src_bufs.append((cbuf, raw))
+            src_segs.append((ctypes.addressof(cbuf), sz))
+
+        # 1. Shared L3 disk tier: Pair A writes -> Pair B misses locally, hits L3, restores & auto-promotes!
+        with tempfile.TemporaryDirectory() as tmp:
+            shared_dir = str(Path(tmp) / "l3-shared")
+            ring_a = str(Path(tmp) / "pair-a.ring")
+            ring_b = str(Path(tmp) / "pair-b.ring")
+
+            st_a = open_kv_nvme_store(ring_a, 4 * 1024 * 1024, direct=False, register_cuda=False, prefer_native=False)
+            l3_a = SharedTierKVClient(shared_dir=shared_dir, replica_id="pair-a")
+            wk_a = SparkNVMeOffloadingWorker(store=st_a, sync_every_n_stores=1, shared_tier=l3_a)
+            self.assertTrue(wk_a.submit_store(1, [src_segs], SparkNVMeLoadStoreSpec([key_a])))
+            wk_a.wait({1})
+            wk_a.get_finished()
+            # Wait for background L3 mirror
+            wk_a.shutdown()
+            self.assertGreaterEqual(l3_a.l3_writes, 1)
+
+            # Verify HTTP helper rejects path traversal & serves exact block with CRC32
+            c_bad, _, _ = execute_kv_block_get("../etc/passwd", shared_dir=shared_dir)
+            self.assertEqual(c_bad, 400)
+            c_ok, blob_ok, hdrs = execute_kv_block_get(sha_a_hex, shared_dir=shared_dir)
+            self.assertEqual(c_ok, 200)
+            self.assertEqual(len(blob_ok), total_sz)
+            self.assertIn("X-Spark-KV-CRC32", hdrs)
+
+            # Pair B has EMPTY local ring, shared_dir configured -> Manager lookup HIT + Worker load + auto-promote!
+            l3_b = SharedTierKVClient(shared_dir=shared_dir, replica_id="pair-b")
+            mgr_b = SparkNVMeOffloadingManager(ring_path=ring_b, shared_tier=l3_b)
+            self.assertEqual(getattr(mgr_b.lookup(key_a, None), "name", mgr_b.lookup(key_a, None)), "HIT")
+
+            st_b = open_kv_nvme_store(ring_b, 4 * 1024 * 1024, direct=False, register_cuda=False, prefer_native=False)
+            self.assertFalse(st_b.contains(sha_a))
+            wk_b = SparkNVMeOffloadingWorker(store=st_b, shared_tier=l3_b)
+            dst_bufs = [(ctypes.c_ubyte * sz)() for sz in seg_sizes]
+            dst_segs = [(ctypes.addressof(cb), sz) for cb, sz in zip(dst_bufs, seg_sizes)]
+            self.assertTrue(wk_b.submit_load(2, SparkNVMeLoadStoreSpec([key_a]), [dst_segs]))
+            wk_b.wait({2})
+            done_b = wk_b.get_finished()
+            self.assertTrue(done_b[0]["success"] if isinstance(done_b[0], dict) else done_b[0].success)
+            for idx, (dst_c, (_src_c, exp_raw)) in enumerate(zip(dst_bufs, src_bufs)):
+                self.assertEqual(bytes(dst_c), exp_raw, f"L3 segment {idx} mismatch")
+            self.assertTrue(st_b.contains(sha_a), "L3 fetched block MUST auto-promote into Pair B local NVMe!")
+            self.assertEqual(l3_b.promoted_to_local_nvme, 1)
+            wk_b.shutdown()
+            mgr_b.shutdown()
+
+            # Corrupt 1 byte in L3 block -> CRC32 must reject cleanly!
+            blk_file = Path(shared_dir) / "blocks" / sha_a_hex[:2] / f"{sha_a_hex}.kv"
+            raw_disk = bytearray(blk_file.read_bytes())
+            raw_disk[-1] ^= 0xFF
+            blk_file.write_bytes(bytes(raw_disk))
+            self.assertIsNone(l3_b.read_block_l3(sha_a))
+            self.assertGreaterEqual(l3_b.crc_errors, 1)
+
+        # 2. True Topology A Peer HTTP Fetch (ZERO shared_dir, EMPTY _ACTIVE_WORKERS!):
+        #    Pair A writes to its local persisted ring (.idx.json) and shuts down its worker;
+        #    APIServer serves blocks purely cross-process from ring_path with shared_dir=""!
+        from patches.spark_ds41_trellismx import nvme_kv_connector as nkc_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_peer_json = str(Path(tmp) / "pair-a-local.ring")
+            st_peer = open_kv_nvme_store(
+                ring_peer_json, 4 * 1024 * 1024, direct=False, register_cuda=False, prefer_native=False
+            )
+            wk_peer = SparkNVMeOffloadingWorker(store=st_peer, sync_every_n_stores=1)
+            self.assertTrue(wk_peer.submit_store(10, [src_segs], SparkNVMeLoadStoreSpec([key_a])))
+            wk_peer.wait({10})
+            wk_peer.get_finished()
+            wk_peer.shutdown()
+            # Ensure _ACTIVE_WORKERS is empty (simulating separate APIServer OS process!)
+            self.assertEqual(len(nkc_mod._ACTIVE_WORKERS), 0)
+
+            class _PeerHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    return
+
+                def do_GET(self):
+                    if self.path.startswith("/v1/kv/blocks/"):
+                        sha_s = self.path.split("/v1/kv/blocks/", 1)[1]
+                        code, body, h = execute_kv_block_get(
+                            sha_s, shared_dir="", ring_path=ring_peer_json
+                        )
+                        self.send_response(code)
+                        if code == 200:
+                            self.send_header("Content-Type", "application/octet-stream")
+                            for k, v in h.items():
+                                self.send_header(k, v)
+                            self.end_headers()
+                            self.wfile.write(body)
+                        else:
+                            self.end_headers()
+                            self.wfile.write(json.dumps(body).encode())
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self):
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    payload = json.loads(self.rfile.read(ln).decode("utf-8"))
+                    if self.path == "/v1/kv/blocks/has":
+                        code, res = execute_kv_blocks_has(
+                            payload, shared_dir="", ring_path=ring_peer_json
+                        )
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps(res).encode())
+                        return
+                    if self.path == "/v1/kv/blocks/fetch":
+                        code, data, media = execute_kv_blocks_fetch(
+                            payload, shared_dir="", ring_path=ring_peer_json
+                        )
+                        self.send_response(code)
+                        self.send_header("Content-Type", media)
+                        self.end_headers()
+                        self.wfile.write(data if isinstance(data, (bytes, bytearray)) else json.dumps(data).encode())
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _PeerHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                peer_url = f"http://127.0.0.1:{port}"
+                ring_c = str(Path(tmp) / "pair-c.ring")
+                peer_c = SharedTierKVClient(peer_urls=[peer_url], replica_id="pair-c")
+                mgr_c = SparkNVMeOffloadingManager(ring_path=ring_c, shared_tier=peer_c)
+                self.assertEqual(getattr(mgr_c.lookup(key_a, None), "name", mgr_c.lookup(key_a, None)), "HIT")
+
+                st_c = open_kv_nvme_store(ring_c, 4 * 1024 * 1024, direct=False, register_cuda=False, prefer_native=False)
+                wk_c = SparkNVMeOffloadingWorker(store=st_c, shared_tier=peer_c)
+                dst_c_bufs = [(ctypes.c_ubyte * sz)() for sz in seg_sizes]
+                dst_c_segs = [(ctypes.addressof(cb), sz) for cb, sz in zip(dst_c_bufs, seg_sizes)]
+                self.assertTrue(wk_c.submit_load(3, SparkNVMeLoadStoreSpec([key_a]), [dst_c_segs]))
+                wk_c.wait({3})
+                done_c = wk_c.get_finished()
+                self.assertTrue(done_c[0]["success"] if isinstance(done_c[0], dict) else done_c[0].success)
+                for idx, (dst_c, (_src_c, exp_raw)) in enumerate(zip(dst_c_bufs, src_bufs)):
+                    self.assertEqual(bytes(dst_c), exp_raw, f"Peer HTTP segment {idx} mismatch")
+                self.assertEqual(peer_c.peer_hits, 1)
+                self.assertEqual(peer_c.peer_bytes_fetched, total_sz)
+                self.assertTrue(st_c.contains(sha_a), "Peer HTTP fetched block MUST auto-promote to Pair C local NVMe!")
+                wk_c.shutdown()
+                mgr_c.shutdown()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # P2-3: Dedup keys + byte budget cap in execute_kv_blocks_fetch
+            c_dedup, res_dedup, _ = execute_kv_blocks_fetch(
+                {"keys": [sha_a_hex, sha_a_hex, sha_a_hex]},
+                shared_dir="",
+                ring_path=ring_peer_json,
+                as_json=True,
+            )
+            self.assertEqual(c_dedup, 200)
+            self.assertEqual(res_dedup["found"], [sha_a_hex])
+            self.assertEqual(res_dedup["total_bytes"], total_sz)
+            c_cap, res_cap, _ = execute_kv_blocks_fetch(
+                {"keys": [sha_a_hex]},
+                shared_dir="",
+                ring_path=ring_peer_json,
+                as_json=True,
+                max_response_bytes=128,
+            )
+            self.assertEqual(c_cap, 200)
+            self.assertEqual(res_cap["found"], [])
+            self.assertTrue(res_cap["truncated_by_budget"])
+
+            # 3. Native binary DS41KVI1 `.idx` cross-process read-only reader + post-pread CRC32C guard!
+            import struct
+
+            ring_bin = Path(tmp) / "pair-native.ring"
+            full_blob = b"".join(raw for _, raw in src_bufs)
+            aligned_sz = ((len(full_blob) + 4095) // 4096) * 4096
+            ring_bin.write_bytes(full_blob + b"\x00" * (aligned_sz - len(full_blob)))
+            blob_crc32c = nkc_mod._crc32c_verify_bytes(full_blob)
+            rec_bytes = nkc_mod._DS41_IDX_REC_STRUCT.pack(
+                sha_a, 0, len(full_blob), aligned_sz, blob_crc32c, 0, 1
+            )
+            tbl_crc = nkc_mod._crc32c_verify_bytes(rec_bytes)
+            hdr_zero = nkc_mod._DS41_IDX_HDR_STRUCT.pack(
+                b"DS41KVI1", 1, 4096, 4 * 1024 * 1024, aligned_sz, 1, 1, tbl_crc, 0, b"\x00" * 8
+            )
+            hdr_crc = nkc_mod._crc32c_verify_bytes(hdr_zero)
+            hdr_final = bytearray(hdr_zero)
+            struct.pack_into("<I", hdr_final, 52, hdr_crc)
+            Path(f"{ring_bin}.idx").write_bytes(bytes(hdr_final) + rec_bytes)
+
+            c_has, has_bin = execute_kv_blocks_has(
+                {"keys": [sha_a_hex]}, shared_dir="", ring_path=str(ring_bin)
+            )
+            self.assertEqual(c_has, 200)
+            self.assertEqual(has_bin["present"], [sha_a_hex])
+            c_get, got_bin, _ = execute_kv_block_get(
+                sha_a_hex, shared_dir="", ring_path=str(ring_bin)
+            )
+            self.assertEqual(c_get, 200)
+            self.assertEqual(got_bin, full_blob)
+
+            # Simulate concurrent ring wrap overwriting slot bytes -> post-pread CRC32C MUST fail closed (404)!
+            corrupt_ring = bytearray(ring_bin.read_bytes())
+            corrupt_ring[17] ^= 0xAA
+            ring_bin.write_bytes(bytes(corrupt_ring))
+            c_corrupt, _, _ = execute_kv_block_get(
+                sha_a_hex, shared_dir="", ring_path=str(ring_bin)
+            )
+            self.assertEqual(c_corrupt, 404)
+
+    def test_v04_f5_layer3_multi_replica_qhash_and_ngram_sync(self) -> None:
+        import tempfile
+        from patches.spark_ds41_trellismx.cross_session_copy_hook import (
+            CrossSessionCopyBank,
+            CrossSessionCopyConfig,
+            _sanitize_replica_id,
+        )
+
+        # P2-1: Reject path-traversal replica IDs (`.`, `..`, `../escape`)
+        self.assertEqual(_sanitize_replica_id("."), "")
+        self.assertEqual(_sanitize_replica_id(".."), "")
+        self.assertEqual(_sanitize_replica_id("..."), "")
+        self.assertEqual(_sanitize_replica_id("../pair-a"), "pair-a")
+        self.assertEqual(_sanitize_replica_id("pair-a_01"), "pair-a_01")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_a = CrossSessionCopyConfig(
+                enabled=True, qhash_enabled=True, persist_dir=tmp,
+                replica_id="pair-a", peer_sync_interval_s=0.05,
+                ngram_size=8, min_continuation=6, max_drafts=31,
+            )
+            cfg_b = CrossSessionCopyConfig(
+                enabled=True, qhash_enabled=True, persist_dir=tmp,
+                replica_id="pair-b", peer_sync_interval_s=0.05,
+                ngram_size=8, min_continuation=6, max_drafts=31,
+            )
+            bank_a = CrossSessionCopyBank(cfg_a)
+            bank_b = CrossSessionCopyBank(cfg_b)
+
+            prompt_a = list(range(500, 560))
+            output_a = list(range(9000, 9080))
+            self.assertGreater(bank_a.record_qhash_completion(prompt_a, output_a, persist_now=True), 0)
+            standalone_seq = list(range(7000, 7040))
+            bank_a.ingest_tokens(standalone_seq)
+            self.assertTrue(bank_a.save_ngrams_to_disk())
+
+            # Verify per-replica isolation (Pair A writes strictly under replicas/pair-a/)
+            self.assertTrue((Path(tmp) / "replicas" / "pair-a" / "qhash_lru_v1.json").is_file())
+            self.assertTrue((Path(tmp) / "replicas" / "pair-a" / "ngrams_v1.json").is_file())
+            self.assertFalse((Path(tmp) / "replicas" / "pair-b" / "qhash_lru_v1.json").exists())
+
+            # Pair B syncs from peer and automatically inherits BOTH qhash (exact + tail32) AND n-grams!
+            self.assertGreater(bank_b.sync_from_peers(force=True), 0)
+            hit_exact = bank_b.probe_qhash(prompt_a)
+            self.assertIsNotNone(hit_exact)
+            self.assertEqual(hit_exact.level, "full")
+            self.assertEqual(list(hit_exact.continuation[:12]), output_a[:12])
+
+            # APC-bust prefix + same 32-tok tail -> Pair B hits tail32 from Pair A!
+            hit_t32 = bank_b.probe_qhash([9991, 9992, 9993] + prompt_a[-32:])
+            self.assertIsNotNone(hit_t32)
+            self.assertEqual(hit_t32.level, "tail32")
+
+            # Standalone rolling n-gram continuation inherited by Pair B!
+            ng_cont = bank_b.lookup_wide_window(standalone_seq[:8], target_len=24)
+            self.assertIsNotNone(ng_cont)
+            self.assertEqual(list(ng_cont[:12]), standalone_seq[8:20])
+
+            # Bidirectional: Pair B records its own completion -> Pair A inherits it cleanly!
+            prompt_b = list(range(600, 650))
+            output_b = list(range(8000, 8050))
+            self.assertGreater(bank_b.record_qhash_completion(prompt_b, output_b, persist_now=True), 0)
+            self.assertGreater(bank_a.sync_from_peers(force=True), 0)
+            hit_from_b = bank_a.probe_qhash(prompt_b)
+            self.assertIsNotNone(hit_from_b)
+            self.assertEqual(list(hit_from_b.continuation[:10]), output_b[:10])
 
 
 if __name__ == "__main__":

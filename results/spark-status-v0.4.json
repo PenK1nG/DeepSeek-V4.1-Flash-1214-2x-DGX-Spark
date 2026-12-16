@@ -1,0 +1,307 @@
+{
+  "schema_version": 1,
+  "version": "v0.4.0",
+  "pid": 1,
+  "attach_dir": "/tmp/spark-ds41-attach",
+  "hooks": {
+    "cli_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "cross_session_copy_hook": {
+      "status": "idle",
+      "reason": "SPARK_CROSS_SESSION_COPY=0 (opt-in disabled)",
+      "fix": "Set SPARK_CROSS_SESSION_COPY=1 for zero-sync cross-session recall + 4-level qhash",
+      "fallbacks": 0,
+      "detail": {
+        "enabled": false,
+        "nongreedy": true,
+        "qhash": true,
+        "ring_slots": 16,
+        "lag_steps": 1,
+        "window_width": 515,
+        "anchor_check_len": 4,
+        "persist_dir": false,
+        "replica_id": ""
+      }
+    },
+    "dspark_chained_hook": {
+      "status": "idle",
+      "reason": "SPARK_DSPARK_CHAINED=0 (opt-in disabled)",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "encoding_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "engram_early_prefetch_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "engram_pin_scales_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "expert_budget_hook": {
+      "status": "idle",
+      "reason": "SPARK_EXPERT_BUDGET=0 (100% lossless default)",
+      "fix": "Set SPARK_EXPERT_BUDGET=1 SPARK_EXPERT_BUDGET_P=0.95 to enable opt-in hot-expert budgeting",
+      "fallbacks": 0,
+      "detail": {
+        "enabled": false,
+        "hook_active": false,
+        "p": 0.95,
+        "kcap": 0,
+        "max_m": 512,
+        "min_m": 1,
+        "ctrl_file": "",
+        "native_so_available": true,
+        "backbone_experts": 384
+      }
+    },
+    "kv_prewarm_router_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {
+        "routes": [
+          "POST /v1/kv/prewarm",
+          "GET /v1/kv/stats",
+          "GET /v1/spark/status",
+          "GET /v1/kv/blocks/{sha256}",
+          "POST /v1/kv/blocks/has",
+          "POST /v1/kv/blocks/fetch"
+        ]
+      }
+    },
+    "lm_head_fp8_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "loader_hook": {
+      "status": "idle",
+      "reason": "SPARK_TRELLISMX_DIR unset (native MXFP4 mode)",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "nvme_kv_connector_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "post_load_trim_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "pynccl_uint32_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "quant_hook": {
+      "status": "idle",
+      "reason": "SPARK_TRELLISMX_DIR unset (native MXFP4 mode)",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "sink_merge_slice_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    },
+    "sparse_cudagraph_hook": {
+      "status": "on",
+      "reason": "",
+      "fix": "",
+      "fallbacks": 0,
+      "detail": {}
+    }
+  },
+  "processes": [
+    {
+      "schema_version": 1,
+      "pid": 1,
+      "role": "apiserver",
+      "tp_rank": null,
+      "updated_at": 1797420947.535,
+      "hooks": {
+        "cli_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "cross_session_copy_hook": {
+          "status": "idle",
+          "reason": "SPARK_CROSS_SESSION_COPY=0 (opt-in disabled)",
+          "fix": "Set SPARK_CROSS_SESSION_COPY=1 for zero-sync cross-session recall + 4-level qhash",
+          "fallbacks": 0,
+          "detail": {
+            "enabled": false,
+            "nongreedy": true,
+            "qhash": true,
+            "ring_slots": 16,
+            "lag_steps": 1,
+            "window_width": 515,
+            "anchor_check_len": 4,
+            "persist_dir": false,
+            "replica_id": ""
+          }
+        },
+        "dspark_chained_hook": {
+          "status": "idle",
+          "reason": "SPARK_DSPARK_CHAINED=0 (opt-in disabled)",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "encoding_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "engram_early_prefetch_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "engram_pin_scales_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "expert_budget_hook": {
+          "status": "idle",
+          "reason": "SPARK_EXPERT_BUDGET=0 (100% lossless default)",
+          "fix": "Set SPARK_EXPERT_BUDGET=1 SPARK_EXPERT_BUDGET_P=0.95 to enable opt-in hot-expert budgeting",
+          "fallbacks": 0,
+          "detail": {
+            "enabled": false,
+            "hook_active": false,
+            "p": 0.95,
+            "kcap": 0,
+            "max_m": 512,
+            "min_m": 1,
+            "ctrl_file": "",
+            "native_so_available": true,
+            "backbone_experts": 384
+          }
+        },
+        "kv_prewarm_router_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {
+            "routes": [
+              "POST /v1/kv/prewarm",
+              "GET /v1/kv/stats",
+              "GET /v1/spark/status",
+              "GET /v1/kv/blocks/{sha256}",
+              "POST /v1/kv/blocks/has",
+              "POST /v1/kv/blocks/fetch"
+            ]
+          }
+        },
+        "lm_head_fp8_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "loader_hook": {
+          "status": "idle",
+          "reason": "SPARK_TRELLISMX_DIR unset (native MXFP4 mode)",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "nvme_kv_connector_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "post_load_trim_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "pynccl_uint32_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "quant_hook": {
+          "status": "idle",
+          "reason": "SPARK_TRELLISMX_DIR unset (native MXFP4 mode)",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "sink_merge_slice_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        },
+        "sparse_cudagraph_hook": {
+          "status": "on",
+          "reason": "",
+          "fix": "",
+          "fallbacks": 0,
+          "detail": {}
+        }
+      }
+    }
+  ],
+  "summary": {
+    "on": 11,
+    "idle": 5,
+    "off": 0,
+    "total_fallbacks": 0
+  }
+}

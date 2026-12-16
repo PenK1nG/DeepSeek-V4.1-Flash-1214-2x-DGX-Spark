@@ -4,6 +4,43 @@ All notable releases and silicon-verified milestones for **DeepSeek-V4.1-Flash-1
 
 ---
 
+## [v0.4.0] — 2026-12-16 (Zero-Sync Cross-Session Recall + 4-Level `qhash`, Single-CTA Expert Budget, F4 Tooling Suite, F5 Multi-Pair Cache Reuse & Multimodal `SLRU=64M`)
+
+### F1 + F2 — Zero-Host-Sync Cross-Session Recall, 4-Level `qhash` & Non-Greedy Lossless (`patches/spark_ds41_trellismx/cross_session_copy_hook.py`, `results/ab-cross-session-v0.4.json`)
+- **Zero-Sync GPU Architecture:** Rewrote cross-session recall with a 16-slot pinned D2H snapshot ring (`lag_steps=1`, CUDA `event.query()` drain), pinned H2D plan staging ring + TP=2 lockstep broadcast, pure-tensor GPU `device_merge()` with a **4-token anchor guard** (`anchor_check_len=4`) and **`515`-token wide continuation window** (`max_offset=480`) — completely eliminating `v0.3`'s `-13%` Python host-sync stall!
+- **Real-Silicon A/B (`ENABLE_VISION=1`, `SLRU=64M`, `43L LDLQ`):**
+  - **Cold unique prose (`COPY=1` vs `COPY=0`):** `50.46` → **`53.36 tok/s`** (**`+5.75%`**, `0` host-sync stalls).
+  - **4-level `qhash` structured JSON repeat (`T=0.0`):** `101.12` → **`287.85 tok/s`** (**`2.85×`**, **`28.12 tok/step`**, `217/217` draft tokens accepted, `pos>=5=177`, `max_pos=30`, **`bit_exact_vs_copy0=true`** SHA-256 identical).
+  - **4-level `qhash` standalone Python repeat (`TokenBucketRateLimiter`):** `88.51` → **`160.91 tok/s`** (**`1.82×`**, `10.71 tok/step`, `pos>=5=136`, `max_pos=30`); APC-bust `tail32` **`96.10 tok/s`** (`1.09×`, `5.98 tok/step`); APC-bust `tail128` `76.91` → **`90.38 tok/s`** (`1.18×`).
+  - **Lossless non-greedy `temperature=0.7` (`SPARK_CROSS_SESSION_NONGREEDY=1`):** **`5.47 tok/step`**, `pos>=5=29`, **`max_pos=26`** (27-token burst at `T=0.7` with one-hot `log q = 0` exact target distribution preservation).
+  - **Cross-session coding (Session B fresh wording):** `76.07` → **`78.23 tok/s`** (`1.03×`).
+
+### F3 — Clean-Room Single-CTA Batch Hot-Expert Budget CUDA Kernel (`csrc/expert_budget_kernel.{h,cu,py}`, `expert_budget_hook.py`, `results/expert-budget-kernel-v0.4-gb10.json`, `results/ab-expert-budget-v0.4.json`)
+- **Zero-Alloc FULL-CUDA-Graph `sm_121a` Kernel (`libexpert_budget.so`, `0` warnings, `4,896 B` SMEM, `0 B` spills):** Supports `int32`/`int64` `topk_ids` + `fp32` `topk_weights` (`E=384, K=6`, skipping `E=128` MTP layers & `M > max_m`), `uint64` `QSCALE=4096` histogram, deterministic ascending-ID tie-break, exact row-sum conservation, argmax rescue, and L2-coherent `__ldcg`/`__stcg` `at_calls` lockstep TP switching.
+- **GB10 Microbenchmark (`13/13` GPU parity + CUDA Graph tests PASS, bit-exact vs CPU ref):** Pass-through `1.01–1.20 µs/call` (`~0.04 ms`/40L); active `p=0.95` `19.36–34.31 µs` (`16.7%–46.1%` experts cut across `M=1..512`); active `p=0.90` `19.32–33.71 µs` (`23.8%–60.0%` experts cut).
+- **Live Zero-Reboot Full-CUDA-Graph Pareto (`SPARK_EXPERT_BUDGET=0` lossless default):**
+  - `p=1.00` (default lossless): `c=1` `49.12` | `c=4` `103.37` | `c=6` **`123.06 tok/s`** | Eval `6/6 PASS`.
+  - `p=0.95` (opt-in live switch): `c=1` `48.23` (`-1.8%`) | `c=4` `100.11` | `c=6` **`128.87 tok/s` (`+4.7%`)** | Eval `6/6 PASS`.
+  - `p=0.90` (opt-in live switch): `c=1` `45.18` (`-8.0%`) | `c=4` `98.83` | `c=6` **`133.29 tok/s` (`+8.3%`)** | Eval `6/6 PASS`.
+  - Zero-reboot disarm (`armed=0`): **`post_disarm_lossless_bit_exact=true`**.
+
+### F4 — Runtime Attach Ledger & Engineering Tooling Suite (`attach_ledger.py`, `scripts/{spark_probe,step_breakdown,spark_tune}.py`)
+- **`GET /v1/spark/status` & `./start.sh attach` (`results/spark-status-v0.4.json`):** Per-PID atomic ledger (`SPARK_ATTACH_DIR`) tracking all `16/16` hooks (`on / idle / off`, fallback counters, reasons & fixes; verified `0` fallbacks, `6` mounted management routes).
+- **`./start.sh probe` (`scripts/spark_probe.py`):** Zero-GPU static AST pre-flight across all 13 hook modules, 6 native libraries (non-`dlopen` ELF arch check), upstream `vllm`/`spark_ds41`/`b12x` AST signatures, and GB10 env invariants.
+- **`./start.sh breakdown` (`scripts/step_breakdown.py`):** Multi-rank PyTorch Chrome trace (`.json`/`.json.gz`) decode-step analyzer computing exact interval-union GPU compute, critical-path exposed RoCE/NCCL comm (`comm \ compute`), `aux_stream` overlap, host bubbles, and cross-rank skew.
+- **`./start.sh tune` (`scripts/spark_tune.py`):** Business-workload ablation tuner (`plan|run|report|auto`, `--lossless-only`) emitting `report.md`, `best.env`, and `best-profile.json` (live smoke verified on `:8001`: `winner=cross_session_copy`, `score=1.470`, `agg=1.389×`).
+
+### F5 — 3-Layer Multi-Pair Spark Cache Reuse (`scripts/prefix_router.py`, `docs/MULTI_PAIR_CLUSTER.md`, `nvme_kv_connector.py`, `kv_prewarm_hook.py`, `cross_session_copy_hook.py`)
+- **Layer 1 (`./start.sh router`):** Pure-Python `asyncio` OpenAI HTTP/SSE router using Rendezvous (HRW) consistent hashing on 256-token-aligned prefixes + background `/metrics` bounded-load overflow + `POST /v1/kv/prewarm?fanout=all|affinity` + aggregated `GET /v1/spark/status` + `GET /v1/router/stats`.
+- **Layer 2 (`SPARK_KV_SHARED_DIR` + `SPARK_KV_PEER_URLS`):** Content-addressed `SKV3` L3 shared directory (bind-mounted `/var/cache/deepseek-kv-shared`) and binary `SKVB` peer HTTP block fetch (`GET /v1/kv/blocks/{sha256}`, `POST /v1/kv/blocks/has`, `POST /v1/kv/blocks/fetch` verified live on `:8001`) with circuit breaker and local L2 NVMe auto-promotion.
+- **Layer 3 (`SPARK_REPLICA_ID`):** Per-replica `<SPARK_CROSS_SESSION_COPY_DIR>/replicas/<SPARK_REPLICA_ID>/` atomic `qhash` + n-gram sync with 2s peer scan (zero file locks).
+
+### Live Multimodal Production Cutover (`ENABLE_VISION=1` + `SLRU=64M` + Off-Node `--memory 8g` APIServer)
+- **Clean 121-Layer `:v0.4` Image & GPU Integration Suite:** `RUN_GB10_GPU_TESTS=1` **`38/38 OK` (`0` fail, `0` skip)**; zero-torch autoload preserved (`torch not in sys.modules`).
+- **Live 524K Multimodal Verification:** `results/eval-realworld-v0.4-vision.json` **`3/3 PASS`** (3-image **`0.5568 s`** @ `130.8 tok/s`, `role="tool"` blocks `0.3925 s`, `libx264` PyAV MP4 **`0.4766 s`** @ `156.9 tok/s`, `79.4%` DSpark acc) + `results/eval-1214-v0.4-quick.json` **`14/14 PASS`** (`7/7` NIAH `1K–16K`, `3/3` literal tokenization, parallel DSML, `2/2` vision tool blocks); steady UMA Head `1.53 GiB` / Worker `3.56 GiB` / Off-Node API `1.121 GiB` RSS (`8 GiB` cap).
+
+---
+
 ## [v0.3.0] — 2026-12-16 (43L Real-Hessian LDLQ, Runtime Kernel Overlaps, `/v1/kv/prewarm`, Real-World Suite & Vision/PyAV)
 
 ### 43-Layer Real-Hessian Block-32/16 Uniform `K=3` LDLQ (`results/ldlq-43l-v0.3-heldout-eval.json`)

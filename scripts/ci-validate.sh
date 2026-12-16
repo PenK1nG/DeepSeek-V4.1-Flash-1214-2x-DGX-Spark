@@ -27,7 +27,7 @@ echo "== 2. Python syntax compile (py_compile) =="
 py_files=()
 while IFS= read -r pyf; do
   [[ -n "${pyf}" ]] && py_files+=("${pyf}")
-done < <(find tools scripts evals patches tests -maxdepth 3 -name '*.py' -not -path '*/__pycache__/*' 2>/dev/null | sort)
+done < <(find tools scripts evals patches tests csrc -maxdepth 3 -name '*.py' -not -path '*/__pycache__/*' 2>/dev/null | sort)
 
 if [[ "${#py_files[@]}" -eq 0 ]]; then
   bad "no python files discovered"
@@ -40,7 +40,7 @@ else
 fi
 
 echo "== 3. DRY_RUN=1 ./start.sh operational CLI & Dual-Profile checks =="
-for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld --help; do
+for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld probe attach breakdown tune router --help; do
   if DRY_RUN=1 ./start.sh "${sub}" >/dev/null 2>&1; then
     ok "DRY_RUN=1 ./start.sh ${sub}"
   else
@@ -115,6 +115,7 @@ for required_flag in \
   '"blocks_per_chunk":1' \
   '"queue_depth":16' \
   ":/var/cache/deepseek-kv" \
+  "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin" \
   "--prefill-yield short" \
   "--prefill-yield-limit-s 10" \
   "MemAvailable < 1200 MiB (poll 0.25s)" \
@@ -139,6 +140,14 @@ for required_flag in \
   "SPARK_TRELLISMX_FUSED_SP_DEQUANT=1" \
   "SPARK_DSPARK_CHAINED=0" \
   "SPARK_CROSS_SESSION_COPY=0" \
+  "SPARK_CROSS_SESSION_QHASH=1" \
+  "SPARK_CROSS_SESSION_NONGREEDY=1" \
+  "SPARK_EXPERT_BUDGET=0" \
+  "SPARK_EXPERT_BUDGET_P=0.95" \
+  "SPARK_EXPERT_BUDGET_KCAP=0" \
+  "SPARK_EXPERT_BUDGET_MAX_M=512" \
+  "SPARK_ATTACH_DIR=/tmp/spark-ds41-attach" \
+  ":/tmp/spark-ds41-attach" \
   "OMP_NUM_THREADS=2" \
   "SPARK_TRELLISMX_MTP=auto" \
   "SPARK_TRELLISMX_CSF_INLINE_SCALES=auto" \
@@ -197,19 +206,37 @@ fi
 serve_offnode="$(DRY_RUN=1 APISERVER_MODE=offnode ./start.sh serve 2>&1 | tr -d '\\' || true)"
 if printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 1" \
    && printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 0" \
+   && printf '%s\n' "${serve_offnode}" | grep -Fq -- "--memory 8g --memory-swap 8g" \
    && printf '%s\n' "${serve_offnode}" | grep -Fq -- "would poll headless EngineCore DP RPC port" \
    && ! printf '%s\n' "${serve_offnode}" | grep -Fq -- "would poll http://127.0.0.1:8001/v1/models"; then
-  ok "APISERVER_MODE=offnode emits headless head + off-node CPU APIServer + DP RPC wait_ready"
+  ok "APISERVER_MODE=offnode emits headless head + --memory 8g off-node CPU APIServer + DP RPC wait_ready"
 else
-  bad "APISERVER_MODE=offnode missing DP-local 1/0 wiring or DP RPC wait_ready"
+  bad "APISERVER_MODE=offnode missing DP-local 1/0, --memory 8g, or DP RPC wait_ready"
 fi
-serve_vision="$(DRY_RUN=1 ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 SPARK_ENGRAM_SLRU=0 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve 2>&1 | tr -d '\\' || true)"
+serve_vision="$(DRY_RUN=1 ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve 2>&1 | tr -d '\\' || true)"
 if ! printf '%s\n' "${serve_vision}" | grep -Fq -- "--language-model-only" \
-   && printf '%s\n' "${serve_vision}" | grep -Fq -- "SPARK_ENGRAM_SLRU=0" \
+   && printf '%s\n' "${serve_vision}" | grep -Fq -- "SPARK_ENGRAM_SLRU=1" \
+   && printf '%s\n' "${serve_vision}" | grep -Fq -- "SPARK_ENGRAM_SLRU_BUDGET_MIB=64" \
    && printf '%s\n' "${serve_vision}" | grep -Fq -- "MemAvailable < 768 MiB"; then
-  ok "ENABLE_VISION=1 opt-in vision recipe validated cleanly"
+  ok "ENABLE_VISION=1 multimodal recipe auto-selects SPARK_ENGRAM_SLRU_BUDGET_MIB=64 cleanly"
 else
-  bad "ENABLE_VISION=1 opt-in vision recipe failed validation"
+  bad "ENABLE_VISION=1 multimodal recipe failed validation"
+fi
+serve_v04_optin="$(DRY_RUN=1 APISERVER_MODE=offnode SPARK_CROSS_SESSION_COPY=true SPARK_EXPERT_BUDGET=on SPARK_EXPERT_BUDGET_P=0.90 SPARK_EXPERT_BUDGET_CTRL=/tmp/eb-ctrl-test/switch.json SPARK_KV_SHARED_DIR=/tmp/kv-l3-test SPARK_KV_PEER_URLS=http://pair-b:8001 SPARK_KV_PEER_API_KEY=test-peer-key SPARK_KV_PEER_TIMEOUT_S=5 SPARK_REPLICA_ID=pair-a ./start.sh serve 2>&1 | tr -d '\\' || true)"
+if printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_CROSS_SESSION_COPY=true" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "/tmp/eb-ctrl-test:/var/cache/deepseek-eb-ctrl" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_EXPERT_BUDGET_CTRL=/var/cache/deepseek-eb-ctrl/switch.json" \
+   && ! printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_EXPERT_BUDGET_CTRL=/tmp/eb-ctrl-test/switch.json" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "/tmp/kv-l3-test:/var/cache/deepseek-kv-shared" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_SHARED_DIR=/var/cache/deepseek-kv-shared" \
+   && ! printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_SHARED_DIR=/tmp/kv-l3-test" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_PEER_URLS=http://pair-b:8001" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_PEER_API_KEY=test-peer-key" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_PEER_TIMEOUT_S=5" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_REPLICA_ID=pair-a"; then
+  ok "v0.4.0 bool aliases, SPARK_EXPERT_BUDGET_CTRL & multi-pair F5 bind-mounts/peer envs validated"
+else
+  bad "v0.4.0 bool aliases, SPARK_EXPERT_BUDGET_CTRL, or multi-pair F5 bind-mounts/peer envs failed validation"
 fi
 
 # 3b. Max-SQNR Hybrid RAM-resident profile: PROFILE=ram-3.14bpw (36L TrellisMX + 4L Native MXFP4, DSPARK=off default)
@@ -413,6 +440,14 @@ check_rejected "invalid SPARK_LM_HEAD_FP8=bogus" SPARK_LM_HEAD_FP8=bogus
 check_rejected "MAX_PARALLEL_PREFILLS=0" MAX_PARALLEL_PREFILLS=0
 check_rejected "KV_CACHE_GIB=0.1 (too small)" KV_CACHE_GIB=0.1
 check_rejected "mismatched CUDAGRAPH_CAPTURE_SIZES vs MAX_CUDAGRAPH_CAPTURE_SIZE" CUDAGRAPH_CAPTURE_SIZES=1,2,4 MAX_CUDAGRAPH_CAPTURE_SIZE=64
+check_rejected "SPARK_EXPERT_BUDGET_P=0.20 (below 0.50 floor)" SPARK_EXPERT_BUDGET_P=0.20
+check_rejected "SPARK_EXPERT_BUDGET_P=1.20 (above 1.00)" SPARK_EXPERT_BUDGET_P=1.20
+check_rejected "SPARK_EXPERT_BUDGET_KCAP=500 (above E=384)" SPARK_EXPERT_BUDGET_KCAP=500
+check_rejected "SPARK_EXPERT_BUDGET_MAX_M=0" SPARK_EXPERT_BUDGET_MAX_M=0
+check_rejected "invalid SPARK_EXPERT_BUDGET=bogus" SPARK_EXPERT_BUDGET=bogus
+check_rejected "invalid SPARK_CROSS_SESSION_QHASH=bogus" SPARK_CROSS_SESSION_QHASH=bogus
+check_rejected "ROUTER_MAX_INFLIGHT_SKEW=0" ROUTER_MAX_INFLIGHT_SKEW=0
+check_rejected "ROUTER_PORT=99999" ROUTER_PORT=99999
 
 echo "== 5. Static config & regression guards =="
 env_non_comment="$(grep -vE '^[[:space:]]*#' .env.example || true)"
@@ -436,8 +471,8 @@ do
 done
 
 # Open-source hygiene guard: scan the ENTIRE repo (excluding .git, __pycache__, and this guard script)
-if grep -rnIi --exclude-dir=.git --exclude-dir=__pycache__ --exclude=ci-validate.sh \
-  -E 'volta|sparkforge|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|192\.168\.|10\.10\.1\.|10\.10\.23\.127|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
+if grep -rnIiE --exclude-dir=.git --exclude-dir=__pycache__ --exclude=ci-validate.sh \
+  'volta|sparkforge|yee[_-]|[_-]yee|(^|[^a-z])yee([^a-z]|$)|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|192\.168\.|10\.10\.1\.|10\.10\.23\.127|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
   . >/dev/null 2>&1; then
   bad "open-source hygiene guard found private host/user/IP/brand leak in repo"
 else
@@ -473,6 +508,30 @@ if python3 scripts/eval_realworld_scenarios.py --offline-self-test; then
   ok "eval_realworld_scenarios.py --offline-self-test"
 else
   bad "eval_realworld_scenarios.py --offline-self-test failed"
+fi
+
+if python3 scripts/spark_probe.py --offline-self-test; then
+  ok "spark_probe.py --offline-self-test"
+else
+  bad "spark_probe.py --offline-self-test failed"
+fi
+
+if python3 scripts/step_breakdown.py --offline-self-test; then
+  ok "step_breakdown.py --offline-self-test"
+else
+  bad "step_breakdown.py --offline-self-test failed"
+fi
+
+if python3 scripts/spark_tune.py --offline-self-test; then
+  ok "spark_tune.py --offline-self-test"
+else
+  bad "spark_tune.py --offline-self-test failed"
+fi
+
+if python3 scripts/prefix_router.py --offline-self-test; then
+  ok "prefix_router.py --offline-self-test"
+else
+  bad "prefix_router.py --offline-self-test failed"
 fi
 
 if python3 -m unittest discover -s tests -p "test_repo_offline.py" -v; then

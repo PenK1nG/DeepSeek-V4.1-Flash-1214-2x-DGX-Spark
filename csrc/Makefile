@@ -37,9 +37,9 @@ endif
 
 NVCCFLAGS := -O3 -std=c++17 -arch=$(CUDA_ARCH) --use_fast_math -Xcompiler -fPIC,-Wall
 
-.PHONY: all clean io-only info viterbi libe8m0_lut_unpack.so liburing_expert_io.so libkv_nvme_store.so libengram_lru_cache.so libfused_hadamard_mxfp8.so
+.PHONY: all clean io-only info viterbi libe8m0_lut_unpack.so liburing_expert_io.so libkv_nvme_store.so libengram_lru_cache.so libfused_hadamard_mxfp8.so libexpert_budget.so
 
-all: $(BUILD_DIR)/libe8m0_lut_unpack.so $(BUILD_DIR)/liburing_expert_io.so $(BUILD_DIR)/libkv_nvme_store.so $(BUILD_DIR)/libengram_lru_cache.so $(BUILD_DIR)/libfused_hadamard_mxfp8.so $(BUILD_DIR)/bench_kernels $(BUILD_DIR)/bench_trellismx_fusion
+all: $(BUILD_DIR)/libe8m0_lut_unpack.so $(BUILD_DIR)/liburing_expert_io.so $(BUILD_DIR)/libkv_nvme_store.so $(BUILD_DIR)/libengram_lru_cache.so $(BUILD_DIR)/libfused_hadamard_mxfp8.so $(BUILD_DIR)/libexpert_budget.so $(BUILD_DIR)/bench_kernels $(BUILD_DIR)/bench_trellismx_fusion
 
 io-only: $(BUILD_DIR)/liburing_expert_io.so $(BUILD_DIR)/libkv_nvme_store.so $(BUILD_DIR)/libengram_lru_cache.so
 libe8m0_lut_unpack.so: $(BUILD_DIR)/libe8m0_lut_unpack.so
@@ -47,6 +47,7 @@ liburing_expert_io.so: $(BUILD_DIR)/liburing_expert_io.so
 libkv_nvme_store.so: $(BUILD_DIR)/libkv_nvme_store.so
 libengram_lru_cache.so: $(BUILD_DIR)/libengram_lru_cache.so
 libfused_hadamard_mxfp8.so: $(BUILD_DIR)/libfused_hadamard_mxfp8.so
+libexpert_budget.so: $(BUILD_DIR)/libexpert_budget.so
 viterbi: $(BUILD_DIR)/libtrellismx_viterbi.so
 
 info:
@@ -78,6 +79,9 @@ $(BUILD_DIR)/bench_kernels: bench_kernels.cu $(BUILD_DIR)/e8m0_lut_unpack.o $(BU
 
 $(BUILD_DIR)/libfused_hadamard_mxfp8.so: fused_hadamard_mxfp8.cu fused_hadamard_mxfp8.h | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) --shared fused_hadamard_mxfp8.cu -o $@
+
+$(BUILD_DIR)/libexpert_budget.so: expert_budget_kernel.cu expert_budget_kernel.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Xcompiler -Wextra --shared expert_budget_kernel.cu -o $@
 
 $(BUILD_DIR)/fused_hadamard_mxfp8.o: fused_hadamard_mxfp8.cu fused_hadamard_mxfp8.h | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c fused_hadamard_mxfp8.cu -o $@
