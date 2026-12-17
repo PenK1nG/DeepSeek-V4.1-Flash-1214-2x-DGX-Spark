@@ -3,7 +3,7 @@
 <p align="center">
   <b>English</b> · <a href="README_CN.md">简体中文</a>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.4.1%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.4.1 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.4.2%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.4.2 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
   <img src="https://img.shields.io/badge/Cluster-Multi--Pair%20Cache%20Reuse%20%2B%20200GbE%20RoCEv2-181717?style=for-the-badge" alt="Multi-Pair Cache Reuse + 200GbE RoCEv2" />
@@ -12,7 +12,7 @@
 Serve **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (763.2B total: 552B MoE CED + 196.6B Engram + 14.2B DSpark MTP + native ViT/Aligner) across **two NVIDIA DGX Sparks** (GB10 `sm_121a`, 2 × 121.69 GiB usable UMA, dual-rail 200GbE ConnectX-7 RoCEv2 or routed TCP-Ring, `TP=2`) — or scale horizontally across **`N` Spark pairs** with **3-Layer Multi-Pair Cache Reuse** — through an OpenAI-compatible API at **full 512K context** and **multimodal text + image + PyAV video**.
 
 - **Quality (`ZERO` Expert Pruning Default):** Full 40L backbone + 3L MTP **`3.0389 bpw` Uniform `TrellisMX K=3` + 43-Layer Real-Hessian Block-32/16 LDLQ** (`9/9` unseen held-out layer wins: **`-12.2%` backbone / `-27.5%` MTP MSE** vs isotropic; **`+1.14 dB` avg / `+5.67 dB` on `L18..22`** over `1017` EXL3), **100% native FP8/BF16 Attention, Indexer, Shared Experts, Dense, and online MXFP8 `lm_head`** (`SPARK_EXPERT_BUDGET=0` lossless default, optional live zero-reboot `p=0.95/0.90` CUDA-graph kernel).
-- **Zero-Host-Sync Speculative Stack (`v0.4.0`):** `b12x` P8 Gen-2 48-SM patch (`+8%–25.3%`) + online MXFP8 `lm_head` (`-315 MiB/rank`, `-12.1%` step latency) + `aux_stream` shared-expert overlap + Sparse `CopyDrafter=31` (**`210.7` `c=1` / `395.0 tok/s` `c=10`**) + **Zero-Sync Cross-Session Recall & 4-Level `qhash`** (**`287.85 tok/s` `2.85×` bit-exact JSON**, **`160.91 tok/s` `1.82×` Python**, **`T=0.7` lossless 27-tok bursts**, `+5.75%` cold prose with zero sync stalls).
+- **Zero-Host-Sync Speculative Stack (`v0.4.0–v0.4.2`):** `b12x` P8 Gen-2 48-SM patch (`+8%–25.3%`) + online MXFP8 `lm_head` (`-315 MiB/rank`, `-12.1%` step latency) + `aux_stream` shared-expert overlap + **bit-exact `eager_shared` in-place prefill alias** (`-20.4 ms/40L`, `-40 MiB`) + **lossless device-side `DeadRows` (`ROW_COST=0.08, c1_scale=2.8, tau=0.20`, `60/60` GB10 safety pass, spec acceptance `52.4% → 65.2%`, up to `+24.6%` decode & `182.4 tok/s` at `c=10`, [`RESULTS-V0.4.2-OPT.md`](results/RESULTS-V0.4.2-OPT.md))** + Sparse `CopyDrafter=31` (**`210.7` `c=1` / `395.0 tok/s` `c=10`**) + **Zero-Sync Cross-Session Recall & 4-Level `qhash`** (**`287.85 tok/s` `2.85×` bit-exact JSON**, **`160.91 tok/s` `1.82×` Python**, **`T=0.7` lossless 27-tok bursts**, plus `./start.sh seed-recall` / `POST /v1/recall/seed` & prompt auto-indexing).
 - **512K Context, Instant NVMe KV & Multi-Pair Fleet Scaling:** Zero-dep `io_uring` `O_DIRECT` **64 GiB Persistent NVMe KV Ring** + `POST /v1/kv/prewarm` (**`1.023 s` post-prewarm 500K TTFT = `135.4×` faster than cold**), plus **3-Layer Multi-Pair Cache Reuse** (`./start.sh router` prefix-affinity SSE router + L3 shared/peer `SKVB` KV block fetch + multi-replica `qhash` sync).
 - **Multimodal Vision + PyAV Video (`ENABLE_VISION=1`):** Production-verified at full **`524,288`** context with `SLRU=64 MiB` and Off-Node `--memory 8g` APIServer (`0.557 s` 3-image, `0.477 s` PyAV `libx264` MP4, **`14/14` quick eval + `3/3` vision PASS**).
 - **One-Command Ops, Soak Tests & F4 Engineering Tooling:** Production-soaked **`14h` (`2,580` reqs, `12.77M` in / `879K` out, `0` errors/OOM/`memguard`, `74.9%` RAM APC, `76.4%` NVMe KV hits, `69.6%` ticks `pos>=5`, `SLRU=64M` cutting NVMe IOPS `4,459 → 1,674`)** plus a **10-min `c=10/12` multimodal long-context soak (`129/129` OK, `1.89M` in / `14.7K` avg, `0` preemptions/OOM, Head min `1,278 MiB`, full 3-tier `autoshed` `1.0→0.95→0.90→1.0`, [`RESULTS-V0.4.1-SOAK-10M.md`](results/RESULTS-V0.4.1-SOAK-10M.md))**. `./start.sh` handles `doctor`, `download`, `quantize`, `serve` (`--memory 112g`, `100m×3` log rotation, host `memguard`), `probe`, `attach` (cross-node `GET /v1/spark/status` heartbeat), `autoshed` (hysteresis queue-relief daemon), `breakdown`, `tune`, `router`, `eval`, `bench`, and `realworld`.
@@ -88,12 +88,13 @@ cp .env.example .env             # set HEAD_CX7_IP, WORKER_CX7_IP, WORKER_HOST, 
 **Multimodal Production (`ENABLE_VISION=1` + `SLRU=64M`), F4 Engineering Diagnostics & F5 Multi-Pair Router:**
 
 ```bash
-# Multimodal 524K serving (text + multi-image + PyAV video; pair with off-node --memory 8g APIServer)
-ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=10 MAX_NUM_BATCHED_TOKENS=2048 \
+# Multimodal 524K serving (text + multi-image + PyAV video; inline headless core frees ~946 MiB Head PSS!)
+ENABLE_VISION=1 KV_CACHE_GIB=0.80 MAX_NUM_SEQS=10 MAX_NUM_BATCHED_TOKENS=4096 \
   SPARK_ENGRAM_SLRU_BUDGET_MIB=64 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve
 
-./start.sh probe                 # zero-GPU static pre-flight check (13 hooks, 6 native libs, engine AST)
+./start.sh probe                 # zero-GPU static pre-flight check (14 hook modules / 17 runtime hooks, 6 libs, AST)
 ./start.sh attach                # live runtime hook ledger via GET /v1/spark/status or SPARK_ATTACH_DIR
+./start.sh seed-recall --paths . # seed hot repo files, tool schemas, or prompt/output pairs into qhash/n-gram (2s reload)
 ./start.sh breakdown <traces>    # multi-rank Chrome trace decode-step & critical-path RoCE skew analyzer
 ./start.sh tune --mode plan      # business-workload ablation tuner (plan|run|report|auto -> best.env)
 ./start.sh router                # Layer 1 multi-pair prefix-affinity + bounded-load SSE router
@@ -108,7 +109,7 @@ DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # CPU-only CI valida
 | Setting | Default | Purpose |
 |---|---|---|
 | `PROFILE` | `ram-3.04bpw` | `ram-3.04bpw` (40L Uniform TrellisMX + 3L DSpark) \| `ram-3.14bpw` (36L + 4L Native) \| `native-4.25bpw` (Archival) |
-| `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128` (`64` vis) | `1` = ViT + PyAV video (use `KV=0.68`, `SEQS=10`, `M=2048`, `SLRU=64 MiB`, `MEMGUARD=768`); `0` = text-only (`SLRU=128 MiB`) |
+| `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128` (`64` vis) | `1` = ViT + PyAV video (use `KV=0.80`, `SEQS=10`, `M=4096`, `SLRU=64 MiB`, `MEMGUARD=768` w/ `SPARK_HEADLESS_INLINE_CORE=1`); `0` = text-only (`SLRU=128 MiB`) |
 | `KV_NVME_ENABLE` / `KV_NVME_CAPACITY_GIB` | `1` / `64` | Zero-dep `io_uring` `O_DIRECT` persistent NVMe 500K KV ring (`SparkNVMeOffloadingSpec` + `POST /v1/kv/prewarm`) |
 | `SPARK_CROSS_SESSION_COPY` / `QHASH` / `NONGREEDY` | `0` / `1` / `1` | Zero-host-sync pinned-ring recall + 4-level `qhash` + lossless `T>0` (`0` = multi-tenant default; `1` = single-tenant `2.85×` boost) |
 | `SPARK_EXPERT_BUDGET` / `P` / `CTRL` | `0` / `0.95` / `""` | Opt-in single-CTA `sm_121a` batch hot-expert budget (`0` = 100% lossless default; `CTRL` enables zero-reboot live switching) |

@@ -28,7 +28,7 @@
 #        + io_uring O_DIRECT Two-Wave Split-MoE + PIECEWISE breakable graphs.
 #
 #  Multimodal Vision + PyAV Video (`ENABLE_VISION=1`, 524K context):
-#    ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=10 MAX_NUM_BATCHED_TOKENS=2048 \
+#    ENABLE_VISION=1 KV_CACHE_GIB=0.80 MAX_NUM_SEQS=10 MAX_NUM_BATCHED_TOKENS=4096 \
 #      SPARK_ENGRAM_SLRU_BUDGET_MIB=64 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve
 #
 #  GB10 / SM121 HARD SAFETY INVARIANTS (enforced by doctor & CI):
@@ -74,6 +74,7 @@
 #    ./start.sh tune      [args...] # business-workload ablation tuner (plan|run|report|auto)
 #    ./start.sh router    [args...] # Layer 1 multi-pair prefix-affinity + bounded-load SSE router
 #    ./start.sh autoshed  [args...] # hysteresis-gated queue-relief expert_budget autoshed daemon
+#    ./start.sh seed-recall [args]  # seed hot repo/tool/qhash recall snapshots (scripts/seed_recall.py)
 #    DRY_RUN=1 ./start.sh <cmd>     # validate config & print planned commands without touching hosts
 #
 #  Drop-in 1017 Gateway Compatibility (:8089 -> 127.0.0.1:8001):
@@ -93,6 +94,9 @@ SHELL_MAX_CG_SET=0
 [[ -n "${MAX_CUDAGRAPH_CAPTURE_SIZE+x}" && -n "${MAX_CUDAGRAPH_CAPTURE_SIZE}" ]] && SHELL_MAX_CG_SET=1
 SHELL_CG_SIZES_SET=0
 [[ -n "${CUDAGRAPH_CAPTURE_SIZES+x}" ]] && SHELL_CG_SIZES_SET=1
+if [[ -z "${ADAPTIVE_VERIFICATION_ROW_COST:-}" && -n "${DSPARK_ADAPTIVE_ROW_COST:-}" ]]; then
+  ADAPTIVE_VERIFICATION_ROW_COST="${DSPARK_ADAPTIVE_ROW_COST}"
+fi
 
 # ---- .env loader (shell env wins; .env fills unset keys) --------------------
 if [[ -f "${SCRIPT_DIR}/.env" ]]; then
@@ -302,7 +306,15 @@ SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS="${SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS:-0}
 VLLM_DS41_PACKED_BF16_LM_HEAD="${VLLM_DS41_PACKED_BF16_LM_HEAD:-0}"
 SPARK_DS41F_ENGRAM_PACKED_DIR="${SPARK_DS41F_ENGRAM_PACKED_DIR-}"
 VLLM_CUDA_PREALLOC_POOL_MIB="${VLLM_CUDA_PREALLOC_POOL_MIB:-0}"
-ADAPTIVE_VERIFICATION_ROW_COST="${ADAPTIVE_VERIFICATION_ROW_COST:-0.035}"
+DSPARK_ADAPTIVE_ROW_COST="${DSPARK_ADAPTIVE_ROW_COST:-}"
+if [[ -z "${ADAPTIVE_VERIFICATION_ROW_COST:-}" && -n "${DSPARK_ADAPTIVE_ROW_COST}" ]]; then
+  ADAPTIVE_VERIFICATION_ROW_COST="${DSPARK_ADAPTIVE_ROW_COST}"
+fi
+ADAPTIVE_VERIFICATION_ROW_COST="${ADAPTIVE_VERIFICATION_ROW_COST:-0.08}"
+SPARK_DS41F_DSPARK_DEAD_ROWS_TAU="${SPARK_DS41F_DSPARK_DEAD_ROWS_TAU:-0.2}"
+SPARK_DS41F_UTILITY_DEAD_ROWS="${SPARK_DS41F_UTILITY_DEAD_ROWS:-1}"
+SPARK_DS41F_C1_ROW_COST_SCALE="${SPARK_DS41F_C1_ROW_COST_SCALE:-2.8}"
+SPARK_HEADLESS_INLINE_CORE="${SPARK_HEADLESS_INLINE_CORE:-1}"
 COPY_DRAFTS_MAX_DRAFTS="${COPY_DRAFTS_MAX_DRAFTS:-31}"
 
 # v0.3.0 GB10 (48 SMs, 24 MiB L2, E=384, topk=6) b12x P8 Gen-2 & Engine Accelerations
@@ -317,6 +329,7 @@ SPARK_TRELLISMX_MAC_OVERRIDE="${SPARK_TRELLISMX_MAC_OVERRIDE:-}"
 SPARK_TRELLISMX_MTP="${SPARK_TRELLISMX_MTP:-auto}"
 SPARK_TRELLISMX_OVERLAP_SHARED="${SPARK_TRELLISMX_OVERLAP_SHARED:-1}"
 SPARK_TRELLISMX_FUSED_SP_DEQUANT="${SPARK_TRELLISMX_FUSED_SP_DEQUANT:-1}"
+SPARK_TRELLISMX_ALIAS_SHARED_OUT="${SPARK_TRELLISMX_ALIAS_SHARED_OUT:-1}"
 SPARK_LM_HEAD_FP8="${SPARK_LM_HEAD_FP8:-auto}"
 SPARK_ENGRAM_SLRU="${SPARK_ENGRAM_SLRU:-1}"
 ENABLE_VISION="${ENABLE_VISION:-0}"
@@ -333,6 +346,10 @@ SPARK_CROSS_SESSION_COPY="${SPARK_CROSS_SESSION_COPY:-0}"
 SPARK_CROSS_SESSION_QHASH="${SPARK_CROSS_SESSION_QHASH:-1}"
 SPARK_CROSS_SESSION_NONGREEDY="${SPARK_CROSS_SESSION_NONGREEDY:-1}"
 SPARK_CROSS_SESSION_COPY_DIR="${SPARK_CROSS_SESSION_COPY_DIR:-}"
+SPARK_CROSS_SESSION_INDEX_PROMPTS="${SPARK_CROSS_SESSION_INDEX_PROMPTS:-1}"
+SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS="${SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS:-8192}"
+SPARK_CROSS_SESSION_MAX_ENTRIES="${SPARK_CROSS_SESSION_MAX_ENTRIES:-65536}"
+SPARK_RECALL_RELAY_URL="${SPARK_RECALL_RELAY_URL:-}"
 SPARK_EXPERT_BUDGET="${SPARK_EXPERT_BUDGET:-0}"
 SPARK_EXPERT_BUDGET_P="${SPARK_EXPERT_BUDGET_P:-0.95}"
 SPARK_EXPERT_BUDGET_KCAP="${SPARK_EXPERT_BUDGET_KCAP:-0}"
@@ -589,7 +606,7 @@ validate_config() {
     auto|mxfp8|scaled_mm|0|off|false) ;;
     *) error "SPARK_LM_HEAD_FP8 must be auto|mxfp8|scaled_mm|0 (got '${SPARK_LM_HEAD_FP8}')"; exit 1 ;;
   esac
-  for bool_var in SPARK_CROSS_SESSION_COPY SPARK_CROSS_SESSION_QHASH SPARK_CROSS_SESSION_NONGREEDY SPARK_EXPERT_BUDGET SPARK_EXPERT_BUDGET_AUTOSHED; do
+  for bool_var in SPARK_CROSS_SESSION_COPY SPARK_CROSS_SESSION_QHASH SPARK_CROSS_SESSION_NONGREEDY SPARK_CROSS_SESSION_INDEX_PROMPTS SPARK_EXPERT_BUDGET SPARK_EXPERT_BUDGET_AUTOSHED SPARK_HEADLESS_INLINE_CORE; do
     case "${!bool_var}" in
       0|1|true|false|on|off) ;;
       *) error "${bool_var} must be 0|1|true|false|on|off (got '${!bool_var}')"; exit 1 ;;
@@ -621,7 +638,12 @@ validate_config() {
     "${ROUTER_PORT}" \
     "${ROUTER_MAX_INFLIGHT_SKEW}" \
     "${DOCKER_LOG_MAX_FILE}" \
-    "${DOCKER_LOG_MAX_SIZE}" <<'PY'
+    "${DOCKER_LOG_MAX_SIZE}" \
+    "${SPARK_DS41F_DSPARK_DEAD_ROWS_TAU}" \
+    "${SPARK_DS41F_UTILITY_DEAD_ROWS}" \
+    "${SPARK_DS41F_C1_ROW_COST_SCALE}" \
+    "${SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS}" \
+    "${SPARK_CROSS_SESSION_MAX_ENTRIES}" <<'PY'
 import re
 import sys
 
@@ -649,6 +671,11 @@ router_port = int(sys.argv[21])
 router_skew = int(sys.argv[22])
 log_max_file = int(sys.argv[23])
 log_max_size = sys.argv[24].strip()
+dead_rows_tau = float(sys.argv[25])
+utility_dead_rows = sys.argv[26].strip()
+c1_row_cost_scale = sys.argv[27].strip()
+prompt_idx_max = int(sys.argv[28])
+cs_max_entries = int(sys.argv[29])
 
 assert 0.0 <= enc_pin <= 1.0, f"ENC_PIN_RATIO must be in [0.0, 1.0], got {enc_pin}"
 assert 1 <= qd <= 128, f"NVME_URING_QD must be in [1, 128], got {qd}"
@@ -670,6 +697,15 @@ assert 1 <= router_port <= 65535, f"ROUTER_PORT must be in [1, 65535], got {rout
 assert 1 <= router_skew <= 64, f"ROUTER_MAX_INFLIGHT_SKEW must be in [1, 64], got {router_skew}"
 assert 1 <= log_max_file <= 50, f"DOCKER_LOG_MAX_FILE must be in [1, 50], got {log_max_file}"
 assert re.fullmatch(r"\d+[kKmMgG]", log_max_size), f"DOCKER_LOG_MAX_SIZE must match e.g. 100m (got {log_max_size!r})"
+assert 0.0 <= dead_rows_tau <= 1.0, f"SPARK_DS41F_DSPARK_DEAD_ROWS_TAU must be in [0.0, 1.0], got {dead_rows_tau}"
+if utility_dead_rows and utility_dead_rows.lower() not in ("0", "1", "true", "false", "on", "off"):
+    udr_val = float(utility_dead_rows)
+    assert 0.0 <= udr_val <= 1.0, f"SPARK_DS41F_UTILITY_DEAD_ROWS must be bool or in [0.0, 1.0], got {utility_dead_rows!r}"
+if c1_row_cost_scale:
+    c1_val = float(c1_row_cost_scale)
+    assert 0.01 <= c1_val <= 10.0, f"SPARK_DS41F_C1_ROW_COST_SCALE must be in [0.01, 10.0], got {c1_val}"
+assert 64 <= prompt_idx_max <= 65536, f"SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS must be in [64, 65536], got {prompt_idx_max}"
+assert 1024 <= cs_max_entries <= 262144, f"SPARK_CROSS_SESSION_MAX_ENTRIES must be in [1024, 262144], got {cs_max_entries}"
 
 m = re.fullmatch(r"(\d+)([gGmM])", mem_limit)
 assert m, f"DOCKER_MEMORY_LIMIT must be a safe GB10 cap like 112g (got {mem_limit!r})"
@@ -699,7 +735,7 @@ PY
     warn "TRANSPORT_MODE=tcp-ring disables RoCE AllReduce (overriding VLLM_ENABLE_ROCE_ALLREDUCE=1 -> 0)"
   fi
 
-  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_ENGRAM_SLRU SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC; do
+  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_TRELLISMX_ALIAS_SHARED_OUT SPARK_ENGRAM_SLRU SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC; do
     local val="${!flag_name}"
     case "${val}" in
       0|1) ;;
@@ -1239,7 +1275,8 @@ build_common_docker_env_args() {
     -e "VLLM_DS41_HEAD_DTYPE=float32"
     -e "SPARK_DS41F_DSPARK_MAIN_PROJ_TP=1"
     -e "SPARK_DS41F_DSPARK_VOCAB_PARALLEL=1"
-    -e "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU=0.2"
+    -e "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU=${SPARK_DS41F_DSPARK_DEAD_ROWS_TAU}"
+    -e "SPARK_HEADLESS_INLINE_CORE=${SPARK_HEADLESS_INLINE_CORE}"
     -e "VLLM_LATE_ADMISSION_LAYER=30"
     -e "PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.6"
     -e "MALLOC_ARENA_MAX=2"
@@ -1255,10 +1292,14 @@ build_common_docker_env_args() {
     -e "SPARK_ENGRAM_SLRU_BUDGET_MIB=${SPARK_ENGRAM_SLRU_BUDGET_MIB}"
     -e "SPARK_TRELLISMX_OVERLAP_SHARED=${SPARK_TRELLISMX_OVERLAP_SHARED}"
     -e "SPARK_TRELLISMX_FUSED_SP_DEQUANT=${SPARK_TRELLISMX_FUSED_SP_DEQUANT}"
+    -e "SPARK_TRELLISMX_ALIAS_SHARED_OUT=${SPARK_TRELLISMX_ALIAS_SHARED_OUT}"
     -e "SPARK_DSPARK_CHAINED=${SPARK_DSPARK_CHAINED}"
     -e "SPARK_CROSS_SESSION_COPY=${SPARK_CROSS_SESSION_COPY}"
     -e "SPARK_CROSS_SESSION_QHASH=${SPARK_CROSS_SESSION_QHASH}"
     -e "SPARK_CROSS_SESSION_NONGREEDY=${SPARK_CROSS_SESSION_NONGREEDY}"
+    -e "SPARK_CROSS_SESSION_INDEX_PROMPTS=${SPARK_CROSS_SESSION_INDEX_PROMPTS}"
+    -e "SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS=${SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS}"
+    -e "SPARK_CROSS_SESSION_MAX_ENTRIES=${SPARK_CROSS_SESSION_MAX_ENTRIES}"
     -e "SPARK_EXPERT_BUDGET=${SPARK_EXPERT_BUDGET}"
     -e "SPARK_EXPERT_BUDGET_P=${SPARK_EXPERT_BUDGET_P}"
     -e "SPARK_EXPERT_BUDGET_KCAP=${SPARK_EXPERT_BUDGET_KCAP}"
@@ -1323,6 +1364,18 @@ build_common_docker_env_args() {
   fi
   if [[ -n "${SPARK_STATUS_API_KEY}" ]]; then
     COMMON_DOCKER_ENV+=(-e "SPARK_STATUS_API_KEY=${SPARK_STATUS_API_KEY}")
+  fi
+  if [[ -n "${SPARK_DS41F_UTILITY_DEAD_ROWS}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_DS41F_UTILITY_DEAD_ROWS=${SPARK_DS41F_UTILITY_DEAD_ROWS}")
+  fi
+  if [[ -n "${SPARK_DS41F_C1_ROW_COST_SCALE}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_DS41F_C1_ROW_COST_SCALE=${SPARK_DS41F_C1_ROW_COST_SCALE}")
+  fi
+  if [[ -n "${DSPARK_ADAPTIVE_ROW_COST}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "DSPARK_ADAPTIVE_ROW_COST=${DSPARK_ADAPTIVE_ROW_COST}")
+  fi
+  if [[ -n "${SPARK_RECALL_RELAY_URL}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_RECALL_RELAY_URL=${SPARK_RECALL_RELAY_URL}")
   fi
 }
 
@@ -1890,6 +1943,12 @@ launch() {
       if [[ -n "${SPARK_STATUS_API_KEY}" ]]; then
         offnode_kv_shared_flags="${offnode_kv_shared_flags} -e 'SPARK_STATUS_API_KEY=<set-your-key>'"
       fi
+      if [[ -n "${SPARK_CROSS_SESSION_COPY_DIR}" ]]; then
+        offnode_kv_shared_flags="${offnode_kv_shared_flags} -v ${SPARK_CROSS_SESSION_COPY_DIR}:/var/cache/deepseek-copy -e SPARK_CROSS_SESSION_COPY_DIR=/var/cache/deepseek-copy"
+      fi
+      if [[ -n "${SPARK_RECALL_RELAY_URL}" ]]; then
+        offnode_kv_shared_flags="${offnode_kv_shared_flags} -e SPARK_RECALL_RELAY_URL=${SPARK_RECALL_RELAY_URL}"
+      fi
       info "[DRY_RUN] Off-node CPU APIServer (run on 3rd host — --memory ${APISERVER_MEMORY_LIMIT}, 0 MiB GPU, frees +1.57 GiB UMA on head):"
       info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
     fi
@@ -1984,6 +2043,12 @@ wait_ready() {
         fi
         if [[ -n "${SPARK_STATUS_API_KEY}" ]]; then
           offnode_kv_shared_flags="${offnode_kv_shared_flags} -e 'SPARK_STATUS_API_KEY=<set-your-key>'"
+        fi
+        if [[ -n "${SPARK_CROSS_SESSION_COPY_DIR}" ]]; then
+          offnode_kv_shared_flags="${offnode_kv_shared_flags} -v ${SPARK_CROSS_SESSION_COPY_DIR}:/var/cache/deepseek-copy -e SPARK_CROSS_SESSION_COPY_DIR=/var/cache/deepseek-copy"
+        fi
+        if [[ -n "${SPARK_RECALL_RELAY_URL}" ]]; then
+          offnode_kv_shared_flags="${offnode_kv_shared_flags} -e SPARK_RECALL_RELAY_URL=${SPARK_RECALL_RELAY_URL}"
         fi
         info "Launch off-node CPU APIServer on your 3rd host (--memory ${APISERVER_MEMORY_LIMIT}, 0 MiB GPU, frees +1.57 GiB UMA on head):"
         info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
@@ -2335,6 +2400,41 @@ cmd_autoshed() {
     ${extra[@]+"${extra[@]}"}
 }
 
+cmd_seed_recall() {
+  local extra=("$@")
+  local default_args=()
+  local has_url=0 has_persist=0 has_ssh=0
+  local arg
+  for arg in ${extra[@]+"${extra[@]}"}; do
+    case "${arg}" in
+      --url|--url=*) has_url=1 ;;
+      --persist-dir|--persist-dir=*) has_persist=1 ;;
+      --ssh-target|--ssh-target=*) has_ssh=1 ;;
+    esac
+  done
+  if [[ "${has_persist}" == "0" && "${has_ssh}" == "0" && "${has_url}" == "0" ]]; then
+    if [[ -n "${SPARK_CROSS_SESSION_COPY_DIR}" ]]; then
+      default_args+=(--persist-dir "${SPARK_CROSS_SESSION_COPY_DIR}")
+    else
+      default_args+=(--url "http://127.0.0.1:${PORT}")
+    fi
+  fi
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    info "[DRY_RUN] python3 ${SCRIPT_DIR}/scripts/seed_recall.py ${default_args[*]+"${default_args[*]}"} ${extra[*]+"${extra[*]}"}"
+    return 0
+  fi
+  local auth_args=()
+  if [[ -n "${SPARK_STATUS_API_KEY}" ]]; then
+    auth_args=(--api-key "${SPARK_STATUS_API_KEY}")
+  elif [[ -n "${EFFECTIVE_API_KEY}" ]]; then
+    auth_args=(--api-key "${EFFECTIVE_API_KEY}")
+  fi
+  exec python3 "${SCRIPT_DIR}/scripts/seed_recall.py" \
+    ${default_args[@]+"${default_args[@]}"} \
+    ${auth_args[@]+"${auth_args[@]}"} \
+    ${extra[@]+"${extra[@]}"}
+}
+
 # ---- CLI dispatch -----------------------------------------------------------
 ACTION="${1:-serve}"
 case "${ACTION}" in
@@ -2342,10 +2442,10 @@ case "${ACTION}" in
     sed -n '2,${/^#/!{/^$/!q;};p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
-  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed) ;;
+  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed|seed-recall) ;;
   *)
     error "unknown command: ${ACTION}"
-    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed|--help]" >&2
+    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed|seed-recall|--help]" >&2
     exit 1
     ;;
 esac
@@ -2353,22 +2453,23 @@ esac
 derive_effective_api_key
 
 case "${ACTION}" in
-  doctor)    preflight doctor ;;
-  download)  cmd_download ;;
-  quantize)  shift; cmd_quantize "$@" ;;
-  pack)      cmd_pack ;;
-  serve)     cmd_serve ;;
-  stop)      cmd_stop ;;
-  status)    cmd_status ;;
-  logs)      cmd_logs "${2:-head}" "${3:-120}" ;;
-  smoke)     cmd_smoke ;;
-  bench)     shift; cmd_bench "$@" ;;
-  eval)      shift; cmd_eval "$@" ;;
-  realworld) shift; cmd_realworld "$@" ;;
-  probe)     shift; cmd_probe "$@" ;;
-  attach)    shift; cmd_attach "$@" ;;
-  breakdown) shift; cmd_breakdown "$@" ;;
-  tune)      shift; cmd_tune "$@" ;;
-  router)    shift; cmd_router "$@" ;;
-  autoshed)  shift; cmd_autoshed "$@" ;;
+  doctor)      preflight doctor ;;
+  download)    cmd_download ;;
+  quantize)    shift; cmd_quantize "$@" ;;
+  pack)        cmd_pack ;;
+  serve)       cmd_serve ;;
+  stop)        cmd_stop ;;
+  status)      cmd_status ;;
+  logs)        cmd_logs "${2:-head}" "${3:-120}" ;;
+  smoke)       cmd_smoke ;;
+  bench)       shift; cmd_bench "$@" ;;
+  eval)        shift; cmd_eval "$@" ;;
+  realworld)   shift; cmd_realworld "$@" ;;
+  probe)       shift; cmd_probe "$@" ;;
+  attach)      shift; cmd_attach "$@" ;;
+  breakdown)   shift; cmd_breakdown "$@" ;;
+  tune)        shift; cmd_tune "$@" ;;
+  router)      shift; cmd_router "$@" ;;
+  autoshed)    shift; cmd_autoshed "$@" ;;
+  seed-recall) shift; cmd_seed_recall "$@" ;;
 esac

@@ -59,6 +59,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import threading
 import time
@@ -134,6 +135,9 @@ class CrossSessionCopyConfig:
     anchor_check_len: int = 4
     replica_id: str = ""
     peer_sync_interval_s: float = 2.0
+    index_prompts: bool = True
+    index_prompt_max_tokens: int = 8192
+    index_prompt_dedup_entries: int = 1024
 
     @property
     def window_width(self) -> int:
@@ -144,6 +148,13 @@ class CrossSessionCopyConfig:
     def from_env(cls) -> "CrossSessionCopyConfig":
         persist = os.environ.get("SPARK_CROSS_SESSION_COPY_DIR", "").strip()
         replica_id = _sanitize_replica_id(os.environ.get("SPARK_REPLICA_ID", ""))
+        raw_max_entries = os.environ.get("SPARK_CROSS_SESSION_MAX_ENTRIES", "").strip()
+        if raw_max_entries:
+            max_entries = max(1024, min(262_144, int(raw_max_entries)))
+        else:
+            max_entries = max(
+                1024, min(524_288, _env_int("SPARK_CROSS_SESSION_COPY_ENTRIES", 65_536))
+            )
         return cls(
             enabled=_env_bool("SPARK_CROSS_SESSION_COPY", False),
             nongreedy=_env_bool("SPARK_CROSS_SESSION_NONGREEDY", True),
@@ -159,9 +170,7 @@ class CrossSessionCopyConfig:
             ),
             persist_dir=persist,
             ngram_size=max(4, min(16, _env_int("SPARK_CROSS_SESSION_COPY_NGRAM", 8))),
-            max_entries=max(
-                1024, min(524_288, _env_int("SPARK_CROSS_SESSION_COPY_ENTRIES", 65_536))
-            ),
+            max_entries=max_entries,
             min_continuation=max(
                 4, min(16, _env_int("SPARK_CROSS_SESSION_COPY_MIN_CONT", 6))
             ),
@@ -184,6 +193,18 @@ class CrossSessionCopyConfig:
             replica_id=replica_id,
             peer_sync_interval_s=max(
                 0.1, min(60.0, _env_float("SPARK_CROSS_SESSION_SYNC_INTERVAL_S", 2.0))
+            ),
+            index_prompts=_env_bool("SPARK_CROSS_SESSION_INDEX_PROMPTS", True),
+            index_prompt_max_tokens=max(
+                64,
+                min(
+                    65_536,
+                    _env_int("SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS", 8192),
+                ),
+            ),
+            index_prompt_dedup_entries=max(
+                16,
+                min(16_384, _env_int("SPARK_CROSS_SESSION_INDEX_PROMPT_DEDUP", 1024)),
             ),
         )
 
@@ -212,6 +233,11 @@ class CrossSessionCopyStats:
     peer_sync_scans: int = 0
     peer_qhash_merged: int = 0
     peer_ngrams_merged: int = 0
+    prompt_sequences_indexed: int = 0
+    prompt_ngrams_indexed: int = 0
+    prompt_dedup_skips: int = 0
+    seed_namespaces_loaded: int = 0
+    seed_entries_evicted: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -237,6 +263,11 @@ class CrossSessionCopyStats:
             "peer_sync_scans": self.peer_sync_scans,
             "peer_qhash_merged": self.peer_qhash_merged,
             "peer_ngrams_merged": self.peer_ngrams_merged,
+            "prompt_sequences_indexed": self.prompt_sequences_indexed,
+            "prompt_ngrams_indexed": self.prompt_ngrams_indexed,
+            "prompt_dedup_skips": self.prompt_dedup_skips,
+            "seed_namespaces_loaded": self.seed_namespaces_loaded,
+            "seed_entries_evicted": self.seed_entries_evicted,
         }
 
 
@@ -368,16 +399,19 @@ class QHashStore:
         self._lock = threading.Lock()
         # key -> (anchor_token, continuation_tuple, updated_ts)
         self._store: OrderedDict[str, tuple[int, tuple[int, ...], float]] = OrderedDict()
+        self._non_seed_keys: set[str] = set()
+        self._seed_keys: dict[str, set[str]] = {}
         self._dirty_writes = 0
         self._last_peer_scan_mono = 0.0
         self._peer_file_sig: dict[str, tuple[int, int]] = {}
         if self.persist_path is not None:
             self.load_from_disk()
-            # Also inherit legacy root file + existing peer replicas on startup
-            if self.replica_id and self.persist_root is not None:
-                legacy = self.persist_root / "qhash_lru_v1.json"
-                if legacy.is_file():
-                    self.load_from_disk(legacy)
+            # Also inherit legacy root file + existing peer replicas/seeds on startup
+            if self.persist_root is not None:
+                if self.replica_id:
+                    legacy = self.persist_root / "qhash_lru_v1.json"
+                    if legacy.is_file():
+                        self.load_from_disk(legacy)
                 self.sync_from_peers(force=True)
 
     def __len__(self) -> int:
@@ -387,6 +421,9 @@ class QHashStore:
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+            self._non_seed_keys.clear()
+            self._seed_keys.clear()
+            self._peer_file_sig.clear()
 
     def record_completion(
         self,
@@ -413,8 +450,10 @@ class QHashStore:
                 scoped = f"{level}:{key}"
                 self._store[scoped] = (anchor, cont, now_ts)
                 self._store.move_to_end(scoped)
+                self._non_seed_keys.add(scoped)
                 while len(self._store) > self.max_entries:
-                    self._store.popitem(last=False)
+                    ev_k, _ = self._store.popitem(last=False)
+                    self._non_seed_keys.discard(ev_k)
             self._dirty_writes += 1
             should_save = self.persist_path is not None and (
                 persist_now
@@ -453,6 +492,7 @@ class QHashStore:
             entries = [
                 {"k": k, "a": anchor, "c": list(cont), "t": round(ts, 3)}
                 for k, (anchor, cont, ts) in self._store.items()
+                if k in self._non_seed_keys
             ]
         tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
@@ -480,7 +520,13 @@ class QHashStore:
             return False
 
     def load_from_disk(
-        self, path: Path | None = None, *, collect_continuations: list[tuple[int, ...]] | None = None
+        self,
+        path: Path | None = None,
+        *,
+        collect_continuations: list[tuple[int, ...]] | None = None,
+        is_seed: bool = False,
+        force_update: bool = False,
+        collect_keys: set[str] | None = None,
     ) -> int:
         target = path or self.persist_path
         if target is None or not target.is_file():
@@ -507,31 +553,84 @@ class QHashStore:
                     ts = float(ts_raw)
                 except (TypeError, ValueError):
                     ts = 0.0
+                try:
+                    anchor_int = int(a)
+                    cont_tuple = tuple(
+                        int(x)
+                        for x in c[: self.max_output_tokens]
+                        if not isinstance(x, bool) and int(x) >= 0
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(a, bool) or len(cont_tuple) < self.min_continuation:
+                    continue
+                if collect_keys is not None:
+                    collect_keys.add(k)
                 existing = self._store.get(k)
-                if existing is not None and existing[2] >= ts and ts > 0.0:
-                    continue
-                cont_tuple = tuple(int(x) for x in c[: self.max_output_tokens] if int(x) >= 0)
-                if len(cont_tuple) < self.min_continuation:
-                    continue
-                self._store[k] = (int(a), cont_tuple, ts)
+                if is_seed:
+                    # Never clobber a live replica completion with a static seed entry
+                    if k in self._non_seed_keys:
+                        if collect_continuations is not None:
+                            collect_continuations.append(cont_tuple)
+                        continue
+                    if not force_update and existing is not None and existing[2] >= ts and ts > 0.0:
+                        continue
+                else:
+                    if existing is not None and k in self._non_seed_keys and existing[2] >= ts and ts > 0.0:
+                        continue
+                    self._non_seed_keys.add(k)
+                self._store[k] = (anchor_int, cont_tuple, ts)
                 self._store.move_to_end(k)
                 while len(self._store) > self.max_entries:
-                    self._store.popitem(last=False)
+                    ev_k, _ = self._store.popitem(last=False)
+                    self._non_seed_keys.discard(ev_k)
                 loaded += 1
                 if collect_continuations is not None:
                     collect_continuations.append(cont_tuple)
         return loaded
+
+    def _evict_seed_keys_locked(self, seed_name: str, keep_keys: set[str]) -> int:
+        old_keys = self._seed_keys.get(seed_name)
+        if not old_keys:
+            if keep_keys:
+                self._seed_keys[seed_name] = keep_keys
+            else:
+                self._seed_keys.pop(seed_name, None)
+            return 0
+        removed = old_keys - keep_keys
+        evicted = 0
+        if removed:
+            for k in removed:
+                if k in self._non_seed_keys:
+                    continue
+                if any(
+                    other_name != seed_name and k in other_keys
+                    for other_name, other_keys in self._seed_keys.items()
+                ):
+                    continue
+                if self._store.pop(k, None) is not None:
+                    evicted += 1
+        if keep_keys:
+            self._seed_keys[seed_name] = keep_keys
+        else:
+            self._seed_keys.pop(seed_name, None)
+        return evicted
 
     def sync_from_peers(
         self,
         *,
         force: bool = False,
         collect_continuations: list[tuple[int, ...]] | None = None,
+        collect_seed_continuations: dict[str, list[tuple[int, ...]]] | None = None,
+        evicted_out: list[int] | None = None,
     ) -> tuple[bool, int]:
         """Scan ``<persist_dir>/replicas/*/qhash_lru_v1.json`` without locking peers.
 
         Returns ``(did_scan, merged_qhash_entries)``.  Uses ``(mtime_ns, size)``
         caching so unchanged peer snapshots cost only a single ``stat()``.
+        Seed snapshots under ``replicas/seed-<ns>/`` are tracked per namespace
+        so updates replace stale entries and deletions evict seed-only keys
+        without removing live completions or other seeds.
         """
         if self.persist_root is None:
             return False, 0
@@ -540,30 +639,71 @@ class QHashStore:
             return False, 0
         self._last_peer_scan_mono = now_m
         replicas_dir = self.persist_root / "replicas"
-        if not replicas_dir.is_dir():
-            return True, 0
         merged = 0
-        try:
-            peer_dirs = sorted(replicas_dir.iterdir())
-        except OSError:
-            return True, 0
-        for pdir in peer_dirs:
-            if not pdir.is_dir():
-                continue
-            if self.replica_id and pdir.name == self.replica_id:
-                continue
-            qfile = pdir / "qhash_lru_v1.json"
+        evicted_total = 0
+        seen_files: set[str] = set()
+        seen_seed_dirs: set[str] = set()
+        if replicas_dir.is_dir():
             try:
-                st = qfile.stat()
+                peer_dirs = sorted(replicas_dir.iterdir())
             except OSError:
-                continue
-            sig = (int(st.st_mtime_ns), int(st.st_size))
-            key_s = str(qfile)
-            if not force and self._peer_file_sig.get(key_s) == sig:
-                continue
-            added = self.load_from_disk(qfile, collect_continuations=collect_continuations)
-            self._peer_file_sig[key_s] = sig
-            merged += added
+                return True, 0
+            for pdir in peer_dirs:
+                if not pdir.is_dir():
+                    continue
+                is_seed = pdir.name.startswith(SEED_DIR_PREFIX)
+                if not is_seed and self.replica_id and pdir.name == self.replica_id:
+                    continue
+                qfile = pdir / "qhash_lru_v1.json"
+                try:
+                    st = qfile.stat()
+                except OSError:
+                    continue
+                sig = (int(st.st_mtime_ns), int(st.st_size))
+                key_s = str(qfile)
+                seen_files.add(key_s)
+                if is_seed:
+                    seen_seed_dirs.add(pdir.name)
+                if not force and self._peer_file_sig.get(key_s) == sig:
+                    continue
+                if is_seed:
+                    new_keys: set[str] = set()
+                    seed_conts: list[tuple[int, ...]] = []
+                    added = self.load_from_disk(
+                        qfile,
+                        collect_continuations=seed_conts,
+                        is_seed=True,
+                        force_update=True,
+                        collect_keys=new_keys,
+                    )
+                    with self._lock:
+                        evicted_total += self._evict_seed_keys_locked(pdir.name, new_keys)
+                    if collect_seed_continuations is not None:
+                        collect_seed_continuations[pdir.name] = seed_conts
+                else:
+                    added = self.load_from_disk(
+                        qfile,
+                        collect_continuations=collect_continuations,
+                        is_seed=False,
+                    )
+                self._peer_file_sig[key_s] = sig
+                merged += added
+
+        # Clean up removed peer/seed snapshot files and evict deleted seed-only keys
+        for stale_f in list(self._peer_file_sig):
+            if stale_f not in seen_files:
+                del self._peer_file_sig[stale_f]
+        stale_seeds: list[str] = []
+        with self._lock:
+            for seed_name in list(self._seed_keys):
+                if seed_name not in seen_seed_dirs:
+                    evicted_total += self._evict_seed_keys_locked(seed_name, set())
+                    stale_seeds.append(seed_name)
+        if collect_seed_continuations is not None:
+            for seed_name in stale_seeds:
+                collect_seed_continuations[seed_name] = []
+        if evicted_out is not None:
+            evicted_out.append(evicted_total)
         return True, merged
 
 
@@ -579,6 +719,10 @@ class CrossSessionCopyBank:
         self.config = config or CrossSessionCopyConfig.from_env()
         self._lock = threading.Lock()
         self._bank: OrderedDict[tuple[int, ...], tuple[int, ...]] = OrderedDict()
+        self._non_seed_ngram_keys: set[tuple[int, ...]] = set()
+        self._seed_ngram_keys: dict[str, set[tuple[int, ...]]] = {}
+        self._peer_ng_sig: dict[str, tuple[int, int]] = {}
+        self._indexed_prompt_hashes: OrderedDict[str, None] = OrderedDict()
         self.stats = CrossSessionCopyStats(replica_id=self.config.replica_id)
         self.qhash = QHashStore(
             max_entries=self.config.qhash_max_entries,
@@ -589,26 +733,108 @@ class CrossSessionCopyBank:
             peer_sync_interval_s=self.config.peer_sync_interval_s,
         )
         self.stats.qhash_resident_entries = len(self.qhash)
-        # Seed rolling n-gram bank from any peer continuations loaded on startup
-        if self.config.persist_dir and self.config.replica_id:
+        # Seed rolling n-gram bank from any peer/seed snapshots on startup
+        if self.config.persist_dir:
             self.sync_from_peers(force=True)
 
+    def _evict_seed_ngrams_locked(
+        self, source_id: str, keep_keys: set[tuple[int, ...]]
+    ) -> int:
+        old_keys = self._seed_ngram_keys.get(source_id)
+        if not old_keys:
+            if keep_keys:
+                self._seed_ngram_keys[source_id] = keep_keys
+            else:
+                self._seed_ngram_keys.pop(source_id, None)
+            return 0
+        removed = old_keys - keep_keys
+        evicted = 0
+        if removed:
+            for kt in removed:
+                if kt in self._non_seed_ngram_keys:
+                    continue
+                if any(
+                    other_src != source_id and kt in other_keys
+                    for other_src, other_keys in self._seed_ngram_keys.items()
+                ):
+                    continue
+                if self._bank.pop(kt, None) is not None:
+                    evicted += 1
+        if keep_keys:
+            self._seed_ngram_keys[source_id] = keep_keys
+        else:
+            self._seed_ngram_keys.pop(source_id, None)
+        return evicted
+
+    def _replace_seed_ngrams(
+        self,
+        source_id: str,
+        entries: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
+    ) -> int:
+        new_keys: set[tuple[int, ...]] = set()
+        added = 0
+        with self._lock:
+            for kt, vt in entries:
+                new_keys.add(kt)
+                if kt in self._non_seed_ngram_keys:
+                    continue
+                prev = self._bank.get(kt)
+                if prev != vt:
+                    self._bank[kt] = vt
+                    self._bank.move_to_end(kt)
+                    added += 1
+                    while len(self._bank) > self.config.max_entries:
+                        ev_k, _ = self._bank.popitem(last=False)
+                        self._non_seed_ngram_keys.discard(ev_k)
+            evicted = self._evict_seed_ngrams_locked(source_id, new_keys)
+            self.stats.seed_entries_evicted += evicted
+            self.stats.resident_entries = len(self._bank)
+        return added
+
+    def _extract_ngram_pairs(
+        self, token_ids: Sequence[int], *, stride: int = 1
+    ) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+        n = self.config.ngram_size
+        min_c = self.config.min_continuation
+        max_c = self.config.max_drafts
+        seq_len = len(token_ids)
+        if seq_len < n + min_c:
+            return []
+        toks = [int(t) for t in token_ids]
+        step = max(1, int(stride))
+        out: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+        for start in range(0, seq_len - n - min_c + 1, step):
+            key = tuple(toks[start : start + n])
+            if any(t < 0 for t in key):
+                continue
+            cont = tuple(toks[start + n : min(seq_len, start + n + max_c)])
+            if len(cont) < min_c or any(t < 0 for t in cont):
+                continue
+            out.append((key, cont))
+        return out
+
     def sync_from_peers(self, *, force: bool = False) -> int:
-        """Pull new peer replica ``qhash`` + continuation n-grams from shared storage."""
+        """Pull new peer replica & ``seed-<ns>`` ``qhash`` + continuation n-grams."""
         if not self.config.persist_dir:
             return 0
         peer_conts: list[tuple[int, ...]] = []
+        seed_conts_map: dict[str, list[tuple[int, ...]]] = {}
+        q_evicted: list[int] = []
         did_scan, merged_q = self.qhash.sync_from_peers(
-            force=force, collect_continuations=peer_conts
+            force=force,
+            collect_continuations=peer_conts,
+            collect_seed_continuations=seed_conts_map,
+            evicted_out=q_evicted,
         )
         if not did_scan:
             return 0
         self.stats.peer_sync_scans += 1
         if merged_q > 0:
             self.stats.peer_qhash_merged += merged_q
-            self.stats.qhash_resident_entries = len(self.qhash)
-        # Deduplicate continuations before ingesting into the rolling n-gram bank
-        # (a single completion writes up to 4 qhash levels sharing the same continuation).
+        if q_evicted:
+            self.stats.seed_entries_evicted += sum(q_evicted)
+        self.stats.qhash_resident_entries = len(self.qhash)
+        # Deduplicate live peer continuations before ingesting into the rolling bank
         seen_c: set[tuple[int, ...]] = set()
         ng_added = 0
         for cont in peer_conts:
@@ -616,10 +842,23 @@ class CrossSessionCopyBank:
                 continue
             seen_c.add(cont)
             ng_added += self.ingest_tokens(cont, stride=1)
-        # Also merge peer standalone n-gram snapshots if present
+        # Track seed qhash-derived n-grams per seed namespace so removal evicts cleanly
+        for seed_name, conts in seed_conts_map.items():
+            seen_sc: set[tuple[int, ...]] = set()
+            pairs: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+            for cont in conts:
+                if cont in seen_sc:
+                    continue
+                seen_sc.add(cont)
+                pairs.extend(self._extract_ngram_pairs(cont, stride=1))
+            ng_added += self._replace_seed_ngrams(f"{seed_name}:qhash", pairs)
+        # Also merge peer & seed standalone n-gram snapshots (handling updates/deletions)
         ng_added += self._load_peer_ngrams(force=force)
         if ng_added > 0:
             self.stats.peer_ngrams_merged += ng_added
+        with self._lock:
+            ng_seeds = {src.split(":", 1)[0] for src in self._seed_ngram_keys}
+        self.stats.seed_namespaces_loaded = len(ng_seeds | set(self.qhash._seed_keys))
         return merged_q + ng_added
 
     def save_ngrams_to_disk(self, *, max_snapshot_entries: int = 2048) -> bool:
@@ -633,7 +872,10 @@ class CrossSessionCopyBank:
             else (root / "ngrams_v1.json")
         )
         with self._lock:
-            items = list(self._bank.items())[-max(1, int(max_snapshot_entries)) :]
+            live_items = [
+                (k, v) for k, v in self._bank.items() if k in self._non_seed_ngram_keys
+            ]
+            items = live_items[-max(1, int(max_snapshot_entries)) :]
             rows = [[list(k), list(v)] for k, v in items]
         tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
@@ -664,39 +906,46 @@ class CrossSessionCopyBank:
         if not self.config.persist_dir:
             return 0
         replicas_dir = Path(self.config.persist_dir) / "replicas"
-        if not replicas_dir.is_dir():
-            return 0
-        if not hasattr(self, "_peer_ng_sig"):
-            self._peer_ng_sig: dict[str, tuple[int, int]] = {}
         added = 0
-        try:
-            peer_dirs = sorted(replicas_dir.iterdir())
-        except OSError:
-            return 0
-        for pdir in peer_dirs:
-            if not pdir.is_dir():
-                continue
-            if self.config.replica_id and pdir.name == self.config.replica_id:
-                continue
-            nfile = pdir / "ngrams_v1.json"
+        seen_files: set[str] = set()
+        seen_seed_sources: set[str] = set()
+        if replicas_dir.is_dir():
             try:
-                st = nfile.stat()
+                peer_dirs = sorted(replicas_dir.iterdir())
             except OSError:
-                continue
-            sig = (int(st.st_mtime_ns), int(st.st_size))
-            key_s = str(nfile)
-            if not force and self._peer_ng_sig.get(key_s) == sig:
-                continue
-            try:
-                raw = json.loads(nfile.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(raw, dict) or int(raw.get("ngram_size", 0)) != self.config.ngram_size:
-                self._peer_ng_sig[key_s] = sig
-                continue
-            entries = raw.get("entries")
-            if isinstance(entries, list):
-                with self._lock:
+                return 0
+            for pdir in peer_dirs:
+                if not pdir.is_dir():
+                    continue
+                is_seed = pdir.name.startswith(SEED_DIR_PREFIX)
+                if not is_seed and self.config.replica_id and pdir.name == self.config.replica_id:
+                    continue
+                nfile = pdir / "ngrams_v1.json"
+                try:
+                    st = nfile.stat()
+                except OSError:
+                    continue
+                sig = (int(st.st_mtime_ns), int(st.st_size))
+                key_s = str(nfile)
+                seen_files.add(key_s)
+                source_id = f"{pdir.name}:ngrams"
+                if is_seed:
+                    seen_seed_sources.add(source_id)
+                if not force and self._peer_ng_sig.get(key_s) == sig:
+                    continue
+                try:
+                    raw = json.loads(nfile.read_text(encoding="utf-8"))
+                    file_ngram_size = int(raw.get("ngram_size", 0)) if isinstance(raw, dict) else 0
+                except (OSError, ValueError, TypeError):
+                    continue
+                if not isinstance(raw, dict) or file_ngram_size != self.config.ngram_size:
+                    if is_seed:
+                        added += self._replace_seed_ngrams(source_id, ())
+                    self._peer_ng_sig[key_s] = sig
+                    continue
+                entries = raw.get("entries")
+                parsed_pairs: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+                if isinstance(entries, list):
                     for pair in entries:
                         if not isinstance(pair, list) or len(pair) != 2:
                             continue
@@ -705,22 +954,54 @@ class CrossSessionCopyBank:
                             continue
                         if len(k_raw) != self.config.ngram_size or len(v_raw) < self.config.min_continuation:
                             continue
-                        kt = tuple(int(x) for x in k_raw)
-                        vt = tuple(int(x) for x in v_raw[: self.config.max_drafts])
-                        if kt not in self._bank:
-                            self._bank[kt] = vt
-                            self._bank.move_to_end(kt)
-                            added += 1
-                            while len(self._bank) > self.config.max_entries:
-                                self._bank.popitem(last=False)
-                    self.stats.resident_entries = len(self._bank)
-            self._peer_ng_sig[key_s] = sig
+                        if any(isinstance(x, bool) for x in k_raw) or any(
+                            isinstance(x, bool) for x in v_raw[: self.config.max_drafts]
+                        ):
+                            continue
+                        try:
+                            kt = tuple(int(x) for x in k_raw)
+                            vt = tuple(int(x) for x in v_raw[: self.config.max_drafts])
+                        except (TypeError, ValueError):
+                            continue
+                        if any(t < 0 for t in kt) or any(t < 0 for t in vt):
+                            continue
+                        parsed_pairs.append((kt, vt))
+                if is_seed:
+                    added += self._replace_seed_ngrams(source_id, parsed_pairs)
+                elif parsed_pairs:
+                    with self._lock:
+                        for kt, vt in parsed_pairs:
+                            if kt not in self._bank or kt not in self._non_seed_ngram_keys:
+                                self._bank[kt] = vt
+                                self._bank.move_to_end(kt)
+                                self._non_seed_ngram_keys.add(kt)
+                                added += 1
+                                while len(self._bank) > self.config.max_entries:
+                                    ev_k, _ = self._bank.popitem(last=False)
+                                    self._non_seed_ngram_keys.discard(ev_k)
+                        self.stats.resident_entries = len(self._bank)
+                self._peer_ng_sig[key_s] = sig
+
+        for stale_f in list(self._peer_ng_sig):
+            if stale_f not in seen_files:
+                del self._peer_ng_sig[stale_f]
+        with self._lock:
+            for src in list(self._seed_ngram_keys):
+                if src.endswith(":ngrams") and src not in seen_seed_sources:
+                    evicted = self._evict_seed_ngrams_locked(src, set())
+                    self.stats.seed_entries_evicted += evicted
+            self.stats.resident_entries = len(self._bank)
         return added
 
     def clear(self) -> None:
         with self._lock:
             self._bank.clear()
+            self._non_seed_ngram_keys.clear()
+            self._seed_ngram_keys.clear()
+            self._peer_ng_sig.clear()
+            self._indexed_prompt_hashes.clear()
             self.stats.resident_entries = 0
+            self.stats.seed_namespaces_loaded = 0
         self.qhash.clear()
         self.stats.qhash_resident_entries = 0
 
@@ -747,12 +1028,52 @@ class CrossSessionCopyBank:
                     continue
                 self._bank[key] = cont
                 self._bank.move_to_end(key)
+                self._non_seed_ngram_keys.add(key)
                 added += 1
                 while len(self._bank) > self.config.max_entries:
-                    self._bank.popitem(last=False)
+                    ev_k, _ = self._bank.popitem(last=False)
+                    self._non_seed_ngram_keys.discard(ev_k)
             self.stats.ingested_sequences += 1
             self.stats.ingested_ngrams += added
             self.stats.resident_entries = len(self._bank)
+        return added
+
+    def ingest_prompt_dedup(
+        self,
+        prompt_tokens: Sequence[int],
+        *,
+        max_tokens: int | None = None,
+        stride: int | None = None,
+    ) -> int:
+        """Bounded prompt-side n-gram indexing with lightweight dedup LRU (CPU-only)."""
+        n = self.config.ngram_size
+        min_c = self.config.min_continuation
+        cap = (
+            self.config.index_prompt_max_tokens
+            if max_tokens is None
+            else max(n + min_c, int(max_tokens))
+        )
+        toks = [int(t) for t in prompt_tokens[:cap] if int(t) >= 0]
+        if len(toks) < n + min_c:
+            return 0
+        try:
+            raw_bytes = struct.pack(f"<{len(toks)}q", *toks)
+        except struct.error:
+            raw_bytes = ",".join(str(t) for t in toks).encode("ascii")
+        digest = hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
+        with self._lock:
+            if digest in self._indexed_prompt_hashes:
+                self._indexed_prompt_hashes.move_to_end(digest)
+                self.stats.prompt_dedup_skips += 1
+                return 0
+            self._indexed_prompt_hashes[digest] = None
+            while len(self._indexed_prompt_hashes) > self.config.index_prompt_dedup_entries:
+                self._indexed_prompt_hashes.popitem(last=False)
+        eff_stride = (1 if len(toks) <= 4096 else 4) if stride is None else max(1, int(stride))
+        added = self.ingest_tokens(toks, stride=eff_stride)
+        with self._lock:
+            self.stats.prompt_sequences_indexed += 1
+            self.stats.prompt_ngrams_indexed += added
         return added
 
     def lookup_suffix(
@@ -794,7 +1115,7 @@ class CrossSessionCopyBank:
         even when the GPU advances ``o`` tokens while a snapshot is in flight,
         ``W[o + 1 : o + 1 + gamma]`` still holds a full ``gamma`` draft tokens.
         """
-        if self.config.persist_dir and self.config.replica_id:
+        if self.config.persist_dir:
             self.sync_from_peers(force=False)
         n = self.config.ngram_size
         if len(suffix_tokens) < n or target_len < self.config.min_continuation:
@@ -846,7 +1167,7 @@ class CrossSessionCopyBank:
     def probe_qhash(self, prompt_tokens: Sequence[int]) -> QHashMatch | None:
         if not self.config.qhash_enabled:
             return None
-        if self.config.persist_dir and self.config.replica_id:
+        if self.config.persist_dir:
             self.sync_from_peers(force=False)
         self.stats.qhash_probes += 1
         hit = self.qhash.probe(prompt_tokens)
@@ -873,6 +1194,236 @@ def get_cross_session_copy_bank() -> CrossSessionCopyBank:
     if _GLOBAL_BANK is None:
         _GLOBAL_BANK = CrossSessionCopyBank()
     return _GLOBAL_BANK
+
+
+def get_existing_cross_session_copy_bank() -> CrossSessionCopyBank | None:
+    """Return the active in-process bank if initialized, without allocating one."""
+    return _GLOBAL_BANK
+
+
+# ---------------------------------------------------------------------------
+# Reusable Atomic Recall Seed Snapshot Helpers (Track U2)
+# ---------------------------------------------------------------------------
+
+SEED_DIR_PREFIX = "seed-"
+MAX_SEED_NAMESPACE_LEN = 48
+
+
+def sanitize_seed_namespace(namespace: Any) -> str:
+    """Validate and normalize a recall seed namespace (rejects path traversal)."""
+    if not isinstance(namespace, str):
+        raise ValueError("Seed namespace must be a non-empty string")
+    raw = namespace.strip()
+    if not raw or raw in (".", ".."):
+        raise ValueError("Seed namespace cannot be empty, '.', or '..'")
+    if "/" in raw or "\\" in raw or "\x00" in raw or ".." in raw:
+        raise ValueError(f"Seed namespace contains forbidden path characters: {raw!r}")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "-", raw).strip("_-")[:MAX_SEED_NAMESPACE_LEN]
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError(f"Seed namespace produced empty sanitized identifier: {raw!r}")
+    return cleaned
+
+
+def _atomic_write_json(target: Path, payload: Any) -> int:
+    """Write UTF-8 JSON to ``target`` atomically using ``tmp + fsync + os.replace``."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    tmp = (
+        target.parent
+        / f".{target.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+    )
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+        return len(data)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def write_recall_seed_snapshot(
+    persist_dir: str | Path,
+    namespace: str,
+    *,
+    token_sequences: Sequence[Sequence[int]] = (),
+    qhash_pairs: Sequence[tuple[Sequence[int], Sequence[int]]] = (),
+    ngram_size: int = 8,
+    max_drafts: int = 31,
+    min_continuation: int = 6,
+    max_ngram_entries: int = 65_536,
+    max_qhash_entries: int = 4096,
+    max_qhash_output_tokens: int = 2048,
+    stride: int = 1,
+) -> dict[str, Any]:
+    """Atomically write ``<persist_dir>/replicas/seed-<ns>/{ngrams_v1,qhash_lru_v1}.json``."""
+    ns = sanitize_seed_namespace(namespace)
+    root = Path(persist_dir)
+    replicas_dir = root / "replicas"
+    dir_name = f"{SEED_DIR_PREFIX}{ns}"
+    seed_dir = replicas_dir / dir_name
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    if seed_dir.resolve().parent != replicas_dir.resolve():
+        raise ValueError(f"Resolved seed directory escaped replicas root: {seed_dir}")
+
+    n = max(4, min(16, int(ngram_size)))
+    min_c = max(1, min(16, int(min_continuation)))
+    max_c = max(min_c, min(64, int(max_drafts)))
+    cap_ng = max(1, min(262_144, int(max_ngram_entries)))
+    cap_qh = max(1, min(65_536, int(max_qhash_entries)))
+    cap_out = max(min_c, min(8192, int(max_qhash_output_tokens)))
+    step = max(1, int(stride))
+
+    ngram_map: OrderedDict[tuple[int, ...], tuple[int, ...]] = OrderedDict()
+    for seq in token_sequences:
+        toks = [int(t) for t in seq if int(t) >= 0]
+        if len(toks) < n + min_c:
+            continue
+        for start in range(0, len(toks) - n - min_c + 1, step):
+            key = tuple(toks[start : start + n])
+            cont = tuple(toks[start + n : min(len(toks), start + n + max_c)])
+            if len(cont) < min_c:
+                continue
+            ngram_map[key] = cont
+            ngram_map.move_to_end(key)
+            while len(ngram_map) > cap_ng:
+                ngram_map.popitem(last=False)
+
+    now_ts = round(time.time(), 3)
+    qhash_map: OrderedDict[str, tuple[int, list[int], float]] = OrderedDict()
+    for prompt_seq, output_seq in qhash_pairs:
+        ptoks = [int(t) for t in prompt_seq if int(t) >= 0]
+        otoks = [int(t) for t in output_seq if int(t) >= 0][:cap_out]
+        if not ptoks or len(otoks) < min_c:
+            continue
+        anchor = ptoks[-1]
+        for level, key in compute_qhash_keys(ptoks):
+            scoped = f"{level}:{key}"
+            qhash_map[scoped] = (anchor, otoks, now_ts)
+            qhash_map.move_to_end(scoped)
+            while len(qhash_map) > cap_qh:
+                qhash_map.popitem(last=False)
+
+    nfile = seed_dir / "ngrams_v1.json"
+    qfile = seed_dir / "qhash_lru_v1.json"
+    ngram_bytes = 0
+    qhash_bytes = 0
+
+    if ngram_map:
+        ngram_bytes = _atomic_write_json(
+            nfile,
+            {
+                "schema_version": 1,
+                "replica_id": dir_name,
+                "namespace": ns,
+                "ngram_size": n,
+                "entries": [[list(k), list(v)] for k, v in ngram_map.items()],
+            },
+        )
+    elif nfile.exists():
+        nfile.unlink()
+
+    if qhash_map:
+        qhash_bytes = _atomic_write_json(
+            qfile,
+            {
+                "schema_version": 1,
+                "replica_id": dir_name,
+                "namespace": ns,
+                "entries": [
+                    {"k": k, "a": a, "c": c, "t": t}
+                    for k, (a, c, t) in qhash_map.items()
+                ],
+            },
+        )
+    elif qfile.exists():
+        qfile.unlink()
+
+    return {
+        "namespace": ns,
+        "dir_name": dir_name,
+        "path": str(seed_dir),
+        "ngram_entries": len(ngram_map),
+        "qhash_entries": len(qhash_map),
+        "ngram_bytes": ngram_bytes,
+        "qhash_bytes": qhash_bytes,
+        "ngram_size": n,
+        "updated_at": now_ts,
+    }
+
+
+def delete_recall_seed_snapshot(persist_dir: str | Path, namespace: str) -> bool:
+    """Remove ``<persist_dir>/replicas/seed-<ns>/`` safely; returns True if deleted."""
+    ns = sanitize_seed_namespace(namespace)
+    replicas_dir = Path(persist_dir) / "replicas"
+    if not replicas_dir.is_dir():
+        return False
+    seed_dir = replicas_dir / f"{SEED_DIR_PREFIX}{ns}"
+    if not seed_dir.exists():
+        return False
+    if seed_dir.resolve().parent != replicas_dir.resolve():
+        raise ValueError(f"Resolved seed directory escaped replicas root: {seed_dir}")
+    shutil.rmtree(seed_dir)
+    return True
+
+
+def list_recall_seed_namespaces(persist_dir: str | Path) -> list[dict[str, Any]]:
+    """List all ``replicas/seed-*`` namespaces with entry counts and file sizes."""
+    replicas_dir = Path(persist_dir) / "replicas"
+    if not replicas_dir.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    try:
+        candidates = sorted(replicas_dir.iterdir())
+    except OSError:
+        return []
+    for pdir in candidates:
+        if not pdir.is_dir() or not pdir.name.startswith(SEED_DIR_PREFIX):
+            continue
+        ns = pdir.name[len(SEED_DIR_PREFIX) :]
+        ng_count = 0
+        qh_count = 0
+        size_bytes = 0
+        updated_at = 0.0
+        nfile = pdir / "ngrams_v1.json"
+        qfile = pdir / "qhash_lru_v1.json"
+        if nfile.is_file():
+            try:
+                st = nfile.stat()
+                size_bytes += int(st.st_size)
+                updated_at = max(updated_at, float(st.st_mtime))
+                raw = json.loads(nfile.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("entries"), list):
+                    ng_count = len(raw["entries"])
+            except (OSError, ValueError):
+                pass
+        if qfile.is_file():
+            try:
+                st = qfile.stat()
+                size_bytes += int(st.st_size)
+                updated_at = max(updated_at, float(st.st_mtime))
+                raw = json.loads(qfile.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("entries"), list):
+                    qh_count = len(raw["entries"])
+            except (OSError, ValueError):
+                pass
+        items.append(
+            {
+                "namespace": ns,
+                "dir_name": pdir.name,
+                "ngram_entries": ng_count,
+                "qhash_entries": qh_count,
+                "size_bytes": size_bytes,
+                "updated_at": round(updated_at, 3),
+            }
+        )
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -1378,11 +1929,10 @@ class ZeroSyncCrossSessionCoordinator:
             st.prompt_tokens = ptoks
             st.prompt_len = len(ptoks)
             st.tokens = list(ptoks)
-            # Ingest prompt into rolling bank (strided on huge 500K prompts so CPU stays O(us))
-            if len(ptoks) >= self.cfg.ngram_size + self.cfg.min_continuation:
-                stride = 1 if len(ptoks) <= 4096 else (4 if len(ptoks) <= 32768 else 16)
-                self.bank.ingest_tokens(ptoks, stride=stride)
-                st.last_harvested = len(ptoks)
+            # Bounded CPU-only prompt auto-indexing with dedup LRU (zero decode-path sync)
+            if self.cfg.index_prompts and len(ptoks) >= self.cfg.ngram_size + self.cfg.min_continuation:
+                self.bank.ingest_prompt_dedup(ptoks)
+            st.last_harvested = len(ptoks)
             # 4-level qhash probe -> draft from token #1 with K-token anchor prefix!
             prefix_k = min(self.anchor_check_len, st.prompt_len)
             anchor_prefix = tuple(ptoks[st.prompt_len - prefix_k : st.prompt_len])

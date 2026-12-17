@@ -50,6 +50,7 @@ _STATE: dict[str, bool] = {
     "lm_head_fp8_hook": False,
     "cross_session_copy_hook": False,
     "expert_budget_hook": False,
+    "headless_inline_core_hook": False,
 }
 
 _ROUTED_EXPERT_WEIGHT_RE = re.compile(
@@ -608,6 +609,12 @@ def install_post_load_memory_trim_hook(model_runner_cls: Any | None = None) -> b
                 reclaim_post_load_host_memory(clear_program_cache=True)
             except Exception:
                 logger.debug("Post-load TrellisMX memory trim skipped", exc_info=True)
+        try:
+            from .attach_ledger import start_attach_heartbeat_reporter
+
+            start_attach_heartbeat_reporter()
+        except Exception:
+            pass
         return result
 
     _wrapped_load_model._ds41_1214_post_load_trim_wrapped = True  # type: ignore[attr-defined]
@@ -618,7 +625,7 @@ def install_post_load_memory_trim_hook(model_runner_cls: Any | None = None) -> b
 
 
 def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
-    """Populate the per-PID attach ledger for all 16 hooks and emit one summary line."""
+    """Populate the per-PID attach ledger for all 17 hooks and emit one summary line."""
     from .attach_ledger import emit_startup_attach_summary, record_hook_status
 
     def _env_on(name: str, default: str = "1") -> bool:
@@ -757,6 +764,7 @@ def register_1214_stack() -> dict[str, bool]:
     from .dspark_chained_hook import install_dspark_chained_hook
     from .engram_prefetch_hook import install_engram_early_prefetch_hook
     from .expert_budget_hook import install_expert_budget_hook
+    from .headless_inline_core_hook import install_headless_inline_core_hook
     from .kv_prewarm_hook import install_kv_prewarm_router_hook
     from .lm_head_fp8_hook import install_lm_head_fp8_hook
     from .nvme_kv_connector import install_nvme_kv_connector_hook
@@ -783,6 +791,7 @@ def register_1214_stack() -> dict[str, bool]:
         "lm_head_fp8_hook": lm_head_ok,
         "cross_session_copy_hook": install_cross_session_copy_hook(),
         "expert_budget_hook": install_expert_budget_hook(),
+        "headless_inline_core_hook": install_headless_inline_core_hook(),
     }
     for key in (
         "sparse_cudagraph_hook",
@@ -793,6 +802,7 @@ def register_1214_stack() -> dict[str, bool]:
         "lm_head_fp8_hook",
         "cross_session_copy_hook",
         "expert_budget_hook",
+        "headless_inline_core_hook",
     ):
         _STATE[key] = results[key]
     _record_stack_attach_ledger(results)
@@ -800,12 +810,13 @@ def register_1214_stack() -> dict[str, bool]:
 
 
 class _LazyVllmArgUtilsFinder:
-    """Zero-overhead ``sys.meta_path`` hook patching ``EngineArgs`` and API routers on import."""
+    """Zero-overhead ``sys.meta_path`` hook patching ``EngineArgs``, serve CLI, and API routers on import."""
 
     _TARGETS = frozenset(
         {
             "vllm.engine.arg_utils",
             "vllm.entrypoints.launchers.api_server.routers",
+            "vllm.entrypoints.cli.serve",
         }
     )
 
@@ -843,13 +854,19 @@ class _LazyVllmArgUtilsFinder:
                         from .kv_prewarm_hook import install_kv_prewarm_router_hook
 
                         install_kv_prewarm_router_hook(module)
+                    elif fullname == "vllm.entrypoints.cli.serve":
+                        from .headless_inline_core_hook import (
+                            install_headless_inline_core_hook,
+                        )
+
+                        install_headless_inline_core_hook(module)
 
             spec.loader = _WrappedLoader()  # type: ignore[assignment]
         return spec
 
 
 def install_lazy_cli_import_hook() -> bool:
-    """Install a zero-cost lazy import watcher for ``EngineArgs`` & API routers."""
+    """Install a zero-cost lazy import watcher for ``EngineArgs``, serve CLI, & API routers."""
     import sys
 
     if "vllm.engine.arg_utils" in sys.modules:
@@ -858,10 +875,11 @@ def install_lazy_cli_import_hook() -> bool:
         from .kv_prewarm_hook import install_kv_prewarm_router_hook
 
         install_kv_prewarm_router_hook()
-    if (
-        "vllm.engine.arg_utils" in sys.modules
-        and "vllm.entrypoints.launchers.api_server.routers" in sys.modules
-    ):
+    if "vllm.entrypoints.cli.serve" in sys.modules:
+        from .headless_inline_core_hook import install_headless_inline_core_hook
+
+        install_headless_inline_core_hook()
+    if all(t in sys.modules for t in _LazyVllmArgUtilsFinder._TARGETS):
         return True
     if any(isinstance(f, _LazyVllmArgUtilsFinder) for f in sys.meta_path):
         return True

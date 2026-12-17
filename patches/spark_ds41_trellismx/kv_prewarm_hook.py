@@ -456,6 +456,454 @@ def execute_spark_status_heartbeat(
     }
 
 
+MAX_RECALL_SEED_BYTES = 16 * 1024 * 1024
+
+
+async def _resolve_runtime_tokenizer(app_state: Any) -> Any | None:
+    """Best-effort lookup of the running model's tokenizer on ``app.state``."""
+    import inspect
+
+    if app_state is None:
+        return None
+    for attr in (
+        "openai_serving_tokenization",
+        "openai_serving_chat",
+        "openai_serving_completion",
+        "renderer",
+        "engine_client",
+    ):
+        holder = getattr(app_state, attr, None)
+        if holder is None:
+            continue
+        get_tok = getattr(holder, "get_tokenizer", None)
+        if callable(get_tok):
+            try:
+                tok = get_tok()
+                if inspect.isawaitable(tok):
+                    tok = await tok
+                if tok is not None:
+                    return tok
+            except Exception:
+                continue
+        tok = getattr(holder, "tokenizer", None)
+        if tok is not None:
+            return tok
+    return None
+
+
+def _encode_text_with_tokenizer(tokenizer: Any, text: str) -> list[int]:
+    """Encode ``text`` without special tokens using a HuggingFace/vLLM tokenizer."""
+    encode_fn = getattr(tokenizer, "encode", None)
+    if callable(encode_fn):
+        try:
+            ids = encode_fn(text, add_special_tokens=False)
+        except TypeError:
+            ids = encode_fn(text)
+        return [int(x) for x in ids]
+    if callable(tokenizer):
+        out = tokenizer(text, add_special_tokens=False)
+        if isinstance(out, dict) and "input_ids" in out:
+            return [int(x) for x in out["input_ids"]]
+    raise RuntimeError("Tokenizer does not expose encode()")
+
+
+def _relay_recall_http(
+    method: str,
+    url: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    api_key: str = "",
+    timeout_s: float = 30.0,
+) -> tuple[int, dict[str, Any]]:
+    import json
+    import urllib.error
+    import urllib.request
+
+    MAX_RELAY_RESPONSE_BYTES = 1024 * 1024
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Recall relay redirect blocked (HTTP {code})",
+                headers,
+                fp,
+            )
+
+    data: bytes | None = None
+    hdrs: dict[str, str] = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
+        hdrs["X-Spark-Status-Key"] = api_key
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=max(1.0, float(timeout_s))) as resp:
+            code = int(getattr(resp, "status", 200))
+            raw_bytes = resp.read(MAX_RELAY_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_RELAY_RESPONSE_BYTES:
+                return 502, {
+                    "status": "error",
+                    "error": f"Recall relay response exceeded {MAX_RELAY_RESPONSE_BYTES} byte limit",
+                }
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw) if raw.strip() else {"status": "ok"}
+            except ValueError:
+                body = {"status": "ok", "raw": raw[:512]}
+            if isinstance(body, dict):
+                body.setdefault("relayed", True)
+                return code, body
+            return code, {"status": "ok", "relayed": True, "data": body}
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 502) or 502)
+        if 300 <= code < 400:
+            try:
+                exc.close()
+            except Exception:
+                pass
+            return 502, {
+                "status": "error",
+                "error": f"Recall relay redirect blocked (HTTP {code})",
+            }
+        try:
+            raw = exc.read(MAX_RELAY_RESPONSE_BYTES).decode("utf-8", errors="replace")
+            exc.close()
+        except Exception:
+            raw = str(exc)
+        try:
+            body = json.loads(raw) if raw.strip() else {"status": "error", "error": str(exc)}
+        except ValueError:
+            body = {"status": "error", "error": raw[:512] or str(exc)}
+        return code, body if isinstance(body, dict) else {"status": "error", "error": str(body)}
+    except Exception as exc:
+        return 502, {
+            "status": "error",
+            "error": f"Recall relay request to {url} failed: {type(exc).__name__}: {exc}",
+        }
+
+
+async def execute_recall_seed(
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str] | Any | None = None,
+    api_key: str | None = None,
+    persist_dir: str | None = None,
+    relay_url: str | None = None,
+    tokenizer: Any | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Core async handler for ``POST /v1/recall/seed`` (testable offline without FastAPI)."""
+    import asyncio
+    import json
+    from .attach_ledger import verify_status_api_key
+    from .cross_session_copy_hook import (
+        CrossSessionCopyConfig,
+        get_existing_cross_session_copy_bank,
+        sanitize_seed_namespace,
+        write_recall_seed_snapshot,
+    )
+
+    if not verify_status_api_key(headers, expected_key=api_key):
+        return 401, {"status": "error", "error": "Unauthorized"}
+    if not isinstance(payload, dict):
+        return 400, {"status": "error", "error": "JSON object payload required"}
+
+    try:
+        ns = sanitize_seed_namespace(payload.get("namespace", ""))
+    except ValueError as exc:
+        return 400, {"status": "error", "error": str(exc)}
+
+    raw_texts = payload.get("texts") or []
+    raw_tools = payload.get("tools") or []
+    raw_token_ids = payload.get("token_ids") or []
+    raw_pairs = payload.get("pairs") or []
+
+    if (
+        not isinstance(raw_texts, list)
+        or not isinstance(raw_tools, list)
+        or not isinstance(raw_token_ids, list)
+        or not isinstance(raw_pairs, list)
+    ):
+        return 400, {
+            "status": "error",
+            "error": "'texts', 'tools', 'token_ids', and 'pairs' must be lists when provided",
+        }
+
+    eff_dir = (
+        str(persist_dir).strip()
+        if persist_dir is not None
+        else os.environ.get("SPARK_CROSS_SESSION_COPY_DIR", "").strip()
+    )
+    eff_relay = (
+        str(relay_url).strip()
+        if relay_url is not None
+        else os.environ.get("SPARK_RECALL_RELAY_URL", "").strip()
+    )
+    relay_enabled = eff_relay.startswith("http://") or eff_relay.startswith("https://")
+    eff_secret = (
+        str(api_key).strip()
+        if api_key is not None
+        else os.environ.get("SPARK_STATUS_API_KEY", "").strip()
+    )
+
+    needs_tokenizer = bool(raw_texts) or bool(raw_tools) or any(
+        isinstance(p, dict) and ("prompt" in p or "output" in p) for p in raw_pairs
+    )
+    if needs_tokenizer and tokenizer is None:
+        if not eff_dir and relay_enabled:
+            forward_body = dict(payload)
+            forward_body["namespace"] = ns
+            return await asyncio.to_thread(
+                _relay_recall_http,
+                "POST",
+                f"{eff_relay.rstrip('/')}/v1/recall/seed",
+                payload=forward_body,
+                api_key=eff_secret,
+            )
+        return 503, {
+            "status": "error",
+            "error": "No tokenizer available on this server to encode raw 'texts', 'tools', or text 'pairs'.",
+            "hint": "Pre-tokenize with `scripts/seed_recall.py` and submit 'token_ids' / 'prompt_ids' + 'output_ids'.",
+        }
+
+    token_sequences: list[list[int]] = []
+    for item in raw_token_ids:
+        if not isinstance(item, list) or any(isinstance(x, bool) or not isinstance(x, int) for x in item):
+            return 400, {"status": "error", "error": "Each entry in 'token_ids' must be a list of ints"}
+        token_sequences.append([int(x) for x in item if int(x) >= 0])
+
+    for txt in raw_texts:
+        if not isinstance(txt, str):
+            return 400, {"status": "error", "error": "Each entry in 'texts' must be a string"}
+
+    for tool in raw_tools:
+        if not isinstance(tool, dict):
+            return 400, {"status": "error", "error": "Each entry in 'tools' must be a JSON object"}
+
+    qhash_pairs: list[tuple[list[int], list[int]]] = []
+    text_pairs: list[tuple[str, str]] = []
+    for pair in raw_pairs:
+        if not isinstance(pair, dict):
+            return 400, {"status": "error", "error": "Each entry in 'pairs' must be a JSON object"}
+        if "prompt_ids" in pair and "output_ids" in pair:
+            pids = pair["prompt_ids"]
+            oids = pair["output_ids"]
+            if (
+                not isinstance(pids, list)
+                or not isinstance(oids, list)
+                or any(isinstance(x, bool) or not isinstance(x, int) for x in pids)
+                or any(isinstance(x, bool) or not isinstance(x, int) for x in oids)
+            ):
+                return 400, {"status": "error", "error": "'prompt_ids' and 'output_ids' must be lists of ints"}
+            qhash_pairs.append(([int(x) for x in pids if int(x) >= 0], [int(x) for x in oids if int(x) >= 0]))
+        elif "prompt" in pair and "output" in pair:
+            if not isinstance(pair["prompt"], str) or not isinstance(pair["output"], str):
+                return 400, {"status": "error", "error": "'prompt' and 'output' must be strings"}
+            text_pairs.append((pair["prompt"], pair["output"]))
+        else:
+            return 400, {
+                "status": "error",
+                "error": "Each pair must contain ('prompt', 'output') or ('prompt_ids', 'output_ids')",
+            }
+
+    if needs_tokenizer:
+
+        def _tokenize_inputs() -> tuple[list[list[int]], list[tuple[list[int], list[int]]]]:
+            seqs: list[list[int]] = []
+            for txt in raw_texts:
+                if txt:
+                    seqs.append(_encode_text_with_tokenizer(tokenizer, txt))
+            for tool in raw_tools:
+                canonical = json.dumps(
+                    tool, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+                seqs.append(_encode_text_with_tokenizer(tokenizer, canonical))
+            pairs_out: list[tuple[list[int], list[int]]] = []
+            for p_str, o_str in text_pairs:
+                pairs_out.append(
+                    (
+                        _encode_text_with_tokenizer(tokenizer, p_str),
+                        _encode_text_with_tokenizer(tokenizer, o_str),
+                    )
+                )
+            return seqs, pairs_out
+
+        enc_seqs, enc_pairs = await asyncio.to_thread(_tokenize_inputs)
+        token_sequences.extend(enc_seqs)
+        qhash_pairs.extend(enc_pairs)
+
+    cfg = CrossSessionCopyConfig.from_env()
+    try:
+        ngram_size = int(payload.get("ngram_size") or cfg.ngram_size)
+        max_drafts = int(payload.get("max_drafts") or cfg.max_drafts)
+        min_cont = int(payload.get("min_continuation") or cfg.min_continuation)
+        stride = int(payload.get("stride") or 1)
+        max_ng_entries = int(payload.get("max_ngram_entries") or cfg.max_entries)
+        max_qh_entries = int(payload.get("max_qhash_entries") or cfg.qhash_max_entries)
+    except (TypeError, ValueError) as exc:
+        return 400, {"status": "error", "error": f"Invalid numeric parameter: {exc}"}
+
+    if eff_dir:
+        try:
+            meta = await asyncio.to_thread(
+                write_recall_seed_snapshot,
+                eff_dir,
+                ns,
+                token_sequences=token_sequences,
+                qhash_pairs=qhash_pairs,
+                ngram_size=ngram_size,
+                max_drafts=max_drafts,
+                min_continuation=min_cont,
+                max_ngram_entries=max_ng_entries,
+                max_qhash_entries=max_qh_entries,
+                stride=stride,
+            )
+        except OSError as exc:
+            return 503, {
+                "status": "error",
+                "error": f"Failed writing recall seed to SPARK_CROSS_SESSION_COPY_DIR: {exc}",
+                "hint": "Verify mount permissions or publish with `scripts/seed_recall.py --ssh-target user@host:/path/to/recall`.",
+            }
+        bank = get_existing_cross_session_copy_bank()
+        if bank is not None:
+            try:
+                await asyncio.to_thread(bank.sync_from_peers, force=True)
+            except Exception:
+                logger.debug("In-process recall bank refresh skipped", exc_info=True)
+        return 200, {"status": "seeded", "storage": "local", **meta}
+
+    if relay_enabled:
+        relay_payload = {
+            "namespace": ns,
+            "token_ids": token_sequences,
+            "pairs": [{"prompt_ids": p, "output_ids": o} for p, o in qhash_pairs],
+            "ngram_size": ngram_size,
+            "max_drafts": max_drafts,
+            "min_continuation": min_cont,
+            "stride": stride,
+            "max_ngram_entries": max_ng_entries,
+            "max_qhash_entries": max_qh_entries,
+        }
+        return await asyncio.to_thread(
+            _relay_recall_http,
+            "POST",
+            f"{eff_relay.rstrip('/')}/v1/recall/seed",
+            payload=relay_payload,
+            api_key=eff_secret,
+        )
+
+    return 503, {
+        "status": "error",
+        "error": "Recall persistence directory (SPARK_CROSS_SESSION_COPY_DIR) is not mounted on this server.",
+        "hint": (
+            "Mount a shared SPARK_CROSS_SESSION_COPY_DIR, set SPARK_RECALL_RELAY_URL, "
+            "or publish directly via `scripts/seed_recall.py --ssh-target user@host:/path/to/recall`."
+        ),
+    }
+
+
+def execute_recall_stats(*, persist_dir: str | None = None) -> tuple[int, dict[str, Any]]:
+    """Core handler for ``GET /v1/recall/stats`` (testable offline without FastAPI)."""
+    from .cross_session_copy_hook import (
+        get_existing_cross_session_copy_bank,
+        list_recall_seed_namespaces,
+    )
+
+    eff_dir = (
+        str(persist_dir).strip()
+        if persist_dir is not None
+        else os.environ.get("SPARK_CROSS_SESSION_COPY_DIR", "").strip()
+    )
+    namespaces = list_recall_seed_namespaces(eff_dir) if eff_dir else []
+    bank = get_existing_cross_session_copy_bank()
+    return 200, {
+        "status": "ok",
+        "persist_dir_configured": bool(eff_dir),
+        "namespace_count": len(namespaces),
+        "total_ngram_entries": sum(int(n.get("ngram_entries", 0)) for n in namespaces),
+        "total_qhash_entries": sum(int(n.get("qhash_entries", 0)) for n in namespaces),
+        "namespaces": namespaces,
+        "bank_stats": bank.stats.as_dict() if bank is not None else None,
+    }
+
+
+async def execute_recall_delete(
+    namespace: str,
+    *,
+    headers: dict[str, str] | Any | None = None,
+    api_key: str | None = None,
+    persist_dir: str | None = None,
+    relay_url: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Core async handler for ``DELETE /v1/recall/seed/{namespace}``."""
+    import asyncio
+    from .attach_ledger import verify_status_api_key
+    from .cross_session_copy_hook import (
+        delete_recall_seed_snapshot,
+        get_existing_cross_session_copy_bank,
+        sanitize_seed_namespace,
+    )
+
+    if not verify_status_api_key(headers, expected_key=api_key):
+        return 401, {"status": "error", "error": "Unauthorized"}
+    try:
+        ns = sanitize_seed_namespace(namespace)
+    except ValueError as exc:
+        return 400, {"status": "error", "error": str(exc)}
+
+    eff_dir = (
+        str(persist_dir).strip()
+        if persist_dir is not None
+        else os.environ.get("SPARK_CROSS_SESSION_COPY_DIR", "").strip()
+    )
+    eff_relay = (
+        str(relay_url).strip()
+        if relay_url is not None
+        else os.environ.get("SPARK_RECALL_RELAY_URL", "").strip()
+    )
+    eff_secret = (
+        str(api_key).strip()
+        if api_key is not None
+        else os.environ.get("SPARK_STATUS_API_KEY", "").strip()
+    )
+
+    if eff_dir:
+        try:
+            deleted = delete_recall_seed_snapshot(eff_dir, ns)
+        except OSError as exc:
+            return 503, {"status": "error", "error": f"Failed deleting recall seed: {exc}"}
+        if not deleted:
+            return 404, {"status": "not_found", "namespace": ns}
+        bank = get_existing_cross_session_copy_bank()
+        if bank is not None:
+            try:
+                bank.sync_from_peers(force=True)
+            except Exception:
+                logger.debug("In-process recall bank refresh skipped", exc_info=True)
+        return 200, {"status": "deleted", "namespace": ns, "storage": "local"}
+
+    if eff_relay.startswith("http://") or eff_relay.startswith("https://"):
+        return await asyncio.to_thread(
+            _relay_recall_http,
+            "DELETE",
+            f"{eff_relay.rstrip('/')}/v1/recall/seed/{ns}",
+            api_key=eff_secret,
+        )
+
+    return 503, {
+        "status": "error",
+        "error": "Recall persistence directory (SPARK_CROSS_SESSION_COPY_DIR) is not mounted on this server.",
+        "hint": (
+            "Mount a shared SPARK_CROSS_SESSION_COPY_DIR, set SPARK_RECALL_RELAY_URL, "
+            "or remove via `scripts/seed_recall.py --delete --ssh-target user@host:/path/to/recall`."
+        ),
+    }
+
+
 def attach_kv_prewarm_router(app: Any) -> bool:
     """Attach KV prewarm, stats, spark status, and peer KV block routes to a FastAPI app."""
     if getattr(app, "_ds41_1214_kv_prewarm_attached", False):
@@ -618,6 +1066,72 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     }
     router.add_api_route("/v1/kv/blocks/fetch", kv_blocks_fetch_endpoint, methods=["POST"])
 
+    async def recall_seed_endpoint(raw_request):  # type: ignore[no-untyped-def]
+        import json
+        from .attach_ledger import verify_status_api_key
+
+        if not verify_status_api_key(raw_request.headers):
+            return JSONResponse(status_code=401, content={"status": "error", "error": "Unauthorized"})
+        cl_hdr = raw_request.headers.get("content-length", "").strip()
+        if cl_hdr.isdigit() and int(cl_hdr) > MAX_RECALL_SEED_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "status": "error",
+                    "error": f"Recall seed payload exceeds {MAX_RECALL_SEED_BYTES} byte limit",
+                },
+            )
+        buf = bytearray()
+        try:
+            async for chunk in raw_request.stream():
+                buf.extend(chunk)
+                if len(buf) > MAX_RECALL_SEED_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "status": "error",
+                            "error": f"Recall seed payload exceeds {MAX_RECALL_SEED_BYTES} byte limit",
+                        },
+                    )
+            body = json.loads(bytes(buf).decode("utf-8"))
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "error": f"Invalid JSON body: {exc}"},
+            )
+        state = getattr(raw_request.app, "state", None)
+        tokenizer = await _resolve_runtime_tokenizer(state)
+        code, res = await execute_recall_seed(
+            body, headers=raw_request.headers, tokenizer=tokenizer
+        )
+        return JSONResponse(status_code=code, content=res)
+
+    recall_seed_endpoint.__annotations__ = {
+        "raw_request": Request,
+        "return": JSONResponse,
+    }
+    router.add_api_route("/v1/recall/seed", recall_seed_endpoint, methods=["POST"])
+
+    async def recall_stats_endpoint():  # type: ignore[no-untyped-def]
+        code, res = execute_recall_stats()
+        return JSONResponse(status_code=code, content=res)
+
+    recall_stats_endpoint.__annotations__ = {"return": JSONResponse}
+    router.add_api_route("/v1/recall/stats", recall_stats_endpoint, methods=["GET"])
+
+    async def recall_delete_endpoint(namespace: str, raw_request):  # type: ignore[no-untyped-def]
+        code, res = await execute_recall_delete(namespace, headers=raw_request.headers)
+        return JSONResponse(status_code=code, content=res)
+
+    recall_delete_endpoint.__annotations__ = {
+        "namespace": str,
+        "raw_request": Request,
+        "return": JSONResponse,
+    }
+    router.add_api_route(
+        "/v1/recall/seed/{namespace}", recall_delete_endpoint, methods=["DELETE"]
+    )
+
     app.include_router(router)
     app._ds41_1214_kv_prewarm_attached = True
     try:
@@ -635,6 +1149,9 @@ def attach_kv_prewarm_router(app: Any) -> bool:
                     "GET /v1/kv/blocks/{sha256}",
                     "POST /v1/kv/blocks/has",
                     "POST /v1/kv/blocks/fetch",
+                    "POST /v1/recall/seed",
+                    "GET /v1/recall/stats",
+                    "DELETE /v1/recall/seed/{namespace}",
                 ]
             },
             flush=True,
@@ -642,7 +1159,7 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     except Exception:
         pass
     logger.info(
-        "Registered /v1/kv/prewarm, /v1/kv/stats, /v1/spark/status, and /v1/kv/blocks/* endpoints"
+        "Registered /v1/kv/prewarm, /v1/kv/stats, /v1/spark/status, /v1/kv/blocks/*, and /v1/recall/* endpoints"
     )
     return True
 

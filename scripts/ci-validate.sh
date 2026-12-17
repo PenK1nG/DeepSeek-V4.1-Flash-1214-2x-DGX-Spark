@@ -40,7 +40,7 @@ else
 fi
 
 echo "== 3. DRY_RUN=1 ./start.sh operational CLI & Dual-Profile checks =="
-for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld probe attach breakdown tune router autoshed --help; do
+for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld probe attach breakdown tune router autoshed seed-recall --help; do
   if DRY_RUN=1 ./start.sh "${sub}" >/dev/null 2>&1; then
     ok "DRY_RUN=1 ./start.sh ${sub}"
   else
@@ -130,7 +130,9 @@ for required_flag in \
   '"enable_adaptive_verification":true' \
   '"cudagraph_mode":"FULL_DECODE_ONLY"' \
   '"cudagraph_capture_sizes":[1,2,4,6,8,12,16,18,24,30,36,42,48,54,60]' \
-  "ADAPTIVE_VERIFICATION_ROW_COST=0.035" \
+  "ADAPTIVE_VERIFICATION_ROW_COST=0.08" \
+  "SPARK_DS41F_UTILITY_DEAD_ROWS=1" \
+  "SPARK_DS41F_C1_ROW_COST_SCALE=2.8" \
   "COPY_DRAFTS_MAX_DRAFTS=31" \
   "B12X_P8_UNIFORM_GEN2=1" \
   "B12X_P8_FC1_PREFILL_CTAS_PER_SM=1" \
@@ -140,10 +142,16 @@ for required_flag in \
   "SPARK_ENGRAM_SLRU_BUDGET_MIB=128" \
   "SPARK_TRELLISMX_OVERLAP_SHARED=1" \
   "SPARK_TRELLISMX_FUSED_SP_DEQUANT=1" \
+  "SPARK_TRELLISMX_ALIAS_SHARED_OUT=1" \
   "SPARK_DSPARK_CHAINED=0" \
   "SPARK_CROSS_SESSION_COPY=0" \
   "SPARK_CROSS_SESSION_QHASH=1" \
   "SPARK_CROSS_SESSION_NONGREEDY=1" \
+  "SPARK_CROSS_SESSION_INDEX_PROMPTS=1" \
+  "SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS=8192" \
+  "SPARK_CROSS_SESSION_MAX_ENTRIES=65536" \
+  "SPARK_HEADLESS_INLINE_CORE=1" \
+  "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU=0.2" \
   "SPARK_EXPERT_BUDGET=0" \
   "SPARK_EXPERT_BUDGET_P=0.95" \
   "SPARK_EXPERT_BUDGET_KCAP=0" \
@@ -216,7 +224,7 @@ if printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 1"
 else
   bad "APISERVER_MODE=offnode missing DP-local 1/0, --memory 8g, or DP RPC wait_ready"
 fi
-serve_vision="$(DRY_RUN=1 ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=10 MAX_NUM_BATCHED_TOKENS=2048 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve 2>&1 | tr -d '\\' || true)"
+serve_vision="$(DRY_RUN=1 ENABLE_VISION=1 KV_CACHE_GIB=0.80 MAX_NUM_SEQS=10 MAX_NUM_BATCHED_TOKENS=4096 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve 2>&1 | tr -d '\\' || true)"
 if ! printf '%s\n' "${serve_vision}" | grep -Fq -- "--language-model-only" \
    && printf '%s\n' "${serve_vision}" | grep -Fq -- "SPARK_ENGRAM_SLRU=1" \
    && printf '%s\n' "${serve_vision}" | grep -Fq -- "SPARK_ENGRAM_SLRU_BUDGET_MIB=64" \
@@ -226,7 +234,7 @@ if ! printf '%s\n' "${serve_vision}" | grep -Fq -- "--language-model-only" \
 else
   bad "ENABLE_VISION=1 multimodal recipe failed validation"
 fi
-serve_v04_optin="$(DRY_RUN=1 APISERVER_MODE=offnode SPARK_CROSS_SESSION_COPY=true SPARK_EXPERT_BUDGET=on SPARK_EXPERT_BUDGET_P=0.90 SPARK_EXPERT_BUDGET_CTRL=/tmp/eb-ctrl-test/switch.json SPARK_KV_SHARED_DIR=/tmp/kv-l3-test SPARK_KV_PEER_URLS=http://pair-b:8001 SPARK_KV_PEER_API_KEY=test-peer-key SPARK_KV_PEER_TIMEOUT_S=5 SPARK_REPLICA_ID=pair-a SPARK_ATTACH_REPORT_URL=http://api-host:8001/v1/spark/status/heartbeat SPARK_STATUS_API_KEY=test-status-key ./start.sh serve 2>&1 | tr -d '\\' || true)"
+serve_v04_optin="$(DRY_RUN=1 APISERVER_MODE=offnode SPARK_CROSS_SESSION_COPY=true SPARK_EXPERT_BUDGET=on SPARK_EXPERT_BUDGET_P=0.90 SPARK_EXPERT_BUDGET_CTRL=/tmp/eb-ctrl-test/switch.json SPARK_KV_SHARED_DIR=/tmp/kv-l3-test SPARK_KV_PEER_URLS=http://pair-b:8001 SPARK_KV_PEER_API_KEY=test-peer-key SPARK_KV_PEER_TIMEOUT_S=5 SPARK_REPLICA_ID=pair-a SPARK_ATTACH_REPORT_URL=http://api-host:8001/v1/spark/status/heartbeat SPARK_STATUS_API_KEY=test-status-key SPARK_HEADLESS_INLINE_CORE=0 SPARK_DS41F_DSPARK_DEAD_ROWS_TAU=0.15 SPARK_DS41F_UTILITY_DEAD_ROWS=1 SPARK_DS41F_C1_ROW_COST_SCALE=0.8 DSPARK_ADAPTIVE_ROW_COST=0.025 SPARK_CROSS_SESSION_MAX_ENTRIES=131072 SPARK_CROSS_SESSION_INDEX_PROMPTS=0 SPARK_RECALL_RELAY_URL=http://head-host:8002 ./start.sh serve 2>&1 | tr -d '\\' || true)"
 if printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_CROSS_SESSION_COPY=true" \
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "/tmp/eb-ctrl-test:/var/cache/deepseek-eb-ctrl" \
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_EXPERT_BUDGET_CTRL=/var/cache/deepseek-eb-ctrl/switch.json" \
@@ -239,10 +247,18 @@ if printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_CROSS_SESSION_COPY=tr
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_PEER_TIMEOUT_S=5" \
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_REPLICA_ID=pair-a" \
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_ATTACH_REPORT_URL=http://api-host:8001/v1/spark/status/heartbeat" \
-   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_STATUS_API_KEY=test-status-key"; then
-  ok "v0.4.x bool aliases, bind-mounts, multi-pair peer envs & cross-node heartbeat validated"
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_STATUS_API_KEY=test-status-key" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_HEADLESS_INLINE_CORE=0" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU=0.15" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_DS41F_UTILITY_DEAD_ROWS=1" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_DS41F_C1_ROW_COST_SCALE=0.8" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "ADAPTIVE_VERIFICATION_ROW_COST=0.025" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_CROSS_SESSION_MAX_ENTRIES=131072" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_CROSS_SESSION_INDEX_PROMPTS=0" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_RECALL_RELAY_URL=http://head-host:8002"; then
+  ok "v0.4.x bool aliases, bind-mounts, inline-core, dead-rows, recall & cross-node heartbeat validated"
 else
-  bad "v0.4.x bool aliases, bind-mounts, multi-pair peer envs or cross-node heartbeat failed validation"
+  bad "v0.4.x bool aliases, bind-mounts, inline-core, dead-rows, recall or cross-node heartbeat failed validation"
 fi
 
 # 3b. Max-SQNR Hybrid RAM-resident profile: PROFILE=ram-3.14bpw (36L TrellisMX + 4L Native MXFP4, DSPARK=off default)
@@ -463,6 +479,10 @@ check_rejected "ROUTER_PORT=99999" ROUTER_PORT=99999
 check_rejected "DOCKER_LOG_MAX_FILE=0" DOCKER_LOG_MAX_FILE=0
 check_rejected "DOCKER_LOG_MAX_SIZE=bad" DOCKER_LOG_MAX_SIZE=bad
 check_rejected "invalid SPARK_EXPERT_BUDGET_AUTOSHED=bogus" SPARK_EXPERT_BUDGET_AUTOSHED=bogus
+check_rejected "invalid SPARK_HEADLESS_INLINE_CORE=bogus" SPARK_HEADLESS_INLINE_CORE=bogus
+check_rejected "SPARK_CROSS_SESSION_MAX_ENTRIES > 262144" SPARK_CROSS_SESSION_MAX_ENTRIES=500000
+check_rejected "SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS < 64" SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS=16
+check_rejected "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU > 1.0" SPARK_DS41F_DSPARK_DEAD_ROWS_TAU=2.0
 
 echo "== 5. Static config & regression guards =="
 env_non_comment="$(grep -vE '^[[:space:]]*#' .env.example || true)"
@@ -555,6 +575,12 @@ else
   bad "expert_budget_autoshed.py --offline-self-test failed"
 fi
 
+if python3 scripts/seed_recall.py --offline-self-test; then
+  ok "seed_recall.py --offline-self-test"
+else
+  bad "seed_recall.py --offline-self-test failed"
+fi
+
 if python3 -m unittest discover -s tests -p "test_repo_offline.py" -v; then
   ok "tests/test_repo_offline.py"
 else
@@ -577,6 +603,14 @@ if [[ -f tests/test_trellismx_integration.py ]]; then
   fi
 fi
 
+if [[ -f tests/test_recall_and_inline.py ]]; then
+  if python3 -m unittest discover -s tests -p "test_recall_and_inline.py" -v; then
+    ok "tests/test_recall_and_inline.py"
+  else
+    bad "tests/test_recall_and_inline.py failed"
+  fi
+fi
+
 if [[ -f tests/test_trellismx_quantizer.py ]] && python3 -c "import numpy" >/dev/null 2>&1; then
   if python3 -m unittest discover -s tests -p "test_trellismx_quantizer.py" -v; then
     ok "tests/test_trellismx_quantizer.py"
@@ -590,6 +624,14 @@ if [[ -f tests/kernels/test_pack_expert_store.py ]] && python3 -c "import numpy"
     ok "tests/kernels/test_pack_expert_store.py"
   else
     bad "tests/kernels/test_pack_expert_store.py failed"
+  fi
+fi
+
+if [[ -f tests/kernels/test_hybrid_moe_shared_alias.py ]]; then
+  if python3 tests/kernels/test_hybrid_moe_shared_alias.py; then
+    ok "tests/kernels/test_hybrid_moe_shared_alias.py"
+  else
+    bad "tests/kernels/test_hybrid_moe_shared_alias.py failed"
   fi
 fi
 

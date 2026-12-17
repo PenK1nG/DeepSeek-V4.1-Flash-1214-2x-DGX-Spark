@@ -170,6 +170,17 @@ HOOK_SPECS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], str], ...] =
         (),
         "Add patches/spark_ds41_trellismx/attach_ledger.py and mount GET /v1/spark/status.",
     ),
+    (
+        "headless_inline_core_hook",
+        "patches/spark_ds41_trellismx/headless_inline_core_hook.py",
+        (
+            "HeadlessInlineCoreConfig",
+            "install_headless_inline_core_hook",
+            "should_run_inline",
+        ),
+        (),
+        "Add patches/spark_ds41_trellismx/headless_inline_core_hook.py (reclaims ~946 MiB idle PID 1 PSS on headless rank 0).",
+    ),
 )
 
 # Native C++/CUDA artifacts:

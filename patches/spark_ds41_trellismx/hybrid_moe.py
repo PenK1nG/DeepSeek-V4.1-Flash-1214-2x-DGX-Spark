@@ -1223,8 +1223,45 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             and (output.data_ptr() % 16) == 0
             and tuple(output.shape) == (m, hidden)
         )
+        # During oversize SP prefill (defer_combine=True, outside CUDA graphs), vLLM's
+        # MoERunner pops and immediately discards `shared_output` when `fold_shared=True`,
+        # and TileLang's `_apply_block32` returns a fresh exclusive BF16 tensor for
+        # `shared_experts`. Accumulating routed outputs directly into `eager_shared`
+        # eliminates both the duplicate `[m, hidden]` BF16 staging buffer (-40 MiB peak
+        # UMA at M=4096, -20 MiB at M=2048) and the `p8_out.copy_(eager_shared)` pass
+        # (-20.4 ms/40L at M=4096, -11.9 ms/40L at M=2048) while remaining bit-exact.
+        alias_shared_ok = (
+            not direct_out_ok
+            and self.defer_combine
+            and oversize
+            and eager_shared is not None
+            and eager_shared.dtype == torch.bfloat16
+            and eager_shared.is_contiguous()
+            and eager_shared.device == device
+            and (eager_shared.data_ptr() % 16) == 0
+            and tuple(eager_shared.shape) == (m, hidden)
+            and os.environ.get("SPARK_TRELLISMX_ALIAS_SHARED_OUT", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off")
+        )
+        if alias_shared_ok:
+            shared_stor = eager_shared.untyped_storage().data_ptr()
+            in_stors = {
+                x_bf16.untyped_storage().data_ptr(),
+                weights_f32.untyped_storage().data_ptr(),
+                ids_i32.untyped_storage().data_ptr(),
+            }
+            if hasattr(hidden_states, "untyped_storage"):
+                in_stors.add(hidden_states.untyped_storage().data_ptr())
+            if output is not None and hasattr(output, "untyped_storage"):
+                in_stors.add(output.untyped_storage().data_ptr())
+            if shared_stor in in_stors:
+                alias_shared_ok = False
         if direct_out_ok:
             p8_out = output
+        elif alias_shared_ok:
+            p8_out = eager_shared
         else:
             p8_out = self._workspace_pool.ensure_bf16_out(
                 device, m, hidden, ephemeral=oversize
@@ -1232,7 +1269,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
 
         skip_zero_scatter = False
         if eager_shared is not None:
-            p8_out.copy_(eager_shared)
+            if p8_out is not eager_shared:
+                p8_out.copy_(eager_shared)
             skip_zero_scatter = True
 
         # Acquire shared 16B-aligned scratch arena (ephemeral if oversize so graph pointers stay valid)

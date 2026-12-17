@@ -41,7 +41,7 @@ import urllib.request
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
-STACK_VERSION = "v0.4.1"
+STACK_VERSION = "v0.4.2"
 DEFAULT_ATTACH_DIR = "/tmp/spark-ds41-attach"
 VALID_STATUSES = frozenset({"on", "idle", "off"})
 VALID_ROLES = frozenset({"engine_core", "worker", "apiserver", "unknown"})
@@ -402,8 +402,14 @@ def flush_attach_ledger(attach_dir: str | Path | None = None) -> Path | None:
 
 def emit_startup_attach_summary(*, attach_dir: str | Path | None = None) -> str:
     """Flush the per-PID ledger atomically, emit one startup log line, and start heartbeat reporter."""
+    global _HEARTBEAT_DEFERRED, _HEARTBEAT_DEFERRED_PID
     _GLOBAL_LEDGER.flush(attach_dir=attach_dir)
-    start_attach_heartbeat_reporter()
+    if should_defer_heartbeat_reporter():
+        with _REPORTER_LOCK:
+            _HEARTBEAT_DEFERRED = True
+            _HEARTBEAT_DEFERRED_PID = os.getpid()
+    else:
+        start_attach_heartbeat_reporter()
     line = _GLOBAL_LEDGER.format_summary_line()
     logger.info("%s", line)
     print(line, flush=True)
@@ -422,17 +428,103 @@ _REPORTER_LOCK = threading.Lock()
 _REPORTER_THREAD: threading.Thread | None = None
 _REPORTER_PID: int = -1
 _REPORTER_STOP = threading.Event()
+_HEARTBEAT_DEFERRED: bool = False
+_HEARTBEAT_DEFERRED_PID: int = -1
+
+
+def should_defer_heartbeat_reporter() -> bool:
+    """Return True when heartbeat thread startup should defer until EngineCore spawns workers.
+
+    Deferring on headless rank-0 inline EngineCore boots keeps
+    ``threading.active_count() == 1`` while ``EngineCoreProc.run_engine_core``
+    checks whether ``VLLM_WORKER_MULTIPROC_METHOD`` can safely upgrade from
+    ``spawn`` to ``fork`` (enabling COW host-page sharing with the worker).
+    """
+    inline_on = os.environ.get("SPARK_HEADLESS_INLINE_CORE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    defer_on = os.environ.get("SPARK_HEADLESS_DEFER_HEARTBEAT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    if not (inline_on and defer_on):
+        return False
+    url = os.environ.get("SPARK_ATTACH_REPORT_URL", "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return False
+    argv_list = [str(a) for a in sys.argv]
+    if "--headless" not in argv_list:
+        return False
+    nr_env = os.environ.get("NODE_RANK", "").strip()
+    if nr_env.isdigit() and int(nr_env) > 0:
+        return False
+    for idx, arg in enumerate(argv_list):
+        if arg == "--node-rank" and idx + 1 < len(argv_list):
+            val = argv_list[idx + 1].strip()
+            if val.isdigit() and int(val) > 0:
+                return False
+        elif arg.startswith("--node-rank="):
+            val = arg.split("=", 1)[1].strip()
+            if val.isdigit() and int(val) > 0:
+                return False
+    return detect_process_role() == "engine_core"
+
+
+def is_heartbeat_deferred() -> bool:
+    """Return True if a heartbeat reporter launch is currently deferred in this PID."""
+    with _REPORTER_LOCK:
+        return bool(_HEARTBEAT_DEFERRED and _HEARTBEAT_DEFERRED_PID == os.getpid())
+
+
+def flush_deferred_heartbeat_reporter() -> bool:
+    """Start the heartbeat reporter if it was previously deferred for this process."""
+    global _HEARTBEAT_DEFERRED, _HEARTBEAT_DEFERRED_PID
+    cur_pid = os.getpid()
+    with _REPORTER_LOCK:
+        if not (_HEARTBEAT_DEFERRED and _HEARTBEAT_DEFERRED_PID == cur_pid):
+            return False
+        _HEARTBEAT_DEFERRED = False
+        _HEARTBEAT_DEFERRED_PID = -1
+    return start_attach_heartbeat_reporter()
+
+
+def stop_attach_heartbeat_reporter(*, join_timeout_s: float = 0.0) -> None:
+    """Stop any running heartbeat reporter thread in the current process."""
+    global _REPORTER_THREAD, _REPORTER_PID, _HEARTBEAT_DEFERRED, _HEARTBEAT_DEFERRED_PID
+    cur_pid = os.getpid()
+    thread_to_join: threading.Thread | None = None
+    with _REPORTER_LOCK:
+        if _HEARTBEAT_DEFERRED_PID == cur_pid:
+            _HEARTBEAT_DEFERRED = False
+            _HEARTBEAT_DEFERRED_PID = -1
+        if _REPORTER_PID == cur_pid:
+            _REPORTER_STOP.set()
+            thread_to_join = _REPORTER_THREAD
+            _REPORTER_THREAD = None
+            _REPORTER_PID = -1
+    if thread_to_join is not None and join_timeout_s > 0.0:
+        thread_to_join.join(timeout=float(join_timeout_s))
 
 
 def _reset_after_fork_in_child() -> None:
     """Reinitialize module locks & reporter handle in forked children (prevents fork deadlocks)."""
     global _REMOTE_LOCK, _REPORTER_LOCK, _REPORTER_THREAD, _REPORTER_PID, _REPORTER_STOP
+    global _HEARTBEAT_DEFERRED, _HEARTBEAT_DEFERRED_PID
     _REMOTE_LOCK = threading.Lock()
     _REPORTER_LOCK = threading.Lock()
     _GLOBAL_LEDGER._lock = threading.Lock()
+    for _entry in _GLOBAL_LEDGER._hooks.values():
+        _entry.fallbacks = 0
     _REPORTER_THREAD = None
     _REPORTER_PID = -1
     _REPORTER_STOP = threading.Event()
+    _HEARTBEAT_DEFERRED = False
+    _HEARTBEAT_DEFERRED_PID = -1
 
 
 if hasattr(os, "register_at_fork"):

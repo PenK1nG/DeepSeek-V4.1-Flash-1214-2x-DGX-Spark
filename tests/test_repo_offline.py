@@ -417,7 +417,7 @@ class EnvTemplateTests(unittest.TestCase):
             "ENABLE_VISION=0",
             "APISERVER_MODE=colocated",
             "APISERVER_MEMORY_LIMIT=8g",
-            "ADAPTIVE_VERIFICATION_ROW_COST=0.035",
+            "ADAPTIVE_VERIFICATION_ROW_COST=0.08",
             "COPY_DRAFTS_MAX_DRAFTS=31",
             "B12X_P8_UNIFORM_GEN2=1",
             "B12X_P8_FC1_PREFILL_CTAS_PER_SM=1",

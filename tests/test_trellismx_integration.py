@@ -1169,9 +1169,9 @@ class TestGB10TrellisMXAndTileLangGPU(unittest.TestCase):
         )
         from patches.spark_ds41_trellismx import hybrid_moe as hm, register_1214_stack
 
-        # Verify all 15/15 hooks activate under live CUDA/vLLM runtime
+        # Verify all 17/17 hooks activate under live CUDA/vLLM runtime
         reg = register_1214_stack()
-        self.assertEqual(len(reg), 16, reg)
+        self.assertEqual(len(reg), 17, reg)
         self.assertTrue(all(reg.values()), reg)
 
         device = torch.device("cuda:0")

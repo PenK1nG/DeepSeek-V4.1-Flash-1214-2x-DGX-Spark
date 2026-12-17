@@ -295,6 +295,11 @@ RUN env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
       python3 -m pip install --no-cache-dir --prefer-binary \
         --index-url "${PIP_INDEX_URL}" \
         "av>=14.0.0" "pillow>=11.0.0"
+# Install DeepSeek-V4.1-Flash-1214 patches (including headless_inline_core_hook.py
+# via spark_ds41_trellismx/), GB10 b12x Gen-2 patch, custom C++/CUDA libs & plugin entry points.
+# Note: host CLI utilities under scripts/ (including scripts/seed_recall.py) run
+# directly from the repo checkout via `./start.sh seed-recall` without adding a
+# mandatory repo-scripts build context.
 COPY --from=repo-patches deepseek_v41_1214_encoding.py /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py
 COPY --from=repo-patches spark_ds41_trellismx /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/
 COPY --from=repo-csrc b12x_gb10_opt.patch /opt/deepseek-v41-1214/csrc/b12x_gb10_opt.patch
@@ -382,6 +387,7 @@ ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/deepseek-v41-1214/patches:/o
     SPARK_TRELLISMX_FC1_STAGES=2 \
     SPARK_TRELLISMX_OVERLAP_SHARED=1 \
     SPARK_TRELLISMX_FUSED_SP_DEQUANT=1 \
+    SPARK_TRELLISMX_ALIAS_SHARED_OUT=1 \
     SPARK_SPARSE_CUDAGRAPH=1 \
     SPARK_ENGRAM_EARLY_PREFETCH=1 \
     SPARK_ENGRAM_SLRU=1 \
@@ -393,6 +399,7 @@ ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/deepseek-v41-1214/patches:/o
     SPARK_EXPERT_BUDGET=0 \
     SPARK_EXPERT_BUDGET_P=0.95 \
     SPARK_ATTACH_DIR=/tmp/spark-ds41-attach \
+    SPARK_HEADLESS_INLINE_CORE=1 \
     DS41_KV_STORE_LIB=/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so \
     SPARK_KV_NVME_LIB=/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so \
     DS41_ENGRAM_LRU_LIB=/opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so \
@@ -472,6 +479,7 @@ expected_hooks = {
     "lm_head_fp8_hook",
     "cross_session_copy_hook",
     "expert_budget_hook",
+    "headless_inline_core_hook",
 }
 assert expected_hooks <= set(res), (expected_hooks - set(res), res)
 assert (
@@ -734,6 +742,11 @@ RUN env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
         "loguru" "jmespath" "pyjwt" "opentelemetry-semantic-conventions"
 
 # Install DeepSeek-V4.1-Flash-1214 v0.4 patches, GB10 b12x Gen-2 patch, custom C++/CUDA libs & plugin entry points
+# Install DeepSeek-V4.1-Flash-1214 patches (including headless_inline_core_hook.py
+# via spark_ds41_trellismx/), GB10 b12x Gen-2 patch, custom C++/CUDA libs & plugin entry points.
+# Note: host CLI utilities under scripts/ (including scripts/seed_recall.py) run
+# directly from the repo checkout via `./start.sh seed-recall` without adding a
+# mandatory repo-scripts build context.
 COPY --from=repo-patches deepseek_v41_1214_encoding.py /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py
 COPY --from=repo-patches spark_ds41_trellismx /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/
 COPY --from=repo-csrc b12x_gb10_opt.patch /opt/deepseek-v41-1214/csrc/b12x_gb10_opt.patch
@@ -793,6 +806,7 @@ ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/deepseek-v41-1214/patches:/o
     SPARK_TRELLISMX_FC1_STAGES=2 \
     SPARK_TRELLISMX_OVERLAP_SHARED=1 \
     SPARK_TRELLISMX_FUSED_SP_DEQUANT=1 \
+    SPARK_TRELLISMX_ALIAS_SHARED_OUT=1 \
     SPARK_SPARSE_CUDAGRAPH=1 \
     SPARK_ENGRAM_EARLY_PREFETCH=1 \
     SPARK_ENGRAM_SLRU=1 \
@@ -804,6 +818,7 @@ ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/deepseek-v41-1214/patches:/o
     SPARK_EXPERT_BUDGET=0 \
     SPARK_EXPERT_BUDGET_P=0.95 \
     SPARK_ATTACH_DIR=/tmp/spark-ds41-attach \
+    SPARK_HEADLESS_INLINE_CORE=1 \
     DS41_KV_STORE_LIB=/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so \
     SPARK_KV_NVME_LIB=/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so \
     DS41_ENGRAM_LRU_LIB=/opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so \
@@ -909,6 +924,7 @@ expected_hooks = {
     "lm_head_fp8_hook",
     "cross_session_copy_hook",
     "expert_budget_hook",
+    "headless_inline_core_hook",
 }
 assert expected_hooks <= set(res), (expected_hooks - set(res), res)
 assert (

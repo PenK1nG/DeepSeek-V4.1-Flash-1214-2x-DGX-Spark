@@ -129,15 +129,15 @@ Upgrading from isotropic (`v0.1`/`v0.2`) to full-model engine-exact Hessians (`3
 
 Live forensic accounting from real 763B 2× Spark `TP=2` bring-up (`VLLM_CUDA_PREALLOC_POOL_MIB=0`, `SPARK_DS41F_ENGRAM_PACKED_DIR=""` + `EngramDiskRows(pin_scales=False)` reclaiming `+5.72 GiB/node`, zero-mmap `P8NativeTPMoE` sequential pinned load eliminating `+86.5 GiB` private-mmap leak, lazy zero-torch autoload reclaiming `+0.57 GiB` `resource_tracker` RSS):
 
-| Memory Component (Per Node, `121.69 GiB` Host) | `v0.1` Colocated (`KV=1.1G`) | `v0.2` Off-Node (`KV=1.05G`) | **`v0.3` Text Prod (`KV=0.90G`, `SLRU=128M`)** | **`v0.4.1` Multimodal Prod (`ENABLE_VISION=1`, `KV=0.68G`, `SEQS=10`, `SLRU=64M`)** |
+| Memory Component (Per Node, `121.69 GiB` Host) | `v0.1` Colocated (`KV=1.1G`) | `v0.2` Off-Node (`KV=1.05G`) | **`v0.3` Text Prod (`KV=0.90G`, `SLRU=128M`)** | **`v0.4.2` Multimodal Prod (`ENABLE_VISION=1`, `KV=0.80G`, `SEQS=10`, `M=4096`, `SLRU=64M`)** |
 |---|---:|---:|---:|---:|
 | `40L` `b12x P8` CSF TrellisMX (`96.153 GiB/rank`) | `96.15 GiB` | `96.15 GiB` | **`96.15 GiB`** *(43L LDLQ)* | **`96.15 GiB`** *(43L LDLQ)* |
 | Native Non-MoE + `lm_head` (+ ViT when Vision ON) | `5.51 GiB` | `5.51 GiB` | **`5.20 GiB`** *(`-315.3 MiB/rank` online MXFP8 `lm_head`)* | **`5.65 GiB`** *(`+0.45 GiB` ViT/Aligner; MXFP8 `lm_head`)* |
 | Resident 3L 5-Token `DSpark` (`mtp.0..2` LDLQ) | `2.75 GiB` | `2.75 GiB` | **`2.75 GiB`** *(`-27.5%` MTP MSE vs iso)* | **`2.75 GiB`** |
-| Packed CSA2 RAM KV Cache (`890 B/tok`) | `1.10 GiB` | `1.05 GiB` | **`0.90 GiB`** (`681,790` RAM tok + `64 GiB` NVMe ring) | **`0.68 GiB`** (`576,495` RAM tok = `1.10×` 524K + `64 GiB` NVMe) |
-| Sparse `FULL_DECODE_ONLY` Graphs + Runtime + SLRU | `~3.6 GiB` | `~3.2 GiB` | **`~3.1 GiB`** *(54 sparse graphs + `128 MiB` SLRU)* | **`~3.0 GiB`** *(`M=2048`, `SLRU=64 MiB`, `SEQS=10`, 16-slot pinned ring)* |
-| **Live Steady `MemAvailable` (Worker · Rank 1)** | `3.94–4.00 GiB` | `4.08–4.22 GiB` | **`3.78 GiB`** (`0` swap) | **`3.55 GiB`** *(10-min `c=10/12` soak min `2,990 MiB`, post `3,404 MiB`)* |
-| **Live Steady `MemAvailable` (Head · Rank 0)** | `2.05–2.44 GiB` | `2.20–2.71 GiB` | **`2.41–2.53 GiB`** (`0` swap) | **`1.52 GiB`** *(10-min soak min `1,278 MiB`, post `1,642 MiB`; `MEMGUARD=768`)* |
+| Packed CSA2 RAM KV Cache (`890 B/tok`) | `1.10 GiB` | `1.05 GiB` | **`0.90 GiB`** (`681,790` RAM tok + `64 GiB` NVMe ring) | **`0.80 GiB`** (`579,246` RAM tok = `1.10×` 524K + `64 GiB` NVMe) |
+| Sparse `FULL_DECODE_ONLY` Graphs + Runtime + SLRU | `~3.6 GiB` | `~3.2 GiB` | **`~3.1 GiB`** *(54 sparse graphs + `128 MiB` SLRU)* | **`~2.2 GiB`** *(`headless_inline_core_hook` reclaims `~946 MiB` Head PSS; `M=4096`, `SEQS=10`)* |
+| **Live Steady `MemAvailable` (Worker · Rank 1)** | `3.94–4.00 GiB` | `4.08–4.22 GiB` | **`3.78 GiB`** (`0` swap) | **`3.23–3.26 GiB`** *(post-A/B `3,198 MiB`)* |
+| **Live Steady `MemAvailable` (Head · Rank 0)** | `2.05–2.44 GiB` | `2.20–2.71 GiB` | **`2.41–2.53 GiB`** (`0` swap) | **`2.23–2.31 GiB`** *(post-A/B `2,179 MiB`, `+522 MiB` vs `v0.4.1` `M=2048`!)* |
 
 ---
 
