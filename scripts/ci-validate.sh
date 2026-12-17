@@ -40,7 +40,7 @@ else
 fi
 
 echo "== 3. DRY_RUN=1 ./start.sh operational CLI & Dual-Profile checks =="
-for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld probe attach breakdown tune router --help; do
+for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld probe attach breakdown tune router autoshed --help; do
   if DRY_RUN=1 ./start.sh "${sub}" >/dev/null 2>&1; then
     ok "DRY_RUN=1 ./start.sh ${sub}"
   else
@@ -55,6 +55,8 @@ for required_flag in \
   "PROFILE=ram-3.04bpw" \
   "--memory 112g" \
   "--memory-swap 112g" \
+  "--log-opt max-size=100m" \
+  "--log-opt max-file=3" \
   "--security-opt seccomp=unconfined" \
   "--ulimit memlock=-1" \
   "--cap-add IPC_LOCK" \
@@ -207,6 +209,7 @@ serve_offnode="$(DRY_RUN=1 APISERVER_MODE=offnode ./start.sh serve 2>&1 | tr -d 
 if printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 1" \
    && printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 0" \
    && printf '%s\n' "${serve_offnode}" | grep -Fq -- "--memory 8g --memory-swap 8g" \
+   && printf '%s\n' "${serve_offnode}" | grep -Fq -- "--log-opt max-size=100m --log-opt max-file=3" \
    && printf '%s\n' "${serve_offnode}" | grep -Fq -- "would poll headless EngineCore DP RPC port" \
    && ! printf '%s\n' "${serve_offnode}" | grep -Fq -- "would poll http://127.0.0.1:8001/v1/models"; then
   ok "APISERVER_MODE=offnode emits headless head + --memory 8g off-node CPU APIServer + DP RPC wait_ready"
@@ -222,7 +225,7 @@ if ! printf '%s\n' "${serve_vision}" | grep -Fq -- "--language-model-only" \
 else
   bad "ENABLE_VISION=1 multimodal recipe failed validation"
 fi
-serve_v04_optin="$(DRY_RUN=1 APISERVER_MODE=offnode SPARK_CROSS_SESSION_COPY=true SPARK_EXPERT_BUDGET=on SPARK_EXPERT_BUDGET_P=0.90 SPARK_EXPERT_BUDGET_CTRL=/tmp/eb-ctrl-test/switch.json SPARK_KV_SHARED_DIR=/tmp/kv-l3-test SPARK_KV_PEER_URLS=http://pair-b:8001 SPARK_KV_PEER_API_KEY=test-peer-key SPARK_KV_PEER_TIMEOUT_S=5 SPARK_REPLICA_ID=pair-a ./start.sh serve 2>&1 | tr -d '\\' || true)"
+serve_v04_optin="$(DRY_RUN=1 APISERVER_MODE=offnode SPARK_CROSS_SESSION_COPY=true SPARK_EXPERT_BUDGET=on SPARK_EXPERT_BUDGET_P=0.90 SPARK_EXPERT_BUDGET_CTRL=/tmp/eb-ctrl-test/switch.json SPARK_KV_SHARED_DIR=/tmp/kv-l3-test SPARK_KV_PEER_URLS=http://pair-b:8001 SPARK_KV_PEER_API_KEY=test-peer-key SPARK_KV_PEER_TIMEOUT_S=5 SPARK_REPLICA_ID=pair-a SPARK_ATTACH_REPORT_URL=http://api-host:8001/v1/spark/status/heartbeat SPARK_STATUS_API_KEY=test-status-key ./start.sh serve 2>&1 | tr -d '\\' || true)"
 if printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_CROSS_SESSION_COPY=true" \
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "/tmp/eb-ctrl-test:/var/cache/deepseek-eb-ctrl" \
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_EXPERT_BUDGET_CTRL=/var/cache/deepseek-eb-ctrl/switch.json" \
@@ -233,10 +236,12 @@ if printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_CROSS_SESSION_COPY=tr
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_PEER_URLS=http://pair-b:8001" \
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_PEER_API_KEY=test-peer-key" \
    && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_KV_PEER_TIMEOUT_S=5" \
-   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_REPLICA_ID=pair-a"; then
-  ok "v0.4.0 bool aliases, SPARK_EXPERT_BUDGET_CTRL & multi-pair F5 bind-mounts/peer envs validated"
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_REPLICA_ID=pair-a" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_ATTACH_REPORT_URL=http://api-host:8001/v1/spark/status/heartbeat" \
+   && printf '%s\n' "${serve_v04_optin}" | grep -Fq -- "SPARK_STATUS_API_KEY=test-status-key"; then
+  ok "v0.4.x bool aliases, bind-mounts, multi-pair peer envs & cross-node heartbeat validated"
 else
-  bad "v0.4.0 bool aliases, SPARK_EXPERT_BUDGET_CTRL, or multi-pair F5 bind-mounts/peer envs failed validation"
+  bad "v0.4.x bool aliases, bind-mounts, multi-pair peer envs or cross-node heartbeat failed validation"
 fi
 
 # 3b. Max-SQNR Hybrid RAM-resident profile: PROFILE=ram-3.14bpw (36L TrellisMX + 4L Native MXFP4, DSPARK=off default)
@@ -245,6 +250,8 @@ for required_flag in \
   "PROFILE=ram-3.14bpw" \
   "--memory 112g" \
   "--memory-swap 112g" \
+  "--log-opt max-size=100m" \
+  "--log-opt max-file=3" \
   "NATIVE_MXFP4_LAYERS=0,1,20,39" \
   "DSPARK_MODE=off" \
   "VLLM_DS41_EXPERT_SLOTS=0" \
@@ -265,6 +272,8 @@ for required_flag in \
   "PROFILE=native-4.25bpw" \
   "--memory 112g" \
   "--memory-swap 112g" \
+  "--log-opt max-size=100m" \
+  "--log-opt max-file=3" \
   "VLLM_USE_BREAKABLE_CUDAGRAPH=1" \
   "PIECEWISE" \
   "--expert-pack-dir /models/epk2" \
@@ -305,6 +314,8 @@ for required_flag in \
   "--disable-custom-all-reduce" \
   "--memory 112g" \
   "--memory-swap 112g" \
+  "--log-opt max-size=100m" \
+  "--log-opt max-file=3" \
   "NCCL_IB_DISABLE=1" \
   "NCCL_NET=Socket" \
   "NCCL_NET_PLUGIN=none" \
@@ -448,6 +459,9 @@ check_rejected "invalid SPARK_EXPERT_BUDGET=bogus" SPARK_EXPERT_BUDGET=bogus
 check_rejected "invalid SPARK_CROSS_SESSION_QHASH=bogus" SPARK_CROSS_SESSION_QHASH=bogus
 check_rejected "ROUTER_MAX_INFLIGHT_SKEW=0" ROUTER_MAX_INFLIGHT_SKEW=0
 check_rejected "ROUTER_PORT=99999" ROUTER_PORT=99999
+check_rejected "DOCKER_LOG_MAX_FILE=0" DOCKER_LOG_MAX_FILE=0
+check_rejected "DOCKER_LOG_MAX_SIZE=bad" DOCKER_LOG_MAX_SIZE=bad
+check_rejected "invalid SPARK_EXPERT_BUDGET_AUTOSHED=bogus" SPARK_EXPERT_BUDGET_AUTOSHED=bogus
 
 echo "== 5. Static config & regression guards =="
 env_non_comment="$(grep -vE '^[[:space:]]*#' .env.example || true)"
@@ -532,6 +546,12 @@ if python3 scripts/prefix_router.py --offline-self-test; then
   ok "prefix_router.py --offline-self-test"
 else
   bad "prefix_router.py --offline-self-test failed"
+fi
+
+if python3 scripts/expert_budget_autoshed.py --offline-self-test; then
+  ok "expert_budget_autoshed.py --offline-self-test"
+else
+  bad "expert_budget_autoshed.py --offline-self-test failed"
 fi
 
 if python3 -m unittest discover -s tests -p "test_repo_offline.py" -v; then

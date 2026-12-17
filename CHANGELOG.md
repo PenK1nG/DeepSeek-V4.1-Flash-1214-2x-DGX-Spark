@@ -4,6 +4,20 @@ All notable releases and silicon-verified milestones for **DeepSeek-V4.1-Flash-1
 
 ---
 
+## [v0.4.1] — 2026-12-17 (Production Hardening, Queue-Relief Autoshed, Cross-Node Status Heartbeat & 14h Soak)
+
+### 14-Hour Live Multimodal Production Soak Summary (`v0.4.0` on 2× GB10)
+- **Workload:** **`2,580` real requests** (`12.77M` input tokens / `879K` output tokens) under `ENABLE_VISION=1`, `SLRU=64 MiB`, `COPY=1`, `SPARK_EXPERT_BUDGET=0`.
+- **Reliability:** **`0` errors, `0` aborts, `0` repetition loops, `0` OOMs, `0` `memguard` kills, `0` `5xx`** (`40,830` persisted NVMe KV blocks / `10.45M` tokens preserved with `blocks_per_chunk=1`).
+- **Cache & Spec-Decode Efficiency:** **`74.9%` RAM APC hit rate**, **`76.4%` NVMe KV hit rate**, **`69.6%` of decode ticks accepting `pos>=5`** (CopyDrafter + zero-sync recall), and **`SLRU=64 MiB` cutting Engram NVMe IOPS `4,459 → 1,674` (`-62.5%`)**.
+
+### Surgical Production Hardening Upgrades
+- **B1 — Hysteresis-Gated Queue-Relief Autoshed Daemon (`scripts/expert_budget_autoshed.py`, `./start.sh autoshed`):** Pure-stdlib daemon polling `/metrics` (`num_requests_running`, `num_requests_waiting`) with strict hysteresis (stays `armed=0` 100% lossless when idle; arms Tier 1 `p=0.95` at `running>=6, waiting>=1` held `3s`; escalates Tier 2 `p=0.90` at `running>=8, waiting>=3` held `3s`; disarms to `armed=0` at `running<=4, waiting==0` held `10s`). Broadcasts synchronized JSON control files atomically (`tmp + fsync + replace` local / `tmp + mv` SSH) to all `--ctrl-paths` in parallel, with `--dry-run`, `--once`, `--state-file`, optional `--at-calls-offset`, and `--disarm-on-exit`.
+- **B2 — Cross-Node Off-Node `GET /v1/spark/status` Heartbeat (`attach_ledger.py`, `kv_prewarm_hook.py`):** Added `POST /v1/spark/status/heartbeat` (`<= 64 KiB` cap, `60s` TTL, optional `SPARK_STATUS_API_KEY`) and fail-silent `15s` daemon reporting from non-`apiserver` nodes via `SPARK_ATTACH_REPORT_URL`, so off-node `GET /v1/spark/status` truthfully aggregates all reachable nodes (`on > idle > off`) while preserving zero-torch autoload.
+- **B3 — Container Log Rotation, CLI Hygiene & Live Cutover (`start.sh`, `.env.example`):** Added `--log-opt max-size=100m --log-opt max-file=3` (`DOCKER_LOG_MAX_SIZE`, `DOCKER_LOG_MAX_FILE`) to all `docker run` commands & `APISERVER_MODE=offnode` hints, plus `SPARK_ATTACH_REPORT_URL`, `SPARK_STATUS_API_KEY`, `SPARK_EXPERT_BUDGET_AUTOSHED`, and `AUTOSHED_*` configuration knobs. Live multimodal cutover verified at `MAX_NUM_SEQS=8` (`46,257` NVMe KV blocks / `11.84M` tokens preserved, `GET /v1/spark/status` `on=14 / idle=2 / off=0` with `0` fallbacks, Vision + PyAV `3/3 PASS`, `autoshed` live `armed=0`).
+
+---
+
 ## [v0.4.0] — 2026-12-16 (Zero-Sync Cross-Session Recall + 4-Level `qhash`, Single-CTA Expert Budget, F4 Tooling Suite, F5 Multi-Pair Cache Reuse & Multimodal `SLRU=64M`)
 
 ### F1 + F2 — Zero-Host-Sync Cross-Session Recall, 4-Level `qhash` & Non-Greedy Lossless (`patches/spark_ds41_trellismx/cross_session_copy_hook.py`, `results/ab-cross-session-v0.4.json`)

@@ -3,7 +3,7 @@
 <p align="center">
   <b>English</b> · <a href="README_CN.md">简体中文</a>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.4.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.4.0 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.4.1%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.4.1 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
   <img src="https://img.shields.io/badge/Cluster-Multi--Pair%20Cache%20Reuse%20%2B%20200GbE%20RoCEv2-181717?style=for-the-badge" alt="Multi-Pair Cache Reuse + 200GbE RoCEv2" />
@@ -15,7 +15,7 @@ Serve **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (763.2B total: 552B MoE CED + 1
 - **Zero-Host-Sync Speculative Stack (`v0.4.0`):** `b12x` P8 Gen-2 48-SM patch (`+8%–25.3%`) + online MXFP8 `lm_head` (`-315 MiB/rank`, `-12.1%` step latency) + `aux_stream` shared-expert overlap + Sparse `CopyDrafter=31` (**`210.7` `c=1` / `395.0 tok/s` `c=10`**) + **Zero-Sync Cross-Session Recall & 4-Level `qhash`** (**`287.85 tok/s` `2.85×` bit-exact JSON**, **`160.91 tok/s` `1.82×` Python**, **`T=0.7` lossless 27-tok bursts**, `+5.75%` cold prose with zero sync stalls).
 - **512K Context, Instant NVMe KV & Multi-Pair Fleet Scaling:** Zero-dep `io_uring` `O_DIRECT` **64 GiB Persistent NVMe KV Ring** + `POST /v1/kv/prewarm` (**`1.023 s` post-prewarm 500K TTFT = `135.4×` faster than cold**), plus **3-Layer Multi-Pair Cache Reuse** (`./start.sh router` prefix-affinity SSE router + L3 shared/peer `SKVB` KV block fetch + multi-replica `qhash` sync).
 - **Multimodal Vision + PyAV Video (`ENABLE_VISION=1`):** Production-verified at full **`524,288`** context with `SLRU=64 MiB` and Off-Node `--memory 8g` APIServer (`0.557 s` 3-image, `0.477 s` PyAV `libx264` MP4, **`14/14` quick eval + `3/3` vision PASS**).
-- **One-Command Ops & F4 Engineering Tooling:** `./start.sh` handles `doctor`, `download`, `quantize`, `serve` (`--memory 112g` + host `memguard`), `probe`, `attach` (`GET /v1/spark/status`), `breakdown` (multi-rank Chrome trace RoCE/compute skew), `tune` (business JSONL auto-tuner → `best.env`), `router`, `eval`, `bench`, and `realworld`.
+- **One-Command Ops, 14h Soak & F4 Engineering Tooling:** Production-soaked **`14h` (`2,580` reqs, `12.77M` in / `879K` out, `0` errors/OOM/`memguard`, `74.9%` RAM APC, `76.4%` NVMe KV hits, `69.6%` ticks `pos>=5`, `SLRU=64M` cutting NVMe IOPS `4,459 → 1,674`)**. `./start.sh` handles `doctor`, `download`, `quantize`, `serve` (`--memory 112g`, `100m×3` log rotation, host `memguard`), `probe`, `attach` (cross-node `GET /v1/spark/status` heartbeat), `autoshed` (hysteresis queue-relief daemon), `breakdown`, `tune`, `router`, `eval`, `bench`, and `realworld`.
 
 ---
 
@@ -97,6 +97,7 @@ ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 \
 ./start.sh breakdown <traces>    # multi-rank Chrome trace decode-step & critical-path RoCE skew analyzer
 ./start.sh tune --mode plan      # business-workload ablation tuner (plan|run|report|auto -> best.env)
 ./start.sh router                # Layer 1 multi-pair prefix-affinity + bounded-load SSE router
+./start.sh autoshed              # hysteresis queue-relief expert_budget daemon (lossless when idle)
 DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # CPU-only CI validation on macOS or Linux
 ```
 
@@ -126,13 +127,13 @@ start.sh, .env.example          Single-entrypoint TP=2 & multi-pair CLI (3 profi
 docs/ARCHITECTURE.md            Empirical quant study, UMA ledger, b12x/NVMe/expert_budget benchmarks, GB10 quirks
 docs/SPEED_SHOWCASE.md          Visual real-silicon speed showcase & copy-pasteable v0.4.0 examples
 docs/MULTI_PAIR_CLUSTER.md      3-layer multi-pair Spark cache reuse, transfer physics & router topologies
-CHANGELOG.md                    Verified v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0 silicon release history
+CHANGELOG.md                    Verified v0.1.0 -> v0.4.1 silicon release history & 14h soak summary
 csrc/                           sm_121a CUDA & C++17 io_uring kernels (expert_budget_kernel, kv_nvme_store,
                                 engram_lru_cache, b12x_gb10_opt.patch, fused_hadamard_mxfp8, trellismx_viterbi, DS41EPK2)
 patches/                        -1214 encoding patch + 16-hook vLLM/spark-ds41f/b12x runtime stack & F5 L2/L3 sync
 tools/                          ring_download.py, collect_hessians.py, quantize_trellismx.py, pack_expert_store.py
 scripts/                        benchmark_1214.py, eval_realworld_scenarios.py, spark_probe.py, step_breakdown.py,
-                                spark_tune.py, prefix_router.py, ci-validate.sh
+                                spark_tune.py, prefix_router.py, expert_budget_autoshed.py, ci-validate.sh
 evals/, tests/, results/        Quality/NIAH/DSML gate, offline/GPU test suites, raw JSON/MD proof artifacts
 docker/Dockerfile.1214          Reproducible spark-ds41f + b12x + PyAV + 4 native C++/CUDA .so container build
 ```

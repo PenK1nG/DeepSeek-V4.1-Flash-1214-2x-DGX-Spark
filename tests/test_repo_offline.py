@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "evals"))
 import benchmark_1214  # noqa: E402
 import eval_1214  # noqa: E402
 import eval_realworld_scenarios  # noqa: E402
+import expert_budget_autoshed  # noqa: E402
 import prefix_router  # noqa: E402
 import ring_download  # noqa: E402
 import spark_probe  # noqa: E402
@@ -387,6 +388,8 @@ class EnvTemplateTests(unittest.TestCase):
         required_keys = [
             "PROFILE=ram-3.04bpw",
             "DOCKER_MEMORY_LIMIT=112g",
+            "DOCKER_LOG_MAX_SIZE=100m",
+            "DOCKER_LOG_MAX_FILE=3",
             "MEMGUARD_ENABLE=1",
             "MEMGUARD_MIN_AVAIL_MIB=1200",
             "MEMGUARD_POLL_SEC=0.25",
@@ -435,6 +438,18 @@ class EnvTemplateTests(unittest.TestCase):
             "SPARK_EXPERT_BUDGET_MAX_M=512",
             "SPARK_EXPERT_BUDGET_CTRL=",
             "SPARK_ATTACH_DIR=",
+            "SPARK_ATTACH_REPORT_URL=",
+            "SPARK_STATUS_API_KEY=",
+            "SPARK_EXPERT_BUDGET_AUTOSHED=0",
+            "AUTOSHED_POLL_S=1.0",
+            "AUTOSHED_ARM_RUNNING=6",
+            "AUTOSHED_ARM_WAITING=1",
+            "AUTOSHED_TIER2_RUNNING=8",
+            "AUTOSHED_TIER2_WAITING=3",
+            "AUTOSHED_ARM_HOLD_S=3.0",
+            "AUTOSHED_DISARM_RUNNING=4",
+            "AUTOSHED_DISARM_HOLD_S=10.0",
+            "AUTOSHED_CTRL_PATHS=",
             "OMP_NUM_THREADS=2",
             "KV_NVME_ENABLE=",
             "KV_NVME_CAPACITY_GIB=64",
@@ -520,6 +535,9 @@ class EngineeringToolingF4Tests(unittest.TestCase):
         )
         self.assertEqual((r, w, kv), (3.0, 1.0, 0.42))
         self.assertEqual(prefix_router.run_offline_self_test(), 0)
+
+    def test_expert_budget_autoshed_offline_self_test(self) -> None:
+        self.assertEqual(expert_budget_autoshed.run_offline_self_test(), 0)
 
 
 if __name__ == "__main__":

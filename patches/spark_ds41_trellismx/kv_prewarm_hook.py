@@ -413,6 +413,49 @@ def execute_kv_blocks_fetch(
     return 200, encode_skvb_batch(items), "application/octet-stream"
 
 
+def execute_spark_status_heartbeat(
+    raw_body: bytes,
+    *,
+    headers: dict[str, str] | Any | None = None,
+    api_key: str | None = None,
+    ttl_s: float = 60.0,
+    now_mono: float | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Core handler for ``POST /v1/spark/status/heartbeat`` (<= 64 KiB cap, 60s TTL, optional auth)."""
+    import json
+    from .attach_ledger import (
+        MAX_HEARTBEAT_BYTES,
+        record_remote_heartbeat,
+        verify_status_api_key,
+    )
+
+    if not verify_status_api_key(headers, expected_key=api_key):
+        return 401, {"status": "error", "error": "Unauthorized"}
+    if not isinstance(raw_body, (bytes, bytearray, memoryview)):
+        return 400, {"status": "error", "error": "Raw JSON body required"}
+    if len(raw_body) > MAX_HEARTBEAT_BYTES:
+        return (
+            413,
+            {
+                "status": "error",
+                "error": f"Heartbeat payload exceeds {MAX_HEARTBEAT_BYTES} byte limit",
+            },
+        )
+    try:
+        data = json.loads(bytes(raw_body).decode("utf-8"))
+    except Exception as exc:
+        return 400, {"status": "error", "error": f"Invalid JSON body: {exc}"}
+    ok, err, rec = record_remote_heartbeat(data, now_mono=now_mono, ttl_s=ttl_s)
+    if not ok or rec is None:
+        return 400, {"status": "error", "error": err}
+    return 200, {
+        "status": "ok",
+        "node_id": rec["node_id"],
+        "pid": rec["pid"],
+        "role": rec["role"],
+    }
+
+
 def attach_kv_prewarm_router(app: Any) -> bool:
     """Attach KV prewarm, stats, spark status, and peer KV block routes to a FastAPI app."""
     if getattr(app, "_ds41_1214_kv_prewarm_attached", False):
@@ -475,6 +518,50 @@ def attach_kv_prewarm_router(app: Any) -> bool:
 
     spark_status_endpoint.__annotations__ = {"return": JSONResponse}
     router.add_api_route("/v1/spark/status", spark_status_endpoint, methods=["GET"])
+
+    async def spark_status_heartbeat_endpoint(raw_request):  # type: ignore[no-untyped-def]
+        from .attach_ledger import MAX_HEARTBEAT_BYTES, verify_status_api_key
+
+        if not verify_status_api_key(raw_request.headers):
+            return JSONResponse(status_code=401, content={"status": "error", "error": "Unauthorized"})
+        cl_hdr = raw_request.headers.get("content-length", "").strip()
+        if cl_hdr.isdigit() and int(cl_hdr) > MAX_HEARTBEAT_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "status": "error",
+                    "error": f"Heartbeat payload exceeds {MAX_HEARTBEAT_BYTES} byte limit",
+                },
+            )
+        buf = bytearray()
+        try:
+            async for chunk in raw_request.stream():
+                buf.extend(chunk)
+                if len(buf) > MAX_HEARTBEAT_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "status": "error",
+                            "error": f"Heartbeat payload exceeds {MAX_HEARTBEAT_BYTES} byte limit",
+                        },
+                    )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "error": f"Failed reading request body: {exc}"},
+            )
+        code, res = execute_spark_status_heartbeat(bytes(buf), headers=raw_request.headers)
+        return JSONResponse(status_code=code, content=res)
+
+    spark_status_heartbeat_endpoint.__annotations__ = {
+        "raw_request": Request,
+        "return": JSONResponse,
+    }
+    router.add_api_route(
+        "/v1/spark/status/heartbeat",
+        spark_status_heartbeat_endpoint,
+        methods=["POST"],
+    )
 
     async def kv_block_get_endpoint(sha256: str):  # type: ignore[no-untyped-def]
         code, body, hdrs = execute_kv_block_get(sha256)
@@ -544,6 +631,7 @@ def attach_kv_prewarm_router(app: Any) -> bool:
                     "POST /v1/kv/prewarm",
                     "GET /v1/kv/stats",
                     "GET /v1/spark/status",
+                    "POST /v1/spark/status/heartbeat",
                     "GET /v1/kv/blocks/{sha256}",
                     "POST /v1/kv/blocks/has",
                     "POST /v1/kv/blocks/fetch",

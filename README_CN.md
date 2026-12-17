@@ -3,7 +3,7 @@
 <p align="center">
   <a href="README.md">English</a> · <b>简体中文</b>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.4.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.4.0 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.4.1%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.4.1 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
   <img src="https://img.shields.io/badge/Cluster-Multi--Pair%20Cache%20Reuse%20%2B%20200GbE%20RoCEv2-181717?style=for-the-badge" alt="Multi-Pair Cache Reuse + 200GbE RoCEv2" />
@@ -15,7 +15,7 @@
 - **零同步投机加速栈（`v0.4.0`）：** `b12x` P8 Gen-2 48-SM 补丁（`+8%–25.3%`）+ 在线 MXFP8 `lm_head`（每卡省 `315 MiB`、单步降 `-12.1%`）+ `aux_stream` 共享专家重叠 + 稀疏 `CopyDrafter=31`（**`210.7` `c=1` / `395.0 tok/s` `c=10`**）+ **零主机同步跨会话召回 & 4 级 `qhash`**（**`287.85 tok/s` `2.85×` JSON 位精确**、**`160.91 tok/s` `1.82×` Python**、**`T=0.7` 无损 27-tok 连发**、冷纯文本 `+5.75%` 零卡顿）。
 - **512K 上下文、秒级 NVMe KV 与多对集群复用：** 零依赖 `io_uring` `O_DIRECT` **64 GiB 持久化 NVMe KV 环** + `POST /v1/kv/prewarm`（**跨重启 500K 查询仅 `1.023s` = 较冷启动快 `135.4×`**），叠加 **三层多对 Spark 缓存复用**（`./start.sh router` 前缀亲和 SSE 路由 + L3 共享/对等 `SKVB` KV 拉取 + 多副本 `qhash` 同步）。
 - **多模态视觉 + PyAV 视频（`ENABLE_VISION=1`）：** 在完整 **`524,288`** 上下文下实机跑通 `SLRU=64 MiB` + 离机 `--memory 8g` APIServer 生产配置（三图 `0.557s`、PyAV `libx264` 视频 `0.477s`，**`14/14` 快速质检 + `3/3` 视觉全过**）。
-- **一键运维与 F4 工程诊断套件：** 单入口 `./start.sh` 覆盖 `doctor`、`download`、`quantize`、`serve`（`--memory 112g` + 宿主机 `memguard`）、`probe`、`attach`（`GET /v1/spark/status`）、`breakdown`（多卡 Chrome trace 通信偏斜分析）、`tune`（业务 JSONL 自动调优 → `best.env`）、`router`、`eval`、`bench` 与 `realworld`。
+- **一键运维、14 小时实测稳态与 F4 工程套件：** 已通过 **`14 小时`真实生产压测（`2,580` 次请求、`12.77M` 输入 / `879K` 输出、`0` 错误/OOM/`memguard` 强杀、`74.9%` RAM APC、`76.4%` NVMe KV 命中、`69.6%` 步命中 `pos>=5`、`SLRU=64M` 将 NVMe IOPS 从 `4,459` 降至 `1,674`）**。`./start.sh` 覆盖 `doctor`、`download`、`quantize`、`serve`（`--memory 112g`、`100m×3` 日志轮转、宿主机 `memguard`）、`probe`、`attach`（跨节点 `GET /v1/spark/status` 心跳聚合）、`autoshed`（滞回队列泄压守护进程）、`breakdown`、`tune`、`router`、`eval`、`bench` 与 `realworld`。
 
 ---
 
@@ -97,6 +97,7 @@ ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 \
 ./start.sh breakdown <traces>    # 多卡 PyTorch Chrome trace 解码步耗时与 RoCE 通信偏斜分析
 ./start.sh tune --mode plan      # 业务 JSONL 负载自动化消融调优（plan|run|report|auto -> best.env）
 ./start.sh router                # Layer 1 多对 Spark 前缀亲和 + 有界负载 SSE 路由
+./start.sh autoshed              # 滞回队列泄压 expert_budget 守护进程（空闲保持完全无损）
 DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # 在 macOS/Linux 上无 GPU 离线校验
 ```
 
@@ -126,12 +127,12 @@ start.sh, .env.example          单入口 TP=2 与多对集群运维 CLI（三�
 docs/ARCHITECTURE.md            量化选型研究、GB10 UMA 账本、b12x/NVMe/expert_budget 微基准与避坑清单
 docs/SPEED_SHOWCASE.md          v0.4.0 真机速度可视化展示与 6 大可复制端到端示例
 docs/MULTI_PAIR_CLUSTER.md      多对 2× Spark 集群三层缓存复用架构、跨对传输物理与路由部署指南
-CHANGELOG.md                    v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0 真机迭代记录
+CHANGELOG.md                    v0.1.0 -> v0.4.1 真机迭代记录与 14 小时生产稳态压测总结
 csrc/                           sm_121a CUDA 与 C++17 io_uring 内核（expert_budget_kernel、NVMe KV、Engram SLRU、b12x Gen-2 等）
 patches/                        -1214 分词补丁与 16 项 vLLM/spark-ds41f/b12x 运行时钩子及 F5 L2/L3 同步
 tools/                          ring_download.py、collect_hessians.py、quantize_trellismx.py、pack_expert_store.py
 scripts/                        benchmark_1214.py、eval_realworld_scenarios.py、spark_probe.py、step_breakdown.py、
-                                spark_tune.py、prefix_router.py、ci-validate.sh
+                                spark_tune.py、prefix_router.py、expert_budget_autoshed.py、ci-validate.sh
 evals/, tests/, results/        质量/NIAH/DSML 验收、离线与 GPU 单测、全部真机 JSON/MD 原始数据
 docker/Dockerfile.1214          可复现 spark-ds41f + b12x + PyAV + 4 个原生 C++/CUDA .so 容器构建文件
 ```

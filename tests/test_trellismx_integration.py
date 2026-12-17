@@ -2952,9 +2952,11 @@ class TestV03EngineUpgradesOffline(unittest.TestCase):
             self.assertEqual(merged["expert_budget_hook"]["status"], "idle")
             self.assertEqual(merged["cross_session_copy_hook"]["fallbacks"], 3)
 
+            from patches.spark_ds41_trellismx.attach_ledger import STACK_VERSION
+
             payload = build_spark_status_payload(attach_dir=tmp)
             self.assertEqual(payload["schema_version"], 1)
-            self.assertEqual(payload["version"], "v0.4.0")
+            self.assertEqual(payload["version"], STACK_VERSION)
             self.assertIn("hooks", payload)
             self.assertIn("processes", payload)
             self.assertIn("summary", payload)
@@ -2975,7 +2977,7 @@ class TestV03EngineUpgradesOffline(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             body = json.loads(resp.body.decode("utf-8"))
             self.assertEqual(body["schema_version"], 1)
-            self.assertEqual(body["version"], "v0.4.0")
+            self.assertEqual(body["version"], STACK_VERSION)
 
         # 4. Zero-torch autoload invariant across all v0.4.0 modules
         env = dict(os.environ)
@@ -3545,6 +3547,247 @@ class TestV03EngineUpgradesOffline(unittest.TestCase):
             hit_from_b = bank_a.probe_qhash(prompt_b)
             self.assertIsNotNone(hit_from_b)
             self.assertEqual(list(hit_from_b.continuation[:10]), output_b[:10])
+
+    def test_v041_cross_node_status_heartbeat_merge_ttl_and_cap(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import json
+        import tempfile
+        import threading
+        from patches.spark_ds41_trellismx.attach_ledger import (
+            AttachLedger,
+            MAX_HEARTBEAT_BYTES,
+            STACK_VERSION,
+            build_spark_status_payload,
+            clear_remote_heartbeats,
+            get_attach_ledger,
+            merge_process_ledgers,
+            post_attach_heartbeat_once,
+            start_attach_heartbeat_reporter,
+        )
+        from patches.spark_ds41_trellismx.kv_prewarm_hook import (
+            execute_spark_status_heartbeat,
+        )
+
+        clear_remote_heartbeats()
+        orig_ledger = get_attach_ledger()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Local APIServer ledger sees cross_session_copy_hook as `idle` (enabled=False)
+                orig_ledger.record(
+                    "cross_session_copy_hook",
+                    "idle",
+                    reason="off-node apiserver",
+                    detail={"enabled": False, "apiserver_only": True},
+                    flush=False,
+                )
+                orig_ledger.record("kv_prewarm_router_hook", "on", flush=False)
+
+                # 1. Auth guard (optional SPARK_STATUS_API_KEY)
+                hb_head = {
+                    "schema_version": 1,
+                    "node_id": "head-node-0",
+                    "pid": 223,
+                    "role": "worker",
+                    "tp_rank": 0,
+                    "updated_at": 1700000000.0,
+                    "hooks": {
+                        "cross_session_copy_hook": {
+                            "status": "on",
+                            "reason": "",
+                            "fix": "",
+                            "fallbacks": 1,
+                            "detail": {"enabled": True, "anchor_check_len": 4},
+                        },
+                        "loader_hook": {
+                            "status": "on",
+                            "reason": "",
+                            "fix": "",
+                            "fallbacks": 0,
+                            "detail": {},
+                        },
+                    },
+                }
+                raw_hb = json.dumps(hb_head).encode("utf-8")
+                c_unauth, _ = execute_spark_status_heartbeat(
+                    raw_hb, headers={}, api_key="secret-xyz", now_mono=100.0
+                )
+                self.assertEqual(c_unauth, 401)
+                c_ok, res_ok = execute_spark_status_heartbeat(
+                    raw_hb,
+                    headers={"Authorization": "Bearer secret-xyz"},
+                    api_key="secret-xyz",
+                    now_mono=100.0,
+                )
+                self.assertEqual(c_ok, 200)
+                self.assertEqual(res_ok["node_id"], "head-node-0")
+                self.assertEqual(res_ok["pid"], 223)
+
+                # Also accept X-Spark-Status-Key for worker-node-1
+                hb_worker = {
+                    "schema_version": 1,
+                    "node_id": "worker-node-1",
+                    "pid": 1,
+                    "role": "engine_core",
+                    "tp_rank": 1,
+                    "hooks": {
+                        "cross_session_copy_hook": {
+                            "status": "on",
+                            "fallbacks": 0,
+                            "detail": {"enabled": True},
+                        }
+                    },
+                }
+                c_w, _ = execute_spark_status_heartbeat(
+                    json.dumps(hb_worker).encode("utf-8"),
+                    headers={"X-Spark-Status-Key": "secret-xyz"},
+                    api_key="secret-xyz",
+                    now_mono=105.0,
+                )
+                self.assertEqual(c_w, 200)
+
+                # 2. 64 KiB body cap returns 413
+                oversized = b"{" + (b" " * MAX_HEARTBEAT_BYTES) + b"}"
+                c_big, _ = execute_spark_status_heartbeat(
+                    oversized, headers={"Authorization": "Bearer secret-xyz"}, api_key="secret-xyz"
+                )
+                self.assertEqual(c_big, 413)
+
+                # 3. Invalid node_id / pid / JSON returns 400
+                c_bad_node, _ = execute_spark_status_heartbeat(
+                    json.dumps({"node_id": "..", "pid": 1, "hooks": {}}).encode("utf-8"),
+                    api_key="",
+                )
+                self.assertEqual(c_bad_node, 400)
+                c_bad_pid, _ = execute_spark_status_heartbeat(
+                    json.dumps({"node_id": "n1", "pid": -5, "hooks": {}}).encode("utf-8"),
+                    api_key="",
+                )
+                self.assertEqual(c_bad_pid, 400)
+
+                # 4. Merge precedence `on > idle > off` AND higher-rank detail keys preserved!
+                status_fresh = build_spark_status_payload(
+                    attach_dir=tmp, heartbeat_ttl_s=60.0, now_mono=120.0
+                )
+                self.assertEqual(status_fresh["version"], STACK_VERSION)
+                self.assertIn("head-node-0", status_fresh["nodes"])
+                self.assertIn("worker-node-1", status_fresh["nodes"])
+                self.assertEqual(status_fresh["remote_processes"], 2)
+                cs_info = status_fresh["hooks"]["cross_session_copy_hook"]
+                self.assertEqual(cs_info["status"], "on")
+                self.assertTrue(cs_info["detail"]["enabled"], "idle apiserver must NOT overwrite worker enabled=True")
+                self.assertEqual(cs_info["detail"]["anchor_check_len"], 4)
+                self.assertTrue(cs_info["detail"]["apiserver_only"])
+                self.assertEqual(cs_info["fallbacks"], 1)
+                self.assertEqual(status_fresh["hooks"]["loader_hook"]["status"], "on")
+
+                # Verify merge_process_ledgers regardless of process ordering (on before idle)
+                m_rev = merge_process_ledgers([hb_head, orig_ledger.snapshot()])
+                self.assertTrue(m_rev["cross_session_copy_hook"]["detail"]["enabled"])
+
+                # 5. TTL expiry (60s): head-node-0 (t=100) expires at t=161, worker-node-1 (t=105) still alive!
+                status_mid = build_spark_status_payload(
+                    attach_dir=tmp, heartbeat_ttl_s=60.0, now_mono=161.0
+                )
+                self.assertNotIn("head-node-0", status_mid["nodes"])
+                self.assertIn("worker-node-1", status_mid["nodes"])
+                self.assertEqual(status_mid["remote_processes"], 1)
+
+                # Both expire at t=170 -> falls back cleanly to local APIServer `idle`
+                status_exp = build_spark_status_payload(
+                    attach_dir=tmp, heartbeat_ttl_s=60.0, now_mono=170.0
+                )
+                self.assertEqual(status_exp["remote_processes"], 0)
+                self.assertEqual(status_exp["hooks"]["cross_session_copy_hook"]["status"], "idle")
+
+                # 6. End-to-end HTTP POST via post_attach_heartbeat_once + daemon skip on apiserver role
+                received: list[dict[str, object]] = []
+
+                class _HBHandler(BaseHTTPRequestHandler):
+                    def log_message(self, fmt, *args):
+                        return
+
+                    def do_POST(self):
+                        ln = int(self.headers.get("Content-Length", "0"))
+                        raw = self.rfile.read(ln)
+                        code, body = execute_spark_status_heartbeat(
+                            raw, headers=dict(self.headers.items()), api_key="k123", now_mono=200.0
+                        )
+                        if code == 200:
+                            received.append(body)
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps(body).encode("utf-8"))
+
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), _HBHandler)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    sub_ledger = AttachLedger(attach_dir="off")
+                    sub_ledger.record("quant_hook", "on")
+                    url = f"http://127.0.0.1:{port}/v1/spark/status/heartbeat"
+                    self.assertTrue(
+                        post_attach_heartbeat_once(url, api_key="k123", ledger=sub_ledger)
+                    )
+                    self.assertEqual(len(received), 1)
+                    # Wrong key returns False fail-silently without raising
+                    self.assertFalse(
+                        post_attach_heartbeat_once(url, api_key="wrong", ledger=sub_ledger)
+                    )
+                    # APIServer role must NOT spawn heartbeat reporter unless allow_apiserver=True
+                    old_role = os.environ.get("SPARK_ATTACH_ROLE")
+                    os.environ["SPARK_ATTACH_ROLE"] = "apiserver"
+                    try:
+                        self.assertFalse(start_attach_heartbeat_reporter(report_url=url))
+                    finally:
+                        if old_role is None:
+                            os.environ.pop("SPARK_ATTACH_ROLE", None)
+                        else:
+                            os.environ["SPARK_ATTACH_ROLE"] = old_role
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                # Unreachable URL fails silently
+                self.assertFalse(
+                    post_attach_heartbeat_once(
+                        "http://127.0.0.1:1/v1/spark/status/heartbeat", timeout_s=0.2
+                    )
+                )
+
+                # 7. Shared SPARK_REPLICA_ID across Head/Worker/APIServer produces distinct node_ids
+                from patches.spark_ds41_trellismx.attach_ledger import detect_node_id
+
+                saved_env = {
+                    k: os.environ.get(k)
+                    for k in ("SPARK_NODE_ID", "SPARK_REPLICA_ID", "NODE_RANK", "SPARK_ATTACH_ROLE")
+                }
+                try:
+                    os.environ.pop("SPARK_NODE_ID", None)
+                    os.environ["SPARK_REPLICA_ID"] = "pair-a"
+                    os.environ["NODE_RANK"] = "0"
+                    os.environ["SPARK_ATTACH_ROLE"] = "worker"
+                    id_r0 = detect_node_id()
+                    os.environ["NODE_RANK"] = "1"
+                    id_r1 = detect_node_id()
+                    os.environ.pop("NODE_RANK", None)
+                    os.environ["SPARK_ATTACH_ROLE"] = "apiserver"
+                    id_api = detect_node_id()
+                    self.assertEqual(id_r0, "pair-a-r0")
+                    self.assertEqual(id_r1, "pair-a-r1")
+                    self.assertEqual(id_api, "pair-a-api")
+                    self.assertEqual(len({id_r0, id_r1, id_api}), 3)
+                    os.environ["SPARK_NODE_ID"] = "custom-head-0"
+                    self.assertEqual(detect_node_id(), "custom-head-0")
+                finally:
+                    for k, v in saved_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+        finally:
+            clear_remote_heartbeats()
 
 
 if __name__ == "__main__":

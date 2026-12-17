@@ -73,6 +73,7 @@
 #    ./start.sh breakdown [args...] # multi-rank Chrome trace decode-step & RoCE skew analyzer
 #    ./start.sh tune      [args...] # business-workload ablation tuner (plan|run|report|auto)
 #    ./start.sh router    [args...] # Layer 1 multi-pair prefix-affinity + bounded-load SSE router
+#    ./start.sh autoshed  [args...] # hysteresis-gated queue-relief expert_budget autoshed daemon
 #    DRY_RUN=1 ./start.sh <cmd>     # validate config & print planned commands without touching hosts
 #
 #  Drop-in 1017 Gateway Compatibility (:8089 -> 127.0.0.1:8001):
@@ -237,6 +238,8 @@ WORKER_CONTAINER="${WORKER_CONTAINER:-deepseek-v41-1214-worker}"
 # Hard GB10 UMA container cap + host memguard watchdog (required because GB10
 # CUDA nvmap/graph allocations bypass Docker's --memory cgroup limit; #172/#173)
 DOCKER_MEMORY_LIMIT="${DOCKER_MEMORY_LIMIT:-112g}"
+DOCKER_LOG_MAX_SIZE="${DOCKER_LOG_MAX_SIZE:-100m}"
+DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"
 MEMGUARD_ENABLE="${MEMGUARD_ENABLE:-1}"
 # Real-silicon GB10 floor: graph capture dips head MemAvailable to ~1,722 MiB
 # transiently before reclaiming to 2.3-2.4 GiB steady (502K prefill dips to 1,825 MiB).
@@ -337,6 +340,19 @@ SPARK_EXPERT_BUDGET_MAX_M="${SPARK_EXPERT_BUDGET_MAX_M:-512}"
 SPARK_EXPERT_BUDGET_CTRL="${SPARK_EXPERT_BUDGET_CTRL:-}"
 SPARK_ATTACH_DIR="${SPARK_ATTACH_DIR:-${HOME}/.cache/deepseek-v41-1214/attach}"
 WORKER_ATTACH_DIR="${WORKER_ATTACH_DIR:-}"
+SPARK_ATTACH_REPORT_URL="${SPARK_ATTACH_REPORT_URL:-}"
+SPARK_STATUS_API_KEY="${SPARK_STATUS_API_KEY:-}"
+# v0.4.1 Hysteresis-gated queue-relief autoshed daemon (`./start.sh autoshed`)
+SPARK_EXPERT_BUDGET_AUTOSHED="${SPARK_EXPERT_BUDGET_AUTOSHED:-0}"
+AUTOSHED_POLL_S="${AUTOSHED_POLL_S:-1.0}"
+AUTOSHED_ARM_RUNNING="${AUTOSHED_ARM_RUNNING:-6}"
+AUTOSHED_ARM_WAITING="${AUTOSHED_ARM_WAITING:-1}"
+AUTOSHED_TIER2_RUNNING="${AUTOSHED_TIER2_RUNNING:-8}"
+AUTOSHED_TIER2_WAITING="${AUTOSHED_TIER2_WAITING:-3}"
+AUTOSHED_ARM_HOLD_S="${AUTOSHED_ARM_HOLD_S:-3.0}"
+AUTOSHED_DISARM_RUNNING="${AUTOSHED_DISARM_RUNNING:-4}"
+AUTOSHED_DISARM_HOLD_S="${AUTOSHED_DISARM_HOLD_S:-10.0}"
+AUTOSHED_CTRL_PATHS="${AUTOSHED_CTRL_PATHS:-}"
 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 
 # Persistent NVMe 500K KV Ring Store (csrc/kv_nvme_store + /v1/kv/prewarm)
@@ -573,7 +589,7 @@ validate_config() {
     auto|mxfp8|scaled_mm|0|off|false) ;;
     *) error "SPARK_LM_HEAD_FP8 must be auto|mxfp8|scaled_mm|0 (got '${SPARK_LM_HEAD_FP8}')"; exit 1 ;;
   esac
-  for bool_var in SPARK_CROSS_SESSION_COPY SPARK_CROSS_SESSION_QHASH SPARK_CROSS_SESSION_NONGREEDY SPARK_EXPERT_BUDGET; do
+  for bool_var in SPARK_CROSS_SESSION_COPY SPARK_CROSS_SESSION_QHASH SPARK_CROSS_SESSION_NONGREEDY SPARK_EXPERT_BUDGET SPARK_EXPERT_BUDGET_AUTOSHED; do
     case "${!bool_var}" in
       0|1|true|false|on|off) ;;
       *) error "${bool_var} must be 0|1|true|false|on|off (got '${!bool_var}')"; exit 1 ;;
@@ -603,7 +619,9 @@ validate_config() {
     "${SPARK_EXPERT_BUDGET_KCAP}" \
     "${SPARK_EXPERT_BUDGET_MAX_M}" \
     "${ROUTER_PORT}" \
-    "${ROUTER_MAX_INFLIGHT_SKEW}" <<'PY'
+    "${ROUTER_MAX_INFLIGHT_SKEW}" \
+    "${DOCKER_LOG_MAX_FILE}" \
+    "${DOCKER_LOG_MAX_SIZE}" <<'PY'
 import re
 import sys
 
@@ -629,6 +647,8 @@ eb_kcap = int(sys.argv[19])
 eb_max_m = int(sys.argv[20])
 router_port = int(sys.argv[21])
 router_skew = int(sys.argv[22])
+log_max_file = int(sys.argv[23])
+log_max_size = sys.argv[24].strip()
 
 assert 0.0 <= enc_pin <= 1.0, f"ENC_PIN_RATIO must be in [0.0, 1.0], got {enc_pin}"
 assert 1 <= qd <= 128, f"NVME_URING_QD must be in [1, 128], got {qd}"
@@ -648,6 +668,8 @@ assert 0 <= eb_kcap <= 384, f"SPARK_EXPERT_BUDGET_KCAP must be in [0, 384], got 
 assert 1 <= eb_max_m <= 4096, f"SPARK_EXPERT_BUDGET_MAX_M must be in [1, 4096], got {eb_max_m}"
 assert 1 <= router_port <= 65535, f"ROUTER_PORT must be in [1, 65535], got {router_port}"
 assert 1 <= router_skew <= 64, f"ROUTER_MAX_INFLIGHT_SKEW must be in [1, 64], got {router_skew}"
+assert 1 <= log_max_file <= 50, f"DOCKER_LOG_MAX_FILE must be in [1, 50], got {log_max_file}"
+assert re.fullmatch(r"\d+[kKmMgG]", log_max_size), f"DOCKER_LOG_MAX_SIZE must match e.g. 100m (got {log_max_size!r})"
 
 m = re.fullmatch(r"(\d+)([gGmM])", mem_limit)
 assert m, f"DOCKER_MEMORY_LIMIT must be a safe GB10 cap like 112g (got {mem_limit!r})"
@@ -1296,6 +1318,12 @@ build_common_docker_env_args() {
   if [[ -n "${SPARK_KV_PEER_TIMEOUT_S}" ]]; then
     COMMON_DOCKER_ENV+=(-e "SPARK_KV_PEER_TIMEOUT_S=${SPARK_KV_PEER_TIMEOUT_S}")
   fi
+  if [[ -n "${SPARK_ATTACH_REPORT_URL}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_ATTACH_REPORT_URL=${SPARK_ATTACH_REPORT_URL}")
+  fi
+  if [[ -n "${SPARK_STATUS_API_KEY}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_STATUS_API_KEY=${SPARK_STATUS_API_KEY}")
+  fi
 }
 
 # ---- Subcommand: download (multi-node 200GbE work-stealing ring) ------------
@@ -1769,6 +1797,8 @@ launch() {
     --network host --ipc host --gpus all
     --memory "${DOCKER_MEMORY_LIMIT}"
     --memory-swap "${DOCKER_MEMORY_LIMIT}"
+    --log-opt "max-size=${DOCKER_LOG_MAX_SIZE}"
+    --log-opt "max-file=${DOCKER_LOG_MAX_FILE}"
     --shm-size 32g
     --security-opt seccomp=unconfined
     ${rdma_docker_flags[@]+"${rdma_docker_flags[@]}"}
@@ -1807,6 +1837,8 @@ launch() {
     --network host --ipc host --gpus all
     --memory "${DOCKER_MEMORY_LIMIT}"
     --memory-swap "${DOCKER_MEMORY_LIMIT}"
+    --log-opt "max-size=${DOCKER_LOG_MAX_SIZE}"
+    --log-opt "max-file=${DOCKER_LOG_MAX_FILE}"
     --shm-size 32g
     --security-opt seccomp=unconfined
     ${rdma_docker_flags[@]+"${rdma_docker_flags[@]}"}
@@ -1855,8 +1887,11 @@ launch() {
       if [[ -n "${SPARK_KV_SHARED_DIR}" ]]; then
         offnode_kv_shared_flags=" -v ${SPARK_KV_SHARED_DIR}:/var/cache/deepseek-kv-shared -e SPARK_KV_SHARED_DIR=/var/cache/deepseek-kv-shared"
       fi
+      if [[ -n "${SPARK_STATUS_API_KEY}" ]]; then
+        offnode_kv_shared_flags="${offnode_kv_shared_flags} -e 'SPARK_STATUS_API_KEY=<set-your-key>'"
+      fi
       info "[DRY_RUN] Off-node CPU APIServer (run on 3rd host — --memory ${APISERVER_MEMORY_LIMIT}, 0 MiB GPU, frees +1.57 GiB UMA on head):"
-      info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
+      info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
     fi
     if [[ "${MEMGUARD_ENABLE}" == "1" ]]; then
       info "[DRY_RUN] Host memguard watchdogs on head & ${WORKER_SSH}: SIGKILL container if MemAvailable < ${MEMGUARD_MIN_AVAIL_MIB} MiB (poll ${MEMGUARD_POLL_SEC}s)"
@@ -1947,8 +1982,11 @@ wait_ready() {
         if [[ -n "${SPARK_KV_SHARED_DIR}" ]]; then
           offnode_kv_shared_flags=" -v ${SPARK_KV_SHARED_DIR}:/var/cache/deepseek-kv-shared -e SPARK_KV_SHARED_DIR=/var/cache/deepseek-kv-shared"
         fi
+        if [[ -n "${SPARK_STATUS_API_KEY}" ]]; then
+          offnode_kv_shared_flags="${offnode_kv_shared_flags} -e 'SPARK_STATUS_API_KEY=<set-your-key>'"
+        fi
         info "Launch off-node CPU APIServer on your 3rd host (--memory ${APISERVER_MEMORY_LIMIT}, 0 MiB GPU, frees +1.57 GiB UMA on head):"
-        info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
+        info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
         return 0
       fi
       if ! docker ps --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
@@ -2271,6 +2309,32 @@ cmd_router() {
     ${extra[@]+"${extra[@]}"}
 }
 
+cmd_autoshed() {
+  local extra=("$@")
+  local metrics_url="${AUTOSHED_METRICS_URL:-http://127.0.0.1:${PORT}/metrics}"
+  local ctrl_args=()
+  [[ -n "${AUTOSHED_CTRL_PATHS}" ]] && ctrl_args=(--ctrl-paths "${AUTOSHED_CTRL_PATHS}")
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    info "[DRY_RUN] python3 ${SCRIPT_DIR}/scripts/expert_budget_autoshed.py --metrics-url ${metrics_url} --poll-s ${AUTOSHED_POLL_S} --arm-running ${AUTOSHED_ARM_RUNNING} --arm-waiting ${AUTOSHED_ARM_WAITING} --tier2-running ${AUTOSHED_TIER2_RUNNING} --tier2-waiting ${AUTOSHED_TIER2_WAITING} --arm-hold-s ${AUTOSHED_ARM_HOLD_S} --disarm-running ${AUTOSHED_DISARM_RUNNING} --disarm-hold-s ${AUTOSHED_DISARM_HOLD_S} ${ctrl_args[*]+"${ctrl_args[*]}"} ${extra[*]+"${extra[*]}"}"
+    return 0
+  fi
+  local auth_args=()
+  [[ -n "${EFFECTIVE_API_KEY}" ]] && auth_args=(--api-key "${EFFECTIVE_API_KEY}")
+  exec python3 "${SCRIPT_DIR}/scripts/expert_budget_autoshed.py" \
+    --metrics-url "${metrics_url}" \
+    --poll-s "${AUTOSHED_POLL_S}" \
+    --arm-running "${AUTOSHED_ARM_RUNNING}" \
+    --arm-waiting "${AUTOSHED_ARM_WAITING}" \
+    --tier2-running "${AUTOSHED_TIER2_RUNNING}" \
+    --tier2-waiting "${AUTOSHED_TIER2_WAITING}" \
+    --arm-hold-s "${AUTOSHED_ARM_HOLD_S}" \
+    --disarm-running "${AUTOSHED_DISARM_RUNNING}" \
+    --disarm-hold-s "${AUTOSHED_DISARM_HOLD_S}" \
+    ${ctrl_args[@]+"${ctrl_args[@]}"} \
+    ${auth_args[@]+"${auth_args[@]}"} \
+    ${extra[@]+"${extra[@]}"}
+}
+
 # ---- CLI dispatch -----------------------------------------------------------
 ACTION="${1:-serve}"
 case "${ACTION}" in
@@ -2278,10 +2342,10 @@ case "${ACTION}" in
     sed -n '2,${/^#/!{/^$/!q;};p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
-  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router) ;;
+  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed) ;;
   *)
     error "unknown command: ${ACTION}"
-    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|--help]" >&2
+    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed|--help]" >&2
     exit 1
     ;;
 esac
@@ -2306,4 +2370,5 @@ case "${ACTION}" in
   breakdown) shift; cmd_breakdown "$@" ;;
   tune)      shift; cmd_tune "$@" ;;
   router)    shift; cmd_router "$@" ;;
+  autoshed)  shift; cmd_autoshed "$@" ;;
 esac
