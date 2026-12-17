@@ -216,10 +216,11 @@ if printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 1"
 else
   bad "APISERVER_MODE=offnode missing DP-local 1/0, --memory 8g, or DP RPC wait_ready"
 fi
-serve_vision="$(DRY_RUN=1 ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve 2>&1 | tr -d '\\' || true)"
+serve_vision="$(DRY_RUN=1 ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=10 MAX_NUM_BATCHED_TOKENS=2048 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve 2>&1 | tr -d '\\' || true)"
 if ! printf '%s\n' "${serve_vision}" | grep -Fq -- "--language-model-only" \
    && printf '%s\n' "${serve_vision}" | grep -Fq -- "SPARK_ENGRAM_SLRU=1" \
    && printf '%s\n' "${serve_vision}" | grep -Fq -- "SPARK_ENGRAM_SLRU_BUDGET_MIB=64" \
+   && printf '%s\n' "${serve_vision}" | grep -Fq -- "--max-num-seqs 10" \
    && printf '%s\n' "${serve_vision}" | grep -Fq -- "MemAvailable < 768 MiB"; then
   ok "ENABLE_VISION=1 multimodal recipe auto-selects SPARK_ENGRAM_SLRU_BUDGET_MIB=64 cleanly"
 else

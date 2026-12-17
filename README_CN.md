@@ -15,7 +15,7 @@
 - **零同步投机加速栈（`v0.4.0`）：** `b12x` P8 Gen-2 48-SM 补丁（`+8%–25.3%`）+ 在线 MXFP8 `lm_head`（每卡省 `315 MiB`、单步降 `-12.1%`）+ `aux_stream` 共享专家重叠 + 稀疏 `CopyDrafter=31`（**`210.7` `c=1` / `395.0 tok/s` `c=10`**）+ **零主机同步跨会话召回 & 4 级 `qhash`**（**`287.85 tok/s` `2.85×` JSON 位精确**、**`160.91 tok/s` `1.82×` Python**、**`T=0.7` 无损 27-tok 连发**、冷纯文本 `+5.75%` 零卡顿）。
 - **512K 上下文、秒级 NVMe KV 与多对集群复用：** 零依赖 `io_uring` `O_DIRECT` **64 GiB 持久化 NVMe KV 环** + `POST /v1/kv/prewarm`（**跨重启 500K 查询仅 `1.023s` = 较冷启动快 `135.4×`**），叠加 **三层多对 Spark 缓存复用**（`./start.sh router` 前缀亲和 SSE 路由 + L3 共享/对等 `SKVB` KV 拉取 + 多副本 `qhash` 同步）。
 - **多模态视觉 + PyAV 视频（`ENABLE_VISION=1`）：** 在完整 **`524,288`** 上下文下实机跑通 `SLRU=64 MiB` + 离机 `--memory 8g` APIServer 生产配置（三图 `0.557s`、PyAV `libx264` 视频 `0.477s`，**`14/14` 快速质检 + `3/3` 视觉全过**）。
-- **一键运维、14 小时实测稳态与 F4 工程套件：** 已通过 **`14 小时`真实生产压测（`2,580` 次请求、`12.77M` 输入 / `879K` 输出、`0` 错误/OOM/`memguard` 强杀、`74.9%` RAM APC、`76.4%` NVMe KV 命中、`69.6%` 步命中 `pos>=5`、`SLRU=64M` 将 NVMe IOPS 从 `4,459` 降至 `1,674`）**。`./start.sh` 覆盖 `doctor`、`download`、`quantize`、`serve`（`--memory 112g`、`100m×3` 日志轮转、宿主机 `memguard`）、`probe`、`attach`（跨节点 `GET /v1/spark/status` 心跳聚合）、`autoshed`（滞回队列泄压守护进程）、`breakdown`、`tune`、`router`、`eval`、`bench` 与 `realworld`。
+- **一键运维、稳态压测与 F4 工程套件：** 已通过 **`14 小时`真实生产压测（`2,580` 次请求、`12.77M` 输入 / `879K` 输出、`0` 错误/OOM/`memguard` 强杀、`74.9%` RAM APC、`76.4%` NVMe KV 命中、`69.6%` 步命中 `pos>=5`、`SLRU=64M` 将 NVMe IOPS 从 `4,459` 降至 `1,674`）** 及 **10 分钟 `c=10/12` 多模态长上下文高压压测（`129/129` 全过、`1.89M` 输入 / 均值 `14.7K`、`0` 抢占/OOM、Head 最低 `1,278 MiB`、完整三级 `autoshed` `1.0→0.95→0.90→1.0`，[`RESULTS-V0.4.1-SOAK-10M.md`](results/RESULTS-V0.4.1-SOAK-10M.md)）**。`./start.sh` 覆盖 `doctor`、`download`、`quantize`、`serve`（`--memory 112g`、`100m×3` 日志轮转、宿主机 `memguard`）、`probe`、`attach`（跨节点 `GET /v1/spark/status` 心跳聚合）、`autoshed`（滞回队列泄压守护进程）、`breakdown`、`tune`、`router`、`eval`、`bench` 与 `realworld`。
 
 ---
 
@@ -89,7 +89,7 @@ cp .env.example .env             # 配置 HEAD_CX7_IP、WORKER_CX7_IP、WORKER_H
 
 ```bash
 # 多模态 524K 生产启动（文本 + 多图 + PyAV 视频；建议配合离机 --memory 8g APIServer）
-ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=6 MAX_NUM_BATCHED_TOKENS=2048 \
+ENABLE_VISION=1 KV_CACHE_GIB=0.68 MAX_NUM_SEQS=10 MAX_NUM_BATCHED_TOKENS=2048 \
   SPARK_ENGRAM_SLRU_BUDGET_MIB=64 MEMGUARD_MIN_AVAIL_MIB=768 ./start.sh serve
 
 ./start.sh probe                 # 无 GPU 静态预检（13 个钩子、6 个底层库与引擎 AST 签名）
@@ -108,7 +108,7 @@ DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # 在 macOS/Linux �
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `PROFILE` | `ram-3.04bpw` | `ram-3.04bpw`（40L 均衡 TrellisMX + 3L DSpark）\| `ram-3.14bpw`（36L + 4L 原生）\| `native-4.25bpw`（零量化归档） |
-| `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128`（视觉 `64`） | `1` = 原生 ViT + PyAV 视频（搭配 `KV=0.68`, `SEQS=6`, `M=2048`, `SLRU=64 MiB`, `MEMGUARD=768`）；纯文本默认 `128 MiB` |
+| `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128`（视觉 `64`） | `1` = 原生 ViT + PyAV 视频（搭配 `KV=0.68`, `SEQS=10`, `M=2048`, `SLRU=64 MiB`, `MEMGUARD=768`）；纯文本默认 `128 MiB` |
 | `KV_NVME_ENABLE` / `KV_NVME_CAPACITY_GIB` | `1` / `64` | 零依赖 `io_uring` `O_DIRECT` 持久化 NVMe 500K KV 环（`SparkNVMeOffloadingSpec` + `POST /v1/kv/prewarm`） |
 | `SPARK_CROSS_SESSION_COPY` / `QHASH` / `NONGREEDY` | `0` / `1` / `1` | 零主机同步跨会话召回 + 4 级 `qhash` + 无损非贪心（默认 `0` 多租户隔离；单租户设 `1` 解锁 `2.85×` 提速） |
 | `SPARK_EXPERT_BUDGET` / `P` / `CTRL` | `0` / `0.95` / `""` | 按需单 CTA `sm_121a` 批热点专家预算（默认 `0` 100% 无损；挂载 `CTRL` 支持 CUDA 图内零重启热切） |

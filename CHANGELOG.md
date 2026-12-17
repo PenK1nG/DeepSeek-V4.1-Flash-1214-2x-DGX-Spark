@@ -4,6 +4,13 @@ All notable releases and silicon-verified milestones for **DeepSeek-V4.1-Flash-1
 
 ---
 
+## [Unreleased] — 2026-12-17 (Multimodal `MAX_NUM_SEQS=10` Promotion & 10-Min Long-Context Soak)
+
+- **Promoted Multimodal `ENABLE_VISION=1` Recipe to `MAX_NUM_SEQS=10`:** Updated recommended 524K multimodal recipes (`start.sh`, `.env.example`, `README.md`, `README_CN.md`, `docs/SPEED_SHOWCASE.md`, `scripts/ci-validate.sh`) from `MAX_NUM_SEQS=6` to `10` (matching the live `ram-3.04bpw` default, `KV_CACHE_GIB=0.68`, `M=2048`, `SLRU=64 MiB`, `MEMGUARD_MIN_AVAIL_MIB=768`, off-node `--memory 8g` APIServer). On `c=10` (`out=384`), max TTFT dropped **`15.13s → 0.99s` (`15.3×`)**, aggregate throughput rose **`156.4 → 187.4 tok/s` (`+19.8%`)**, `waiting=0`, `autoshed` stayed **`armed=0` (100% lossless)**, and Head min `MemAvailable` was `1,276 MiB` (`c=12` overload: `12/12 OK`, `174.1 tok/s`, min Head `1,224 MiB`).
+- **10-Minute Sustained `c=10/12` Long-Context Soak (`results/RESULTS-V0.4.1-SOAK-10M.md`, `results/soak-10m-c10-longctx-v0.4.1.json`):** `641.0s` (`600s` closed-loop + drain, three `c=12` burst windows, `4K–32K` avg `14,687.9 tok/req`): **`129/129` (`100%`) OK**, vision `4/4`, **`0` errors / preemptions / `memguard` triggers**, **`1,894,733` in** (`1,195,085` cold + `36.93%` cached) / **`47,232` out**, `2,955.9 tok/s` eff in + `73.7 tok/s` agg out, flat **`17.9–18.6 tok/s`** per-user decode across `4K–32K`, warm `4K/16K` TTFT `p50` **`1.74s / 1.73s`** (`24.6× / 23.2×` faster than cold `42.74s / 40.18s`), Head min **`1,278 MiB`** (post `1,642 MiB`, swap `+1 MiB`), peak `85°C / 84°C`, min clock `2,424 MHz`, peak KV `36.2%`, NVMe KV `46,257 → 52,270` blocks (`13.38M` tok), and full dual-node atomic 3-tier `autoshed` cycle (`p=1.0 → 0.95 → 0.90 → 1.0`).
+
+---
+
 ## [v0.4.1] — 2026-12-17 (Production Hardening, Queue-Relief Autoshed, Cross-Node Status Heartbeat & 14h Soak)
 
 ### 14-Hour Live Multimodal Production Soak Summary (`v0.4.0` on 2× GB10)
