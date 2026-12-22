@@ -320,11 +320,11 @@ def execute_kv_blocks_has(
     payload: dict[str, Any], *, shared_dir: str | None = None, ring_path: str | None = None
 ) -> tuple[int, dict[str, Any]]:
     """Core handler for ``POST /v1/kv/blocks/has`` (batch existence probe)."""
-    from .nvme_kv_connector import MAX_KV_PEER_FETCH_KEYS, has_local_or_shared_blocks
+    from .nvme_kv_connector import MAX_KV_PEER_HAS_SERVER_KEYS, has_local_or_shared_blocks
 
     if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
         return 400, {"status": "error", "error": "JSON object with 'keys' list required"}
-    raw_keys = [str(k).strip().lower() for k in payload["keys"][:MAX_KV_PEER_FETCH_KEYS]]
+    raw_keys = [str(k).strip().lower() for k in payload["keys"][:MAX_KV_PEER_HAS_SERVER_KEYS]]
     present = has_local_or_shared_blocks(
         raw_keys, shared_dir=shared_dir, ring_path=ring_path
     )
@@ -946,13 +946,17 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     router.add_api_route("/v1/kv/prewarm", kv_prewarm_endpoint, methods=["POST"])
 
     async def kv_stats_endpoint():  # type: ignore[no-untyped-def]
-        from .nvme_kv_connector import get_active_nvme_kv_stats
+        from .nvme_kv_connector import (
+            get_active_nvme_kv_stats,
+            get_active_nvme_worker_stats,
+        )
 
         return JSONResponse(
             status_code=200,
             content={
                 "prewarm": get_kv_prewarm_stats(),
                 "nvme_managers": get_active_nvme_kv_stats(),
+                "nvme_workers": get_active_nvme_worker_stats(),
             },
         )
 

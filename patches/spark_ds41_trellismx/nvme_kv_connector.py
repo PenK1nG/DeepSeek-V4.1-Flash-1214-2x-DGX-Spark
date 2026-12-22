@@ -48,10 +48,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass
 import hashlib
+import http.client
 import json
 import logging
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import socket
@@ -59,8 +61,7 @@ import struct
 import threading
 import time
 from typing import Any
-import urllib.error
-import urllib.request
+from urllib.parse import urlsplit
 import zlib
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,10 @@ SKVB_MAGIC: bytes = b"SKVB"
 SKVB_HEADER_STRUCT = struct.Struct("<4sI")  # magic, item_count
 SKVB_ITEM_STRUCT = struct.Struct("<32sBII")  # sha_raw, found(0/1), crc32, payload_len
 MAX_KV_PEER_FETCH_KEYS: int = 256
+MAX_KV_PEER_HAS_KEYS: int = 256
+MAX_KV_PEER_HAS_SERVER_KEYS: int = 1024
+DEFAULT_KV_PEER_FETCH_BATCH_KEYS: int = 64
+DEFAULT_KV_PEER_FETCH_TARGET_BYTES: int = 16 * 1024 * 1024
 MAX_KV_PEER_RESPONSE_BYTES: int = 128 * 1024 * 1024
 _DS41_IDX_MAGIC: bytes = b"DS41KVI1"
 _DS41_IDX_VERSION: int = 1
@@ -412,33 +417,66 @@ def decode_skvb_batch(
 
 _CUDART_LIB: Any = None
 _CUDART_CHECKED: bool = False
+_CUDART_LOCK = threading.Lock()
 _CUDA_MEMCPY_DEFAULT: int = 4
 
 
 def _get_cudart() -> Any:
+    """Thread-safe double-checked loader for ``libcudart`` (never exposes partial init).
+
+    Returns ``None`` on CPU-only hosts/containers where ``cudaGetDeviceCount``
+    reports no CUDA driver/device (so host-pointer tests & CPU-only tools work
+    cleanly), and returns the loaded ``libcudart`` handle whenever a GPU device
+    is present (in which case ``cudaMemcpy`` errors always fail closed).
+    """
     global _CUDART_LIB, _CUDART_CHECKED
     if _CUDART_CHECKED:
         return _CUDART_LIB
-    _CUDART_CHECKED = True
-    for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12"):
-        try:
-            lib = ctypes.CDLL(lib_name)
-            lib.cudaMemcpy.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_int,
-            ]
-            lib.cudaMemcpy.restype = ctypes.c_int
-            _CUDART_LIB = lib
-            return lib
-        except OSError:
-            continue
-    return None
+    with _CUDART_LOCK:
+        if _CUDART_CHECKED:
+            return _CUDART_LIB
+        loaded = None
+        for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12"):
+            try:
+                lib = ctypes.CDLL(lib_name)
+                lib.cudaMemcpy.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                ]
+                lib.cudaMemcpy.restype = ctypes.c_int
+                get_dev_cnt = getattr(lib, "cudaGetDeviceCount", None)
+                if get_dev_cnt is not None:
+                    try:
+                        get_dev_cnt.argtypes = [ctypes.POINTER(ctypes.c_int)]
+                        get_dev_cnt.restype = ctypes.c_int
+                        dev_count = ctypes.c_int(0)
+                        rc = int(get_dev_cnt(ctypes.byref(dev_count)))
+                        if rc != 0 or dev_count.value <= 0:
+                            loaded = None
+                            break
+                    except (TypeError, ValueError):
+                        # Mocked CDLL in unit tests without real ctypes funcptr
+                        pass
+                loaded = lib
+                break
+            except OSError:
+                continue
+        _CUDART_LIB = loaded
+        _CUDART_CHECKED = True
+        return loaded
 
 
-def _copy_segments_to_bytes(segments: list[tuple[int, int]]) -> bytes:
-    """Copy multi-segment KV block (host or CUDA UMA/device ptrs) into contiguous bytes."""
+def _copy_segments_to_bytes(
+    segments: list[tuple[int, int]], *, allow_host_fallback: bool = True
+) -> bytes | None:
+    """Copy multi-segment KV block (host or CUDA UMA/device ptrs) into contiguous bytes.
+
+    Fail-closed safety invariant: once ``libcudart`` is available, a non-zero
+    ``cudaMemcpy`` error MUST return ``None`` rather than falling back to CPU
+    ``ctypes.string_at`` (which would dereference CUDA device pointers and crash).
+    """
     total = sum(int(sz) for _, sz in segments)
     if total <= 0:
         return b""
@@ -447,7 +485,6 @@ def _copy_segments_to_bytes(segments: list[tuple[int, int]]) -> bytes:
         buf = (ctypes.c_ubyte * total)()
         base_dst = ctypes.addressof(buf)
         pos = 0
-        ok = True
         for ptr, sz in segments:
             sz_i = int(sz)
             if sz_i <= 0:
@@ -459,16 +496,29 @@ def _copy_segments_to_bytes(segments: list[tuple[int, int]]) -> bytes:
                 ctypes.c_int(_CUDA_MEMCPY_DEFAULT),
             )
             if rc != 0:
-                ok = False
-                break
+                logger.error(
+                    "cudaMemcpy D2H/default failed (rc=%d, ptr=0x%x, bytes=%d); refusing host deref fallback",
+                    int(rc),
+                    int(ptr),
+                    sz_i,
+                )
+                return None
             pos += sz_i
-        if ok:
-            return bytes(buf)
+        return bytes(buf)
+    if not allow_host_fallback:
+        return None
     return b"".join(ctypes.string_at(int(ptr), int(sz)) for ptr, sz in segments if int(sz) > 0)
 
 
-def _copy_bytes_to_segments(blob: bytes, segments: list[tuple[int, int]]) -> bool:
-    """Scatter contiguous bytes back into multi-segment KV pointers (host or CUDA)."""
+def _copy_bytes_to_segments(
+    blob: bytes, segments: list[tuple[int, int]], *, allow_host_fallback: bool = True
+) -> bool:
+    """Scatter contiguous bytes back into multi-segment KV pointers (host or CUDA).
+
+    Fail-closed safety invariant: once ``libcudart`` is available, a non-zero
+    ``cudaMemcpy`` error MUST return ``False`` rather than falling back to CPU
+    ``ctypes.memmove`` (which would dereference CUDA device pointers and crash).
+    """
     total = sum(int(sz) for _, sz in segments)
     if len(blob) != total:
         return False
@@ -479,7 +529,6 @@ def _copy_bytes_to_segments(blob: bytes, segments: list[tuple[int, int]]) -> boo
         src_buf = (ctypes.c_ubyte * total).from_buffer_copy(blob)
         base_src = ctypes.addressof(src_buf)
         pos = 0
-        ok = True
         for ptr, sz in segments:
             sz_i = int(sz)
             if sz_i <= 0:
@@ -491,11 +540,17 @@ def _copy_bytes_to_segments(blob: bytes, segments: list[tuple[int, int]]) -> boo
                 ctypes.c_int(_CUDA_MEMCPY_DEFAULT),
             )
             if rc != 0:
-                ok = False
-                break
+                logger.error(
+                    "cudaMemcpy H2D/default failed (rc=%d, ptr=0x%x, bytes=%d); refusing host memmove fallback",
+                    int(rc),
+                    int(ptr),
+                    sz_i,
+                )
+                return False
             pos += sz_i
-        if ok:
-            return True
+        return True
+    if not allow_host_fallback:
+        return False
     pos = 0
     for ptr, sz in segments:
         sz_i = int(sz)
@@ -528,10 +583,141 @@ def _parse_peer_urls(raw: Any) -> list[str]:
     return out
 
 
+class _PeerHttpPool:
+    """Thread-safe HTTP/1.1 keep-alive connection pool for one peer base URL.
+
+    Automatically reuses TCP connections with ``TCP_NODELAY`` when the peer
+    speaks HTTP/1.1 keep-alive, and gracefully closes/reopens when talking to
+    legacy HTTP/1.0 peers or after an idle peer closes a socket.
+    """
+
+    def __init__(self, base_url: str, *, timeout_s: float = 2.0, max_conns: int = 4) -> None:
+        parsed = urlsplit(base_url)
+        self.scheme = parsed.scheme.lower()
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+        self.timeout_s = max(0.2, float(timeout_s))
+        self._pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(
+            maxsize=max(1, int(max_conns))
+        )
+
+    def _new_conn(self) -> http.client.HTTPConnection:
+        if self.scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                self.host, self.port, timeout=self.timeout_s
+            )
+        else:
+            conn = http.client.HTTPConnection(
+                self.host, self.port, timeout=self.timeout_s
+            )
+        return conn
+
+    def _enable_nodelay(self, conn: http.client.HTTPConnection) -> None:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+    def _acquire(self) -> tuple[http.client.HTTPConnection, bool]:
+        try:
+            return self._pool.get_nowait(), True
+        except queue.Empty:
+            return self._new_conn(), False
+
+    def _release(self, conn: http.client.HTTPConnection, reusable: bool) -> None:
+        if reusable:
+            try:
+                self._pool.put_nowait(conn)
+                return
+            except queue.Full:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def post(
+        self,
+        path: str,
+        body: bytes,
+        headers: dict[str, str],
+        *,
+        max_response_bytes: int,
+    ) -> tuple[int, bytes]:
+        full_path = f"{self.base_path}{path}"
+        req_headers = dict(headers)
+        req_headers["Content-Length"] = str(len(body))
+        req_headers.setdefault("Connection", "keep-alive")
+
+        for attempt in range(2):
+            conn, from_pool = self._acquire()
+            reusable = False
+            try:
+                if conn.sock is None:
+                    conn.connect()
+                    self._enable_nodelay(conn)
+                conn.request("POST", full_path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                data = resp.read(max_response_bytes + 1)
+                truncated = len(data) > max_response_bytes
+                if truncated:
+                    data = data[:max_response_bytes]
+                # Only reuse connection when HTTP/1.1 keep-alive AND full response was drained
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                has_len_or_chunked = (
+                    resp.getheader("Content-Length") is not None
+                    or "chunked" in (resp.getheader("Transfer-Encoding") or "").lower()
+                )
+                reusable = (
+                    not truncated
+                    and not getattr(resp, "will_close", True)
+                    and resp.version == 11
+                    and "close" not in conn_hdr
+                    and has_len_or_chunked
+                )
+                self._release(conn, reusable)
+                if not (200 <= status < 300):
+                    raise OSError(f"HTTP {status} from {self.host}:{self.port}{full_path}")
+                return status, data
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                BrokenPipeError,
+                ConnectionResetError,
+            ):
+                self._release(conn, False)
+                if from_pool and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                self._release(conn, False)
+                raise
+        raise OSError(f"Failed POST {full_path} to {self.host}:{self.port}")
+
+    def close(self) -> None:
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 class SharedTierKVClient:
     """Layer 2 Cross-Pair L3 Shared Disk (`SPARK_KV_SHARED_DIR`) + Peer HTTP Fetch (`SPARK_KV_PEER_URLS`).
 
     Zero overhead when both ``shared_dir`` and ``peer_urls`` are unset.
+    Uses persistent HTTP/1.1 keep-alive connection pools, parallel batched
+    ``/has`` probes, owner-aware cross-process ``/fetch`` routing, and
+    byte-budgeted fetch chunking so large SWA blocks never overflow response caps.
     """
 
     def __init__(
@@ -543,6 +729,10 @@ class SharedTierKVClient:
         peer_timeout_s: float = 2.0,
         replica_id: str = "",
         verify_crc: bool = True,
+        peer_hit_ttl_s: float | None = None,
+        peer_miss_ttl_s: float | None = None,
+        fetch_batch_keys: int | None = None,
+        fetch_target_bytes: int | None = None,
     ) -> None:
         self.shared_dir: Path | None = Path(shared_dir) if str(shared_dir).strip() else None
         self.peer_urls: list[str] = _parse_peer_urls(peer_urls)
@@ -551,11 +741,72 @@ class SharedTierKVClient:
         self.replica_id: str = str(replica_id or "").strip()
         self.verify_crc: bool = bool(verify_crc)
 
+        def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                return default
+            try:
+                return max(lo, min(hi, float(raw)))
+            except ValueError:
+                return default
+
+        def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                return default
+            try:
+                return max(lo, min(hi, int(raw)))
+            except ValueError:
+                return default
+
+        self.peer_hit_ttl_s: float = (
+            max(0.5, float(peer_hit_ttl_s))
+            if peer_hit_ttl_s is not None
+            else _env_float("SPARK_KV_PEER_HIT_TTL_S", 10.0, 0.5, 300.0)
+        )
+        self.peer_miss_ttl_s: float = (
+            max(0.1, float(peer_miss_ttl_s))
+            if peer_miss_ttl_s is not None
+            else _env_float("SPARK_KV_PEER_MISS_TTL_S", 2.0, 0.1, 60.0)
+        )
+        self.fetch_batch_keys: int = (
+            max(1, min(MAX_KV_PEER_FETCH_KEYS, int(fetch_batch_keys)))
+            if fetch_batch_keys is not None
+            else _env_int(
+                "SPARK_KV_PEER_FETCH_BATCH_KEYS",
+                DEFAULT_KV_PEER_FETCH_BATCH_KEYS,
+                1,
+                MAX_KV_PEER_FETCH_KEYS,
+            )
+        )
+        self.fetch_target_bytes: int = (
+            max(1024 * 1024, min(MAX_KV_PEER_RESPONSE_BYTES // 2, int(fetch_target_bytes)))
+            if fetch_target_bytes is not None
+            else _env_int(
+                "SPARK_KV_PEER_FETCH_TARGET_BYTES",
+                DEFAULT_KV_PEER_FETCH_TARGET_BYTES,
+                1024 * 1024,
+                MAX_KV_PEER_RESPONSE_BYTES // 2,
+            )
+        )
+
         self._lock = threading.Lock()
         self._peer_failures: dict[str, int] = {u: 0 for u in self.peer_urls}
         self._peer_backoff_until: dict[str, float] = {u: 0.0 for u in self.peer_urls}
-        # Short-TTL cache for peer presence probes so repeated scheduler lookups stay O(1)
-        self._peer_has_cache: dict[str, tuple[bool, float]] = {}
+        # sha_hex -> (owner_peer_indices, expires_at, confirmed_miss)
+        self._peer_has_cache: dict[str, tuple[tuple[int, ...], float, bool]] = {}
+        self._http_pools: dict[str, _PeerHttpPool] = {
+            u: _PeerHttpPool(u, timeout_s=self.peer_timeout_s, max_conns=4)
+            for u in self.peer_urls
+        }
+        self._probe_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(
+                max_workers=min(8, max(2, len(self.peer_urls) * 2)),
+                thread_name_prefix="spark-kv-peer-io",
+            )
+            if self.peer_urls
+            else None
+        )
 
         # Telemetry counters
         self.l3_hits = 0
@@ -563,6 +814,12 @@ class SharedTierKVClient:
         self.peer_hits = 0
         self.peer_bytes_fetched = 0
         self.peer_errors = 0
+        self.peer_has_batches = 0
+        self.peer_has_keys = 0
+        self.peer_fetch_batches = 0
+        self.peer_fetch_routed_hits = 0
+        self.peer_fetch_fallback_hits = 0
+        self.peer_fetch_missing = 0
         self.crc_errors = 0
         self.promoted_to_local_nvme = 0
 
@@ -603,6 +860,21 @@ class SharedTierKVClient:
     @property
     def enabled(self) -> bool:
         return self.shared_dir is not None or bool(self.peer_urls)
+
+    def clear_peer_cache(self) -> None:
+        with self._lock:
+            self._peer_has_cache.clear()
+
+    def close(self) -> None:
+        pool = self._probe_pool
+        self._probe_pool = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        for hp in self._http_pools.values():
+            hp.close()
 
     def _block_path(self, sha_hex: str) -> Path | None:
         if self.shared_dir is None or not is_valid_sha256_hex(sha_hex):
@@ -668,10 +940,17 @@ class SharedTierKVClient:
             self.l3_hits += 1
         return payload
 
-    def _active_peers(self) -> list[str]:
+    def _active_peer_entries(self) -> list[tuple[int, str]]:
         now = time.monotonic()
         with self._lock:
-            return [u for u in self.peer_urls if now >= self._peer_backoff_until.get(u, 0.0)]
+            return [
+                (idx, u)
+                for idx, u in enumerate(self.peer_urls)
+                if now >= self._peer_backoff_until.get(u, 0.0)
+            ]
+
+    def _active_peers(self) -> list[str]:
+        return [u for _idx, u in self._active_peer_entries()]
 
     def _record_peer_ok(self, url: str) -> None:
         with self._lock:
@@ -692,48 +971,192 @@ class SharedTierKVClient:
             hdrs["Authorization"] = f"Bearer {self.peer_api_key}"
         return hdrs
 
+    def _probe_one_peer_has(
+        self, peer_idx: int, peer_url: str, chunk_hex: list[str]
+    ) -> tuple[int, set[str], bool]:
+        body = json.dumps({"keys": chunk_hex}, separators=(",", ":")).encode("utf-8")
+        pool = self._http_pools[peer_url]
+        try:
+            _status, raw = pool.post(
+                "/v1/kv/blocks/has",
+                body,
+                self._headers(),
+                max_response_bytes=1024 * 1024,
+            )
+            data = json.loads(raw.decode("utf-8"))
+            self._record_peer_ok(peer_url)
+            present = data.get("present") if isinstance(data, dict) else None
+            if isinstance(present, list):
+                return peer_idx, {str(x).lower() for x in present}, True
+            return peer_idx, set(), True
+        except Exception:
+            self._record_peer_err(peer_url)
+            return peer_idx, set(), False
+
+    def has_blocks_peer_batch(
+        self, sha_keys: list[bytes]
+    ) -> dict[bytes, tuple[tuple[int, ...], bool]]:
+        """Batch-probe all active peers in parallel -> ``{sha: (owner_peer_indices, confirmed)}``.
+
+        ``confirmed`` is True if either at least one peer owns the key OR every
+        active peer answered cleanly without error (so misses are trustworthy).
+        """
+        results: dict[bytes, tuple[tuple[int, ...], bool]] = {}
+        if not self.peer_urls or not sha_keys:
+            return results
+
+        now = time.monotonic()
+        to_query: list[tuple[bytes, str]] = []
+        seen_hex: set[str] = set()
+        with self._lock:
+            for sha in sha_keys:
+                if len(sha) != 32:
+                    continue
+                sha_hex = sha.hex()
+                if sha_hex in seen_hex:
+                    continue
+                seen_hex.add(sha_hex)
+                cached = self._peer_has_cache.get(sha_hex)
+                if cached is not None and now < cached[1]:
+                    results[sha] = (cached[0], bool(cached[0]) or cached[2])
+                else:
+                    to_query.append((sha, sha_hex))
+
+        if not to_query:
+            return results
+
+        active = self._active_peer_entries()
+        if not active:
+            for sha, _ in to_query:
+                results[sha] = ((), False)
+            return results
+
+        for start in range(0, len(to_query), MAX_KV_PEER_HAS_KEYS):
+            chunk = to_query[start : start + MAX_KV_PEER_HAS_KEYS]
+            chunk_hex = [h for _s, h in chunk]
+            with self._lock:
+                self.peer_has_batches += 1
+                self.peer_has_keys += len(chunk_hex)
+
+            peer_hits: dict[str, list[int]] = {h: [] for h in chunk_hex}
+            all_ok = True
+
+            if len(active) == 1 or self._probe_pool is None:
+                for p_idx, p_url in active:
+                    idx_out, present_set, ok = self._probe_one_peer_has(p_idx, p_url, chunk_hex)
+                    all_ok = all_ok and ok
+                    for h in present_set:
+                        if h in peer_hits:
+                            peer_hits[h].append(idx_out)
+            else:
+                futs = [
+                    self._probe_pool.submit(self._probe_one_peer_has, p_idx, p_url, chunk_hex)
+                    for p_idx, p_url in active
+                ]
+                for fut in futs:
+                    idx_out, present_set, ok = fut.result()
+                    all_ok = all_ok and ok
+                    for h in present_set:
+                        if h in peer_hits:
+                            peer_hits[h].append(idx_out)
+
+            done_at = time.monotonic()
+            with self._lock:
+                if len(self._peer_has_cache) > 32_768:
+                    self._peer_has_cache.clear()
+                for sha, sha_hex in chunk:
+                    owners = tuple(sorted(peer_hits[sha_hex]))
+                    if owners:
+                        self._peer_has_cache[sha_hex] = (
+                            owners,
+                            done_at + self.peer_hit_ttl_s,
+                            False,
+                        )
+                        results[sha] = (owners, True)
+                    else:
+                        ttl = self.peer_miss_ttl_s if all_ok else 0.25
+                        self._peer_has_cache[sha_hex] = ((), done_at + ttl, all_ok)
+                        results[sha] = ((), all_ok)
+        return results
+
     def has_block_peer(self, sha_bytes: bytes) -> bool:
         """Probe configured peers via ``POST /v1/kv/blocks/has`` with circuit breaker & TTL cache."""
         if not self.peer_urls or len(sha_bytes) != 32:
             return False
-        sha_hex = sha_bytes.hex()
-        now = time.monotonic()
-        with self._lock:
-            cached = self._peer_has_cache.get(sha_hex)
-            if cached is not None and now < cached[1]:
-                return cached[0]
-        body = json.dumps({"keys": [sha_hex]}).encode("utf-8")
-        found = False
-        for peer in self._active_peers():
-            try:
-                req = urllib.request.Request(
-                    f"{peer}/v1/kv/blocks/has",
-                    data=body,
-                    headers=self._headers(),
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=self.peer_timeout_s) as resp:
-                    data = json.loads(resp.read(65_536).decode("utf-8"))
-                self._record_peer_ok(peer)
-                present = data.get("present") if isinstance(data, dict) else None
-                if isinstance(present, list) and sha_hex in present:
-                    found = True
-                    break
-            except Exception:
-                self._record_peer_err(peer)
-        with self._lock:
-            if len(self._peer_has_cache) > 8192:
-                self._peer_has_cache.clear()
-            self._peer_has_cache[sha_hex] = (found, now + (5.0 if found else 1.0))
-        return found
+        res = self.has_blocks_peer_batch([sha_bytes])
+        entry = res.get(sha_bytes)
+        return bool(entry and entry[0])
 
-    def fetch_blocks(self, sha_keys: list[bytes]) -> dict[bytes, bytes]:
-        """Fetch missing KV blocks from L3 shared dir first, then HTTP peers (binary ``SKVB``)."""
+    def _chunk_fetch_keys(
+        self, keys: list[bytes], expected_sizes: Mapping[bytes, int] | None
+    ) -> list[list[bytes]]:
+        """Partition fetch keys by BOTH count (<=64) AND estimated byte budget (<=16 MiB)."""
+        chunks: list[list[bytes]] = []
+        cur: list[bytes] = []
+        cur_bytes = 0
+        max_k = self.fetch_batch_keys
+        max_b = self.fetch_target_bytes
+        for k in keys:
+            est = int(expected_sizes.get(k, DS41_FULL_ATTN_BYTES_PER_BLOCK)) if expected_sizes else DS41_FULL_ATTN_BYTES_PER_BLOCK
+            if cur and (len(cur) >= max_k or (cur_bytes + est > max_b)):
+                chunks.append(cur)
+                cur = []
+                cur_bytes = 0
+            cur.append(k)
+            cur_bytes += max(1, est)
+        if cur:
+            chunks.append(cur)
+        return chunks
+
+    def _fetch_chunk_from_peer(
+        self, peer_idx: int, peer_url: str, chunk: list[bytes]
+    ) -> tuple[int, dict[bytes, bytes], bool]:
+        payload_json = json.dumps(
+            {"keys": [k.hex() for k in chunk]}, separators=(",", ":")
+        ).encode("utf-8")
+        pool = self._http_pools[peer_url]
+        with self._lock:
+            self.peer_fetch_batches += 1
+        try:
+            _status, raw = pool.post(
+                "/v1/kv/blocks/fetch",
+                payload_json,
+                self._headers(),
+                max_response_bytes=MAX_KV_PEER_RESPONSE_BYTES,
+            )
+            decoded, n_crc_err = decode_skvb_batch(raw, verify_crc=self.verify_crc)
+            self._record_peer_ok(peer_url)
+            if n_crc_err:
+                with self._lock:
+                    self.crc_errors += n_crc_err
+            return peer_idx, decoded, True
+        except Exception:
+            self._record_peer_err(peer_url)
+            return peer_idx, {}, False
+
+    def fetch_blocks(
+        self,
+        sha_keys: list[bytes],
+        *,
+        peer_routes: Mapping[bytes, tuple[int, ...]] | None = None,
+        expected_sizes: Mapping[bytes, int] | None = None,
+    ) -> dict[bytes, bytes]:
+        """Fetch missing KV blocks from L3 shared dir first, then owner-routed HTTP peers.
+
+        When ``peer_routes`` carries Scheduler-discovered owner indices (propagated
+        through ``SparkNVMeLoadStoreSpec``), each key is routed directly to its
+        owning peer in byte-budgeted chunks (<=64 keys / <=16 MiB) — eliminating
+        blind wrong-peer fanout and oversized SWA response truncation. On primary
+        eviction or CRC error, tries remaining hinted owners plus at most 1
+        untried active fallback peer.
+        """
         found: dict[bytes, bytes] = {}
         remaining: list[bytes] = []
+        seen: set[bytes] = set()
         for sha in sha_keys:
-            if sha in found:
+            if sha in seen:
                 continue
+            seen.add(sha)
             blob = self.read_block_l3(sha)
             if blob is not None:
                 found[sha] = blob
@@ -743,44 +1166,120 @@ class SharedTierKVClient:
         if not remaining or not self.peer_urls:
             return found
 
-        for peer in self._active_peers():
-            if not remaining:
-                break
-            # Fetch in bounded chunks of MAX_KV_PEER_FETCH_KEYS
-            still_missing: list[bytes] = []
-            for start in range(0, len(remaining), MAX_KV_PEER_FETCH_KEYS):
-                chunk = remaining[start : start + MAX_KV_PEER_FETCH_KEYS]
-                payload_json = json.dumps({"keys": [k.hex() for k in chunk]}).encode("utf-8")
-                try:
-                    req = urllib.request.Request(
-                        f"{peer}/v1/kv/blocks/fetch",
-                        data=payload_json,
-                        headers=self._headers(),
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=self.peer_timeout_s) as resp:
-                        raw = resp.read(MAX_KV_PEER_RESPONSE_BYTES)
-                    decoded, n_crc_err = decode_skvb_batch(raw, verify_crc=self.verify_crc)
-                    self._record_peer_ok(peer)
-                    if n_crc_err:
-                        with self._lock:
-                            self.crc_errors += n_crc_err
-                    for k in chunk:
-                        blob = decoded.get(k)
-                        if blob is not None:
-                            found[k] = blob
-                            with self._lock:
-                                self.peer_hits += 1
-                                self.peer_bytes_fetched += len(blob)
-                            # Mirror peer-fetched block into L3 if shared_dir is also mounted
-                            if self.shared_dir is not None:
-                                self.write_block_l3(k, blob)
+        active_list = self._active_peer_entries()
+        if not active_list:
+            return found
+        active_by_idx = dict(active_list)
+        active_indices = [idx for idx, _ in active_list]
+
+        # Track per-key tried peer indices so we never hit the same peer twice
+        tried: dict[bytes, set[int]] = {k: set() for k in remaining}
+        routed_by_peer: dict[int, list[bytes]] = {}
+        unhinted: list[bytes] = []
+
+        for k in remaining:
+            hints = peer_routes.get(k) if peer_routes else None
+            chosen: int | None = None
+            if hints:
+                for p_idx in hints:
+                    if p_idx in active_by_idx:
+                        chosen = p_idx
+                        break
+            if chosen is not None:
+                routed_by_peer.setdefault(chosen, []).append(k)
+            else:
+                unhinted.append(k)
+
+        def _apply_decoded(
+            req_keys: list[bytes],
+            decoded: dict[bytes, bytes],
+            p_idx: int,
+            *,
+            is_routed: bool,
+        ) -> list[bytes]:
+            missing_here: list[bytes] = []
+            for k in req_keys:
+                tried[k].add(p_idx)
+                blob = decoded.get(k)
+                if blob is not None:
+                    found[k] = blob
+                    with self._lock:
+                        self.peer_hits += 1
+                        self.peer_bytes_fetched += len(blob)
+                        if is_routed:
+                            self.peer_fetch_routed_hits += 1
                         else:
-                            still_missing.append(k)
-                except Exception:
-                    self._record_peer_err(peer)
-                    still_missing.extend(chunk)
-            remaining = still_missing
+                            self.peer_fetch_fallback_hits += 1
+                    if self.shared_dir is not None:
+                        self.write_block_l3(k, blob)
+                else:
+                    missing_here.append(k)
+            return missing_here
+
+        # Phase 1: Parallel owner-routed fetch directly from each hinted primary peer
+        retry_routed: list[bytes] = []
+        if routed_by_peer:
+            tasks: list[tuple[int, str, list[bytes]]] = []
+            for p_idx, p_keys in routed_by_peer.items():
+                p_url = active_by_idx[p_idx]
+                for chunk in self._chunk_fetch_keys(p_keys, expected_sizes):
+                    tasks.append((p_idx, p_url, chunk))
+
+            if len(tasks) == 1 or self._probe_pool is None:
+                for p_idx, p_url, chunk in tasks:
+                    _, decoded, _ = self._fetch_chunk_from_peer(p_idx, p_url, chunk)
+                    retry_routed.extend(_apply_decoded(chunk, decoded, p_idx, is_routed=True))
+            else:
+                futs = [
+                    (chunk, self._probe_pool.submit(self._fetch_chunk_from_peer, p_idx, p_url, chunk))
+                    for p_idx, p_url, chunk in tasks
+                ]
+                for chunk, fut in futs:
+                    p_idx, decoded, _ = fut.result()
+                    retry_routed.extend(_apply_decoded(chunk, decoded, p_idx, is_routed=True))
+
+        # Phase 2: Fallback for routed keys that missed on primary (evicted/CRC) -> try
+        # remaining hinted owners first, then at most 1 untried active alternate peer.
+        if retry_routed:
+            fallback_by_peer: dict[int, list[bytes]] = {}
+            for k in retry_routed:
+                if k in found:
+                    continue
+                hints = peer_routes.get(k) if peer_routes else ()
+                alt_idx: int | None = None
+                for p_idx in hints or ():
+                    if p_idx in active_by_idx and p_idx not in tried[k]:
+                        alt_idx = p_idx
+                        break
+                if alt_idx is None:
+                    for p_idx in active_indices:
+                        if p_idx not in tried[k]:
+                            alt_idx = p_idx
+                            break
+                if alt_idx is not None:
+                    fallback_by_peer.setdefault(alt_idx, []).append(k)
+            for p_idx, p_keys in fallback_by_peer.items():
+                p_url = active_by_idx[p_idx]
+                for chunk in self._chunk_fetch_keys(p_keys, expected_sizes):
+                    _, decoded, _ = self._fetch_chunk_from_peer(p_idx, p_url, chunk)
+                    _apply_decoded(chunk, decoded, p_idx, is_routed=False)
+
+        # Phase 3: Unhinted keys (legacy callers / local-read fallback) scan active peers
+        if unhinted:
+            rem = [k for k in unhinted if k not in found]
+            for p_idx, p_url in active_list:
+                if not rem:
+                    break
+                still_missing: list[bytes] = []
+                for chunk in self._chunk_fetch_keys(rem, expected_sizes):
+                    _, decoded, _ = self._fetch_chunk_from_peer(p_idx, p_url, chunk)
+                    still_missing.extend(_apply_decoded(chunk, decoded, p_idx, is_routed=False))
+                rem = still_missing
+
+        missed_final = sum(1 for k in remaining if k not in found)
+        if missed_final:
+            with self._lock:
+                self.peer_fetch_missing += missed_final
         return found
 
     def snapshot_stats(self) -> dict[str, Any]:
@@ -795,6 +1294,12 @@ class SharedTierKVClient:
                 "peer_hits": self.peer_hits,
                 "peer_bytes_fetched": self.peer_bytes_fetched,
                 "peer_errors": self.peer_errors,
+                "peer_has_batches": self.peer_has_batches,
+                "peer_has_keys": self.peer_has_keys,
+                "peer_fetch_batches": self.peer_fetch_batches,
+                "peer_fetch_routed_hits": self.peer_fetch_routed_hits,
+                "peer_fetch_fallback_hits": self.peer_fetch_fallback_hits,
+                "peer_fetch_missing": self.peer_fetch_missing,
                 "crc_errors": self.crc_errors,
                 "promoted_to_local_nvme": self.promoted_to_local_nvme,
             }
@@ -837,7 +1342,7 @@ def has_local_or_shared_blocks(
     """Return subset of valid 64-hex SHA-256 keys present locally, in local ring, or in L3 shared dir."""
     valid_hex = list(
         dict.fromkeys(
-            k for k in sha_hex_list[:MAX_KV_PEER_FETCH_KEYS] if is_valid_sha256_hex(k)
+            k for k in sha_hex_list[:MAX_KV_PEER_HAS_SERVER_KEYS] if is_valid_sha256_hex(k)
         )
     )
     if not valid_hex:
@@ -874,6 +1379,17 @@ def get_active_nvme_kv_stats() -> list[dict[str, Any]]:
     for mgr in list(_ACTIVE_MANAGERS):
         try:
             out.append(mgr.snapshot_stats())
+        except Exception:
+            continue
+    return out
+
+
+def get_active_nvme_worker_stats() -> list[dict[str, Any]]:
+    """Return live stage-timing & promotion stats from active ``SparkNVMeOffloadingWorker`` instances."""
+    out: list[dict[str, Any]] = []
+    for wk in list(_ACTIVE_WORKERS):
+        try:
+            out.append(wk.snapshot_worker_stats())
         except Exception:
             continue
     return out
@@ -1301,11 +1817,32 @@ def open_kv_nvme_store(
 
 
 def load_persisted_ring_keys(ring_path: str) -> set[bytes]:
-    """Read persisted 32-byte SHA-256 keys from a ring index (read-only, zero lock race)."""
+    """Read persisted 32-byte SHA-256 keys from a ring index (read-only, zero lock race).
+
+    Matches ``_ReadOnlyRingIndexCache`` precedence: prefers native binary
+    ``DS41KVI1`` ``.idx`` first, falling back to POSIX ``.idx.json`` only if
+    the binary index is absent or invalid.
+    """
     keys: set[bytes] = set()
-    # 1. Check POSIX JSON index
+    # 1. Prefer native binary DS41KVI1 `.idx` (via native loader or built-in parser)
+    bin_idx = Path(f"{ring_path}.idx")
+    if bin_idx.is_file():
+        for mod_name in ("csrc.kv_nvme_store", "kv_nvme_store"):
+            try:
+                mod = __import__(mod_name, fromlist=["load_index_keys"])
+                fn = getattr(mod, "load_index_keys", None)
+                if callable(fn):
+                    loaded = set(fn(str(ring_path)))
+                    if loaded:
+                        return loaded
+            except Exception:
+                continue
+        entries = _RO_RING_CACHE._load_binary_idx(bin_idx)
+        if entries:
+            return {bytes.fromhex(k_hex) for k_hex in entries}
+    # 2. Fallback to POSIX JSON index
     json_idx = Path(f"{ring_path}.idx.json")
-    if json_idx.exists():
+    if json_idx.is_file():
         try:
             data = json.loads(json_idx.read_text(encoding="utf-8"))
             for k_hex, _rec in data.get("entries", []):
@@ -1313,15 +1850,6 @@ def load_persisted_ring_keys(ring_path: str) -> set[bytes]:
             return keys
         except Exception:
             pass
-    # 2. Check optional native helper `load_index_keys(ring_path)` if Track A exports it
-    for mod_name in ("csrc.kv_nvme_store", "kv_nvme_store"):
-        try:
-            mod = __import__(mod_name, fromlist=["load_index_keys"])
-            fn = getattr(mod, "load_index_keys", None)
-            if callable(fn):
-                return set(fn(str(ring_path)))
-        except Exception:
-            continue
     return keys
 
 
@@ -1372,10 +1900,39 @@ except ImportError:
 
 
 class SparkNVMeLoadStoreSpec(_LoadStoreSpec):  # type: ignore[misc]
-    """Load/store descriptor carrying content-addressed vLLM ``OffloadKey`` items."""
+    """Load/store descriptor carrying content-addressed vLLM ``OffloadKey`` items
+    plus optional cross-process ``peer_routes`` (``{sha256_bytes: (peer_idx, ...)}``)
+    populated by ``SparkNVMeOffloadingManager.prepare_load()`` in EngineCore and
+    consumed by ``SparkNVMeOffloadingWorker.submit_load()`` in Worker_TP0/TP1.
+    """
 
-    def __init__(self, keys: list[Any]):
+    def __init__(
+        self,
+        keys: list[Any],
+        peer_routes: dict[bytes, tuple[int, ...]] | None = None,
+    ):
         self.keys = list(keys)
+        self.peer_routes: dict[bytes, tuple[int, ...]] | None = (
+            dict(peer_routes) if peer_routes else None
+        )
+
+
+@dataclass(frozen=True)
+class _PeerLocationEntry:
+    owners: tuple[int, ...]
+    expires_at: float
+    generation: int
+    confirmed_miss: bool = False
+
+
+def _req_key_from_context(req_context: Any) -> Any:
+    if req_context is None:
+        return None
+    for attr in ("req_id", "request_id"):
+        val = getattr(req_context, attr, None)
+        if val is not None:
+            return val
+    return id(req_context)
 
 
 @dataclass
@@ -1391,6 +1948,12 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
     Reads persisted SHA-256 keys at startup (read-only — never opens the ring
     file for writes so there is zero lock contention with Worker_TP0) and tracks
     in-flight/completed stores with O(1) lookup latency.
+
+    When cross-set HTTP peers (``SPARK_KV_PEER_URLS``) are configured, uses
+    vLLM's native non-blocking ``LookupResult.RETRY`` + ``on_schedule_end()``
+    contract to batch unknown block probes onto a dedicated background thread
+    pool with bounded per-request deadlines, eliminating scheduler stalls and
+    propagating discovered peer owner hints via ``SparkNVMeLoadStoreSpec``.
     """
 
     def __init__(
@@ -1403,6 +1966,9 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         direct: bool = True,
         blocks_per_chunk: int = 1,
         shared_tier: SharedTierKVClient | None = None,
+        async_peer_lookup: bool | None = None,
+        peer_probe_deadline_ms: float | None = None,
+        max_pending_probes_per_step: int = 1024,
     ) -> None:
         self.ring_path = str(ring_path)
         self.max_entries = max(1024, int(max_entries))
@@ -1413,13 +1979,39 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         self.shared_tier: SharedTierKVClient = (
             shared_tier if shared_tier is not None else SharedTierKVClient.from_env()
         )
+        if async_peer_lookup is None:
+            async_peer_lookup = os.environ.get(
+                "SPARK_KV_PEER_ASYNC_LOOKUP", "1"
+            ).strip().lower() not in ("0", "false", "no", "off")
+        self._async_peer_lookup: bool = bool(async_peer_lookup)
+        if peer_probe_deadline_ms is None:
+            try:
+                peer_probe_deadline_ms = float(
+                    os.environ.get("SPARK_KV_PEER_PROBE_DEADLINE_MS", "30.0")
+                )
+            except ValueError:
+                peer_probe_deadline_ms = 30.0
+        self._peer_probe_deadline_s: float = max(0.002, min(5.0, float(peer_probe_deadline_ms) / 1000.0))
+        self._max_pending_probes_per_step: int = max(32, int(max_pending_probes_per_step))
+
         if _HAS_VLLM_OFFLOAD:
             self.medium = _Medium.STORAGE
-        # Thread-safe LRU guard (Worker background promotions call _remember_sha)
+        # Fast non-blocking state guard (never held across network or disk I/O)
         self._lock = threading.Lock()
         # Map 32-byte sha256 -> None (LRU order)
         self._present: OrderedDict[bytes, None] = OrderedDict()
         self._storing: set[bytes] = set()
+        # Async peer lookup state (guarded by _lock; probe I/O runs on _probe_executor)
+        self._cache_generation: int = 0
+        self._peer_cache: dict[bytes, _PeerLocationEntry] = {}
+        self._pending_probe_shas: OrderedDict[bytes, None] = OrderedDict()
+        self._inflight_probe_shas: set[bytes] = set()
+        self._req_probe_deadlines: dict[Any, float] = {}
+        self._probe_executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="spark-kv-sched-probe")
+            if self.shared_tier.peer_urls
+            else None
+        )
         # Telemetry counters (total + delta since last get_stats() scrape)
         self._total_hits = 0
         self._total_misses = 0
@@ -1429,15 +2021,19 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         self._delta_misses = 0
         self._delta_stores = 0
         self._delta_evictions = 0
+        self._peer_retries = 0
+        self._peer_probe_batches_submitted = 0
+        self._peer_probe_timeouts = 0
         self._config_info_emitted = False
         for k in load_persisted_ring_keys(self.ring_path):
             self._remember_sha(k)
         _ACTIVE_MANAGERS.append(self)
         logger.info(
-            "SparkNVMeOffloadingManager initialized from %s (%d persisted blocks, shared_tier=%s)",
+            "SparkNVMeOffloadingManager initialized from %s (%d persisted blocks, shared_tier=%s, async_peer=%s)",
             self.ring_path,
             len(self._present),
             self.shared_tier.enabled,
+            self._async_peer_lookup and bool(self.shared_tier.peer_urls),
         )
 
     def _remember_sha(self, sha_key: bytes) -> None:
@@ -1452,6 +2048,45 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
     def on_new_request(self, req_context: Any) -> Any:
         return _RequestOffloadingContext() if _HAS_VLLM_OFFLOAD else {}
 
+    def on_request_finished(self, req_context: Any) -> None:
+        rk = _req_key_from_context(req_context)
+        if rk is not None:
+            with self._lock:
+                self._req_probe_deadlines.pop(rk, None)
+
+    def _record_peer_probe_results(
+        self,
+        batch: list[bytes],
+        gen: int,
+        res: dict[bytes, tuple[tuple[int, ...], bool]],
+    ) -> None:
+        now = time.monotonic()
+        with self._lock:
+            for sha in batch:
+                self._inflight_probe_shas.discard(sha)
+            if gen != self._cache_generation:
+                return
+            if len(self._peer_cache) > 65_536:
+                self._peer_cache.clear()
+            for sha in batch:
+                owners, confirmed = res.get(sha, ((), False))
+                if owners:
+                    ttl = self.shared_tier.peer_hit_ttl_s
+                    self._peer_cache[sha] = _PeerLocationEntry(
+                        owners=owners,
+                        expires_at=now + ttl,
+                        generation=gen,
+                        confirmed_miss=False,
+                    )
+                else:
+                    ttl = self.shared_tier.peer_miss_ttl_s if confirmed else 0.25
+                    self._peer_cache[sha] = _PeerLocationEntry(
+                        owners=(),
+                        expires_at=now + ttl,
+                        generation=gen,
+                        confirmed_miss=confirmed,
+                    )
+
     def lookup(self, key: Any, req_context: Any) -> Any:
         sha = offload_key_to_sha256(key, namespace=self.namespace)
         with self._lock:
@@ -1464,26 +2099,170 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
                 self._total_hits += 1
                 self._delta_hits += 1
                 return _LookupResult.HIT_PENDING if _HAS_VLLM_OFFLOAD else "HIT_PENDING"
-        # Layer 2 Multi-Pair Fallback outside lock: L3 shared disk -> Peer HTTP check
+
+        # Layer 2 Multi-Pair Fallback outside lock
         if self.shared_tier.enabled:
-            if self.shared_tier.has_block_l3(sha) or self.shared_tier.has_block_peer(sha):
+            if self.shared_tier.shared_dir is not None and self.shared_tier.has_block_l3(sha):
                 with self._lock:
                     self._total_hits += 1
                     self._delta_hits += 1
                 return _LookupResult.HIT if _HAS_VLLM_OFFLOAD else "HIT"
+
+            if self.shared_tier.peer_urls:
+                now = time.monotonic()
+                with self._lock:
+                    entry = self._peer_cache.get(sha)
+                    if (
+                        entry is not None
+                        and entry.generation == self._cache_generation
+                        and now < entry.expires_at
+                    ):
+                        if entry.owners:
+                            self._total_hits += 1
+                            self._delta_hits += 1
+                            return _LookupResult.HIT if _HAS_VLLM_OFFLOAD else "HIT"
+                        self._total_misses += 1
+                        self._delta_misses += 1
+                        return _LookupResult.MISS if _HAS_VLLM_OFFLOAD else "MISS"
+
+                # Fast exit if all peers are currently in circuit-breaker backoff
+                if not self.shared_tier._active_peers():
+                    with self._lock:
+                        self._total_misses += 1
+                        self._delta_misses += 1
+                    return _LookupResult.MISS if _HAS_VLLM_OFFLOAD else "MISS"
+
+                # Non-blocking async batched RETRY when invoked from vLLM scheduler
+                # (req_context is not None). Direct/legacy calls with req_context=None
+                # or SPARK_KV_PEER_ASYNC_LOOKUP=0 perform a single immediate probe.
+                if (
+                    self._async_peer_lookup
+                    and req_context is not None
+                    and self._probe_executor is not None
+                ):
+                    rk = _req_key_from_context(req_context)
+                    with self._lock:
+                        if len(self._req_probe_deadlines) > 4096:
+                            # Evict expired deadlines lazily
+                            self._req_probe_deadlines = {
+                                k: dl
+                                for k, dl in self._req_probe_deadlines.items()
+                                if dl > now
+                            }
+                        deadline = self._req_probe_deadlines.get(rk)
+                        if deadline is None:
+                            deadline = now + self._peer_probe_deadline_s
+                            self._req_probe_deadlines[rk] = deadline
+                        if now >= deadline:
+                            self._peer_probe_timeouts += 1
+                            self._total_misses += 1
+                            self._delta_misses += 1
+                            return _LookupResult.MISS if _HAS_VLLM_OFFLOAD else "MISS"
+                        if (
+                            sha not in self._inflight_probe_shas
+                            and sha not in self._pending_probe_shas
+                            and len(self._pending_probe_shas) < self._max_pending_probes_per_step
+                        ):
+                            self._pending_probe_shas[sha] = None
+                        self._peer_retries += 1
+                    return _LookupResult.RETRY if _HAS_VLLM_OFFLOAD else "RETRY"
+
+                # Synchronous fallback (only when req_context is None or async disabled)
+                with self._lock:
+                    gen = self._cache_generation
+                res = self.shared_tier.has_blocks_peer_batch([sha])
+                self._record_peer_probe_results([sha], gen, res)
+                owners, _confirmed = res.get(sha, ((), False))
+                if owners:
+                    with self._lock:
+                        self._total_hits += 1
+                        self._delta_hits += 1
+                    return _LookupResult.HIT if _HAS_VLLM_OFFLOAD else "HIT"
+
         with self._lock:
             self._total_misses += 1
             self._delta_misses += 1
         return _LookupResult.MISS if _HAS_VLLM_OFFLOAD else "MISS"
 
+    def on_schedule_end(self, context: Any = None) -> None:
+        """Flush accumulated async peer lookup probes onto the background probe pool.
+
+        Strictly non-blocking: never waits on network I/O on the scheduler thread.
+        """
+        if self._probe_executor is None:
+            return
+        batch: list[bytes] = []
+        with self._lock:
+            if not self._pending_probe_shas:
+                return
+            now = time.monotonic()
+            gen = self._cache_generation
+            for sha in list(self._pending_probe_shas.keys()):
+                if sha in self._inflight_probe_shas:
+                    continue
+                entry = self._peer_cache.get(sha)
+                if (
+                    entry is not None
+                    and entry.generation == gen
+                    and now < entry.expires_at
+                ):
+                    continue
+                self._inflight_probe_shas.add(sha)
+                batch.append(sha)
+            self._pending_probe_shas.clear()
+            if batch:
+                self._peer_probe_batches_submitted += 1
+
+        if not batch:
+            return
+
+        def _run_probe(keys_batch: list[bytes] = batch, batch_gen: int = gen) -> None:
+            try:
+                res = self.shared_tier.has_blocks_peer_batch(keys_batch)
+            except Exception:
+                logger.debug("Async peer KV probe batch failed", exc_info=True)
+                res = {}
+            self._record_peer_probe_results(keys_batch, batch_gen, res)
+
+        try:
+            self._probe_executor.submit(_run_probe)
+        except RuntimeError:
+            # Executor shut down
+            self._record_peer_probe_results(batch, gen, {})
+
+    def has_pending_work(self) -> bool:
+        with self._lock:
+            return bool(self._pending_probe_shas or self._inflight_probe_shas)
+
     def get_load_source(self, key: Any, req_context: Any) -> Any:
         return _CacheHitSource.DISK if _HAS_VLLM_OFFLOAD else "DISK"
 
     def prepare_load(self, keys: Collection[Any], req_context: Any) -> SparkNVMeLoadStoreSpec:
-        return SparkNVMeLoadStoreSpec(list(keys))
+        key_list = list(keys)
+        peer_routes: dict[bytes, tuple[int, ...]] = {}
+        if self.shared_tier.peer_urls:
+            now = time.monotonic()
+            with self._lock:
+                gen = self._cache_generation
+                for k in key_list:
+                    sha = offload_key_to_sha256(k, namespace=self.namespace)
+                    if sha in self._present:
+                        continue
+                    entry = self._peer_cache.get(sha)
+                    if (
+                        entry is not None
+                        and entry.generation == gen
+                        and entry.owners
+                        and now < entry.expires_at + 5.0
+                    ):
+                        peer_routes[sha] = entry.owners
+        return SparkNVMeLoadStoreSpec(key_list, peer_routes=peer_routes or None)
 
     def complete_load(self, keys: Collection[Any], req_context: Any) -> None:
+        rk = _req_key_from_context(req_context)
         with self._lock:
+            if rk is not None:
+                self._req_probe_deadlines.pop(rk, None)
             for key in keys:
                 sha = offload_key_to_sha256(key, namespace=self.namespace)
                 if sha in self._present:
@@ -1561,6 +2340,11 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
                 "hit_rate": round(self._total_hits / total_lookups, 4) if total_lookups else 0.0,
                 "stores_total": self._total_stores,
                 "evictions_total": self._total_evictions,
+                "peer_async_lookup": self._async_peer_lookup and bool(self.shared_tier.peer_urls),
+                "peer_retries_total": self._peer_retries,
+                "peer_probe_batches_submitted": self._peer_probe_batches_submitted,
+                "peer_probe_timeouts": self._peer_probe_timeouts,
+                "peer_cache_entries": len(self._peer_cache),
             }
         out["shared_tier"] = self.shared_tier.snapshot_stats()
         return out
@@ -1591,14 +2375,27 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
 
     def reset_cache(self) -> None:
         with self._lock:
+            self._cache_generation += 1
             self._present.clear()
             self._storing.clear()
+            self._peer_cache.clear()
+            self._pending_probe_shas.clear()
+            self._req_probe_deadlines.clear()
+        self.shared_tier.clear_peer_cache()
 
     def shutdown(self) -> None:
         try:
             _ACTIVE_MANAGERS.remove(self)
         except ValueError:
             pass
+        pool = self._probe_executor
+        self._probe_executor = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        self.shared_tier.close()
         return None
 
 
@@ -1667,7 +2464,9 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         namespace: str = "ds41v2",
         sync_every_n_stores: int = 0,
         sync_debounce_s: float = 1.5,
+        sync_max_interval_s: float | None = None,
         shared_tier: SharedTierKVClient | None = None,
+        max_pending_promotions: int = 32,
     ) -> None:
         self.store = store
         self.blocks_per_chunk = max(1, int(blocks_per_chunk))
@@ -1676,13 +2475,23 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
             shared_tier if shared_tier is not None else SharedTierKVClient.from_env()
         )
         # sync_every_n_stores=0 disables inline fsync() on the hot serving path
-        # (relying on the idle-debounced background flusher + shutdown sync).
+        # (relying on the bounded idle-debounced background flusher + shutdown sync).
         self.sync_every_n_stores = max(0, int(sync_every_n_stores))
         self.sync_debounce_s = max(0.05, float(sync_debounce_s))
+        if sync_max_interval_s is None:
+            try:
+                sync_max_interval_s = float(
+                    os.environ.get("SPARK_NVME_KV_INDEX_MAX_INTERVAL_S", "5.0")
+                )
+            except ValueError:
+                sync_max_interval_s = 5.0
+        self.sync_max_interval_s = max(self.sync_debounce_s, float(sync_max_interval_s))
         self._store_count = 0
         self._sync_lock = threading.Lock()
+        self._flush_exec_lock = threading.Lock()
         self._sync_timer: threading.Timer | None = None
         self._dirty_index = False
+        self._dirty_since: float = 0.0
         self._closed = False
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="spark-nvme-kv")
         self._l3_pool = (
@@ -1690,6 +2499,30 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
             if self.shared_tier.enabled
             else None
         )
+        self._promote_pool = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="spark-kv-promote")
+            if self.shared_tier.enabled
+            else None
+        )
+        self._promote_sem = threading.Semaphore(max(1, int(max_pending_promotions)))
+        self._promote_lock = threading.Lock()
+        self._promote_futs: set[Future[Any]] = set()
+        # Stage-level timing & promotion telemetry
+        self._metrics_lock = threading.Lock()
+        self._store_jobs_total = 0
+        self._load_jobs_total = 0
+        self._store_ready_wait_s = 0.0
+        self._store_queue_wait_s = 0.0
+        self._store_native_io_s = 0.0
+        self._load_ready_wait_s = 0.0
+        self._load_native_io_s = 0.0
+        self._load_peer_fetch_s = 0.0
+        self._load_scatter_s = 0.0
+        self._load_local_fallback_hits = 0
+        self._promote_queued_total = 0
+        self._promote_dropped_total = 0
+        self._index_syncs_total = 0
+
         self._jobs: dict[int, _PendingNVMeJob] = {}
         _ACTIVE_WORKERS.append(self)
         try:
@@ -1721,23 +2554,146 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
             if not self._dirty_index or self._closed:
                 return
             self._dirty_index = False
-        try:
-            self.store.sync_index()
-        except Exception:
-            logger.debug("Debounced NVMe KV index sync skipped", exc_info=True)
+            self._dirty_since = 0.0
+        with self._flush_exec_lock:
+            try:
+                self.store.sync_index()
+                with self._metrics_lock:
+                    self._index_syncs_total += 1
+            except Exception:
+                logger.debug("Debounced NVMe KV index sync skipped", exc_info=True)
 
     def _schedule_debounced_index_sync(self) -> None:
+        """Schedule debounced ``sync_index()`` with a bounded max publication interval.
+
+        Prevents continuous store traffic from starving ``.idx`` publication
+        indefinitely so cross-set ``kvpeer`` readers see fresh blocks within
+        ``sync_max_interval_s`` (default 5.0 s).
+        """
+        now = time.monotonic()
         with self._sync_lock:
             if self._closed:
                 return
-            self._dirty_index = True
-            if self._sync_timer is not None:
-                self._sync_timer.cancel()
-            t = threading.Timer(self.sync_debounce_s, self._flush_index_safe)
+            if not self._dirty_index:
+                self._dirty_index = True
+                self._dirty_since = now
+            elapsed_dirty = now - self._dirty_since
+            remaining_max = self.sync_max_interval_s - elapsed_dirty
+            if remaining_max <= 0.0:
+                # Hit max interval: keep any armed soon-firing timer or fire immediately
+                if self._sync_timer is not None and self._sync_timer.is_alive():
+                    return
+                delay = 0.05
+            else:
+                delay = min(self.sync_debounce_s, max(0.05, remaining_max))
+                if self._sync_timer is not None:
+                    self._sync_timer.cancel()
+            t = threading.Timer(delay, self._flush_index_safe)
             t.daemon = True
             t.name = "spark-nvme-idx-sync"
             self._sync_timer = t
             t.start()
+
+    def _wait_store_job(self, native_id: int) -> tuple[bool, int, float | None]:
+        """Wait on a native/fallback store job and return ``(ok, nbytes, native_io_s)``."""
+        fn = getattr(self.store, "wait_detailed", None)
+        if callable(fn):
+            comp = fn(native_id)
+            native_s = max(0.0, float(comp.get("elapsed_us", 0.0)) / 1e6)
+            return bool(comp.get("ok", False)), int(comp.get("bytes_transferred", 0)), native_s
+        ok, nbytes = self.store.wait(native_id)
+        return bool(ok), int(nbytes), None
+
+    def _submit_async_host_promotion(self, items: list[tuple[bytes, bytes]]) -> None:
+        """Promote fetched peer/L3 blocks to local NVMe asynchronously from immutable host bytes.
+
+        Never blocks load completion / TTFT and never touches GPU KV pages after
+        load completes (zero GPU-block reuse race). Bounded via semaphore so
+        burst traffic cannot grow host memory unboundedly.
+        """
+        if not items or self._closed or self._promote_pool is None:
+            return
+        if not self._promote_sem.acquire(blocking=False):
+            with self._metrics_lock:
+                self._promote_dropped_total += len(items)
+            return
+        with self._metrics_lock:
+            self._promote_queued_total += len(items)
+
+        def _promote(batch: list[tuple[bytes, bytes]] = items) -> None:
+            try:
+                if self._closed:
+                    return
+                # Keep ctypes byte buffers alive for the duration of submit + wait!
+                p_keys: list[bytes] = []
+                p_bufs: list[Any] = []
+                p_ops: list[tuple[int, int]] = []
+                for sha, blob in batch:
+                    if not blob:
+                        continue
+                    cbuf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+                    p_bufs.append(cbuf)
+                    p_keys.append(sha)
+                    p_ops.append((ctypes.addressof(cbuf), len(blob)))
+                if not p_keys:
+                    return
+                p_id = self.store.submit_write_batch(p_keys, p_ops)
+                p_ok, _p_bytes, _ = self._wait_store_job(p_id)
+                if p_ok:
+                    self._schedule_debounced_index_sync()
+                    with self.shared_tier._lock:
+                        self.shared_tier.promoted_to_local_nvme += len(p_keys)
+                    for mgr in list(_ACTIVE_MANAGERS):
+                        for pk in p_keys:
+                            mgr._remember_sha(pk)
+                del p_bufs
+            except Exception:
+                logger.debug("Async host-buffer peer -> local NVMe promotion skipped", exc_info=True)
+            finally:
+                self._promote_sem.release()
+
+        try:
+            fut = self._promote_pool.submit(_promote)
+        except RuntimeError:
+            self._promote_sem.release()
+            return
+        with self._promote_lock:
+            self._promote_futs.add(fut)
+        fut.add_done_callback(lambda f: self._discard_promote_fut(f))
+
+    def _discard_promote_fut(self, fut: Future[Any]) -> None:
+        with self._promote_lock:
+            self._promote_futs.discard(fut)
+
+    def flush_promotions(self, timeout_s: float = 10.0) -> None:
+        """Wait for all currently queued background peer promotions to finish."""
+        with self._promote_lock:
+            pending = list(self._promote_futs)
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        for fut in pending:
+            rem = max(0.01, deadline - time.monotonic())
+            try:
+                fut.result(timeout=rem)
+            except Exception:
+                pass
+
+    def snapshot_worker_stats(self) -> dict[str, Any]:
+        with self._metrics_lock:
+            return {
+                "store_jobs_total": self._store_jobs_total,
+                "load_jobs_total": self._load_jobs_total,
+                "store_ready_wait_s": round(self._store_ready_wait_s, 6),
+                "store_queue_wait_s": round(self._store_queue_wait_s, 6),
+                "store_native_io_s": round(self._store_native_io_s, 6),
+                "load_ready_wait_s": round(self._load_ready_wait_s, 6),
+                "load_native_io_s": round(self._load_native_io_s, 6),
+                "load_peer_fetch_s": round(self._load_peer_fetch_s, 6),
+                "load_scatter_s": round(self._load_scatter_s, 6),
+                "load_local_fallback_hits": self._load_local_fallback_hits,
+                "promote_queued_total": self._promote_queued_total,
+                "promote_dropped_total": self._promote_dropped_total,
+                "index_syncs_total": self._index_syncs_total,
+            }
 
     def _record_ready_event(self) -> Any:
         try:
@@ -1758,6 +2714,7 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         keys: list[Any],
         *,
         is_store: bool,
+        peer_routes: Mapping[bytes, tuple[int, ...]] | None = None,
     ) -> bool:
         sha_keys, segs_list = _extract_vbatch_from_device_pointers(
             device_ptrs, keys, self.blocks_per_chunk, namespace=self.namespace
@@ -1766,24 +2723,35 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         t0 = time.perf_counter()
 
         def _run() -> tuple[bool, int, float]:
+            ev_t0 = time.perf_counter()
             if ready_ev is not None:
                 # Fast-path skip synchronize when the previous step already retired.
                 if not hasattr(ready_ev, "query") or not ready_ev.query():
                     ready_ev.synchronize()
+            ready_wait = max(0.0, time.perf_counter() - ev_t0)
             if not sha_keys:
                 return True, 0, 1e-6
             io_t0 = time.perf_counter()
             if is_store:
                 native_id = self.store.submit_write_vbatch(sha_keys, segs_list)
-                ok, nbytes = self.store.wait(native_id)
+                ok, nbytes, native_s = self._wait_store_job(native_id)
                 io_elapsed = max(1e-6, time.perf_counter() - io_t0)
+                q_wait = max(0.0, io_elapsed - native_s) if native_s is not None else 0.0
+                with self._metrics_lock:
+                    self._store_jobs_total += 1
+                    self._store_ready_wait_s += ready_wait
+                    self._store_queue_wait_s += q_wait
+                    self._store_native_io_s += native_s if native_s is not None else io_elapsed
                 if ok:
                     if self.sync_every_n_stores > 0:
                         with self._sync_lock:
                             self._store_count += 1
                             should_sync = (self._store_count % self.sync_every_n_stores) == 0
                         if should_sync:
-                            self.store.sync_index()
+                            with self._flush_exec_lock:
+                                self.store.sync_index()
+                            with self._metrics_lock:
+                                self._index_syncs_total += 1
                     else:
                         self._schedule_debounced_index_sync()
                     # Non-blocking L3 shared-storage mirror (atomic write-once, zero locks)
@@ -1805,8 +2773,12 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
             # Load path: fast-path local NVMe when shared_tier is disabled
             if not self.shared_tier.enabled:
                 native_id = self.store.submit_read_vbatch(sha_keys, segs_list)
-                ok, nbytes = self.store.wait(native_id)
+                ok, nbytes, native_s = self._wait_store_job(native_id)
                 io_elapsed = max(1e-6, time.perf_counter() - io_t0)
+                with self._metrics_lock:
+                    self._load_jobs_total += 1
+                    self._load_ready_wait_s += ready_wait
+                    self._load_native_io_s += native_s if native_s is not None else io_elapsed
                 return bool(ok), int(nbytes), io_elapsed
 
             # Multi-pair load: serve local L2 NVMe hits directly, fetch misses from L3/peers
@@ -1823,40 +2795,57 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
 
             ok = True
             total_bytes = 0
+            local_io_s = 0.0
             if local_keys:
                 native_id = self.store.submit_read_vbatch(local_keys, local_segs)
-                loc_ok, loc_bytes = self.store.wait(native_id)
-                ok = ok and bool(loc_ok)
-                total_bytes += int(loc_bytes)
+                loc_ok, loc_bytes, native_s = self._wait_store_job(native_id)
+                local_io_s = native_s if native_s is not None else max(0.0, time.perf_counter() - io_t0)
+                if loc_ok:
+                    total_bytes += int(loc_bytes)
+                else:
+                    # Local read failed (e.g., ring eviction or CRC error between contains & read):
+                    # recover via shared tier / peers before failing the load job!
+                    for sha, segs in zip(local_keys, local_segs):
+                        remote_items.append((sha, segs))
+                    with self._metrics_lock:
+                        self._load_local_fallback_hits += len(local_keys)
 
+            peer_fetch_s = 0.0
+            scatter_s = 0.0
             if remote_items:
-                fetched = self.shared_tier.fetch_blocks([sha for sha, _ in remote_items])
-                promote_keys: list[bytes] = []
-                promote_segs: list[list[tuple[int, int]]] = []
+                expected_sizes = {
+                    sha: sum(int(sz) for _, sz in segs) for sha, segs in remote_items
+                }
+                pf_t0 = time.perf_counter()
+                fetched = self.shared_tier.fetch_blocks(
+                    [sha for sha, _ in remote_items],
+                    peer_routes=peer_routes,
+                    expected_sizes=expected_sizes,
+                )
+                peer_fetch_s = max(0.0, time.perf_counter() - pf_t0)
+
+                sc_t0 = time.perf_counter()
+                promote_items: list[tuple[bytes, bytes]] = []
                 for sha, segs in remote_items:
                     blob = fetched.get(sha)
                     if blob is None or not _copy_bytes_to_segments(blob, segs):
                         ok = False
                     else:
                         total_bytes += len(blob)
-                        promote_keys.append(sha)
-                        promote_segs.append(segs)
-                # Auto-promote fetched blocks into local L2 NVMe ring!
-                if promote_keys:
-                    try:
-                        p_id = self.store.submit_write_vbatch(promote_keys, promote_segs)
-                        p_ok, _ = self.store.wait(p_id)
-                        if p_ok:
-                            self._schedule_debounced_index_sync()
-                            with self.shared_tier._lock:
-                                self.shared_tier.promoted_to_local_nvme += len(promote_keys)
-                            for mgr in list(_ACTIVE_MANAGERS):
-                                for pk in promote_keys:
-                                    mgr._remember_sha(pk)
-                    except Exception:
-                        logger.debug("L3/peer -> local NVMe promotion skipped", exc_info=True)
+                        promote_items.append((sha, blob))
+                scatter_s = max(0.0, time.perf_counter() - sc_t0)
+
+                # Async host-buffer promotion into local L2 NVMe ring (zero TTFT stall!)
+                if promote_items:
+                    self._submit_async_host_promotion(promote_items)
 
             io_elapsed = max(1e-6, time.perf_counter() - io_t0)
+            with self._metrics_lock:
+                self._load_jobs_total += 1
+                self._load_ready_wait_s += ready_wait
+                self._load_native_io_s += local_io_s
+                self._load_peer_fetch_s += peer_fetch_s
+                self._load_scatter_s += scatter_s
             return bool(ok), int(total_bytes), io_elapsed
 
         fut = self._pool.submit(_run)
@@ -1879,7 +2868,14 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         expedited: bool = False,
     ) -> bool:
         keys = getattr(src_spec, "keys", src_spec)
-        return self._dispatch(job_id, device_ptrs, list(keys), is_store=False)
+        peer_routes = getattr(src_spec, "peer_routes", None)
+        return self._dispatch(
+            job_id,
+            device_ptrs,
+            list(keys),
+            is_store=False,
+            peer_routes=peer_routes,
+        )
 
     def get_finished(self) -> list[Any]:
         results: list[Any] = []
@@ -1946,9 +2942,12 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                     pass
             self._jobs.clear()
             self._pool.shutdown(wait=True)
+            if self._promote_pool is not None:
+                self._promote_pool.shutdown(wait=True)
             if self._l3_pool is not None:
                 self._l3_pool.shutdown(wait=True)
         finally:
+            self.shared_tier.close()
             self.store.close()
 
 

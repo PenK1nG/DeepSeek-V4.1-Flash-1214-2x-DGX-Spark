@@ -470,6 +470,7 @@ expected_hooks = {
     "pynccl_uint32_hook",
     "engram_pin_scales_hook",
     "sink_merge_slice_hook",
+    "sink_request_error_hook",
     "post_load_trim_hook",
     "sparse_cudagraph_hook",
     "dspark_chained_hook",
@@ -489,6 +490,7 @@ assert (
     and res["loader_hook"]
     and res["pynccl_uint32_hook"]
     and res["engram_pin_scales_hook"]
+    and res["sink_request_error_hook"]
     and res["nvme_kv_connector_hook"]
     and res["kv_prewarm_router_hook"]
     and res["lm_head_fp8_hook"]
@@ -915,6 +917,7 @@ expected_hooks = {
     "pynccl_uint32_hook",
     "engram_pin_scales_hook",
     "sink_merge_slice_hook",
+    "sink_request_error_hook",
     "post_load_trim_hook",
     "sparse_cudagraph_hook",
     "dspark_chained_hook",
@@ -934,6 +937,7 @@ assert (
     and res["loader_hook"]
     and res["pynccl_uint32_hook"]
     and res["engram_pin_scales_hook"]
+    and res["sink_request_error_hook"]
     and res["nvme_kv_connector_hook"]
     and res["kv_prewarm_router_hook"]
     and res["lm_head_fp8_hook"]

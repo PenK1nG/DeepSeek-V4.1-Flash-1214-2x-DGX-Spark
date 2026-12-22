@@ -41,6 +41,7 @@ _STATE: dict[str, bool] = {
     "pynccl_uint32_hook": False,
     "engram_pin_scales_hook": False,
     "sink_merge_slice_hook": False,
+    "sink_request_error_hook": False,
     "post_load_trim_hook": False,
     "sparse_cudagraph_hook": False,
     "dspark_chained_hook": False,
@@ -625,7 +626,7 @@ def install_post_load_memory_trim_hook(model_runner_cls: Any | None = None) -> b
 
 
 def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
-    """Populate the per-PID attach ledger for all 17 hooks and emit one summary line."""
+    """Populate the per-PID attach ledger for all 18 hooks and emit one summary line."""
     from .attach_ledger import emit_startup_attach_summary, record_hook_status
 
     def _env_on(name: str, default: str = "1") -> bool:
@@ -690,6 +691,13 @@ def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
             "spark_ds41 SinkSampler not importable",
             "Run inside spark-ds41f worker container",
             "",
+        ),
+        (
+            "sink_request_error_hook",
+            _env_on("SPARK_SINK_REQUEST_ERROR_GUARD", "1"),
+            "spark_ds41.scheduler.mixin.SparkSchedulerMixin not importable",
+            "Run inside spark-ds41f EngineCore container",
+            "SPARK_SINK_REQUEST_ERROR_GUARD=0",
         ),
         (
             "post_load_trim_hook",
@@ -768,6 +776,7 @@ def register_1214_stack() -> dict[str, bool]:
     from .kv_prewarm_hook import install_kv_prewarm_router_hook
     from .lm_head_fp8_hook import install_lm_head_fp8_hook
     from .nvme_kv_connector import install_nvme_kv_connector_hook
+    from .sink_request_error_hook import install_sink_request_error_hook
     from .sparse_cudagraph_hook import install_sparse_cudagraph_hook
 
     # Install lm_head_fp8_hook BEFORE post_load_trim_hook so on GPUModelRunner.load_model
@@ -782,6 +791,7 @@ def register_1214_stack() -> dict[str, bool]:
         "pynccl_uint32_hook": install_pynccl_uint32_hook(),
         "engram_pin_scales_hook": install_engram_pin_scales_hook(),
         "sink_merge_slice_hook": install_sink_merge_slice_hook(),
+        "sink_request_error_hook": install_sink_request_error_hook(),
         "post_load_trim_hook": install_post_load_memory_trim_hook(),
         "sparse_cudagraph_hook": install_sparse_cudagraph_hook(),
         "dspark_chained_hook": install_dspark_chained_hook(),
@@ -794,6 +804,7 @@ def register_1214_stack() -> dict[str, bool]:
         "headless_inline_core_hook": install_headless_inline_core_hook(),
     }
     for key in (
+        "sink_request_error_hook",
         "sparse_cudagraph_hook",
         "dspark_chained_hook",
         "nvme_kv_connector_hook",

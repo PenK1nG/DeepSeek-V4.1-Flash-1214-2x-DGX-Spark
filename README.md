@@ -3,7 +3,7 @@
 <p align="center">
   <b>English</b> · <a href="README_CN.md">简体中文</a>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.4.2%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.4.2 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.4.3%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.4.3 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
   <img src="https://img.shields.io/badge/Cluster-Multi--Pair%20Cache%20Reuse%20%2B%20200GbE%20RoCEv2-181717?style=for-the-badge" alt="Multi-Pair Cache Reuse + 200GbE RoCEv2" />

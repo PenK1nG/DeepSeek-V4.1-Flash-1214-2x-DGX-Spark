@@ -133,6 +133,13 @@ from .plugin_hook import (
     is_native_routed_expert_weight_for_trellismx_layer,
     register_1214_stack,
 )
+from .sink_request_error_hook import (
+    SinkRequestErrorStats,
+    coerce_to_request_error,
+    get_sink_request_error_stats,
+    install_sink_request_error_hook,
+    reset_sink_request_error_stats,
+)
 from .sparse_cudagraph_hook import (
     DEFAULT_SPARSE_VARLEN_BUCKETS,
     SparseCudaGraphConfig,
@@ -231,6 +238,7 @@ __all__ = [
     "P8_REQUIRED_UNIFORM_TENSORS",
     "QHashMatch",
     "QHashStore",
+    "SinkRequestErrorStats",
     "SparkIOUringFSWorker",
     "SparkNVMeOffloadingManager",
     "SparkNVMeOffloadingSpec",
@@ -249,6 +257,7 @@ __all__ = [
     "build_p8_runtime_from_sidecar",
     "build_spark_status_payload",
     "calibrate_block2_joint_confidences",
+    "coerce_to_request_error",
     "collect_engram_wait_stats",
     "compute_qhash_keys",
     "compute_sparse_varlen_decode_shapes",
@@ -273,6 +282,7 @@ __all__ = [
     "get_expert_budget_stats",
     "get_kv_prewarm_stats",
     "get_shared_p8_workspace_pool",
+    "get_sink_request_error_stats",
     "increment_hook_fallback",
     "install_1214_encoding_hook",
     "install_cli_arg_hook",
@@ -291,6 +301,7 @@ __all__ = [
     "install_pynccl_uint32_hook",
     "install_quant_config_hook",
     "install_sink_merge_slice_hook",
+    "install_sink_request_error_hook",
     "install_sparse_cudagraph_hook",
     "is_draft_or_mtp_prefix",
     "is_heartbeat_deferred",
@@ -314,6 +325,7 @@ __all__ = [
     "reclaim_post_load_host_memory",
     "record_hook_status",
     "register_1214_stack",
+    "reset_sink_request_error_stats",
     "resolve_verify_width",
     "sanitize_seed_namespace",
     "select_chain_eligible_requests",

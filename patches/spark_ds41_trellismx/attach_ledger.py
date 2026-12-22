@@ -41,7 +41,7 @@ import urllib.request
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
-STACK_VERSION = "v0.4.2"
+STACK_VERSION = "v0.4.3"
 DEFAULT_ATTACH_DIR = "/tmp/spark-ds41-attach"
 VALID_STATUSES = frozenset({"on", "idle", "off"})
 VALID_ROLES = frozenset({"engine_core", "worker", "apiserver", "unknown"})
@@ -906,6 +906,31 @@ def build_spark_status_payload(
         counts["total_fallbacks"] += int(info.get("fallbacks") or 0)
 
     nodes = sorted({str(p.get("node_id") or local_node) for p in procs})
+
+    # Per-role & per-rank view so an APIServer reporting a hook as `idle`/`on`
+    # never conceals an EngineCore or worker `off` failure during qualification.
+    by_role: dict[str, dict[str, Any]] = {}
+    role_groups: dict[str, list[dict[str, Any]]] = {}
+    for p in procs:
+        rname = str(p.get("role") or "unknown")
+        role_groups.setdefault(rname, []).append(p)
+    for rname, rprocs in sorted(role_groups.items()):
+        rmerged = merge_process_ledgers(rprocs)
+        rcounts = {"on": 0, "idle": 0, "off": 0, "total_fallbacks": 0}
+        for info in rmerged.values():
+            st = info["status"]
+            if st in ("on", "idle", "off"):
+                rcounts[st] += 1
+            rcounts["total_fallbacks"] += int(info.get("fallbacks") or 0)
+        by_role[rname] = {
+            "process_count": len(rprocs),
+            "tp_ranks": sorted(
+                {int(p["tp_rank"]) for p in rprocs if p.get("tp_rank") is not None}
+            ),
+            "hooks": rmerged,
+            "summary": rcounts,
+        }
+
     return {
         "schema_version": SCHEMA_VERSION,
         "version": STACK_VERSION,
@@ -915,6 +940,7 @@ def build_spark_status_payload(
         "nodes": nodes,
         "remote_processes": remote_count,
         "hooks": merged_hooks,
+        "by_role": by_role,
         "processes": procs,
         "summary": counts,
     }

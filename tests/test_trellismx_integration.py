@@ -3311,7 +3311,8 @@ class TestV03EngineUpgradesOffline(unittest.TestCase):
             self.assertTrue(done_b[0]["success"] if isinstance(done_b[0], dict) else done_b[0].success)
             for idx, (dst_c, (_src_c, exp_raw)) in enumerate(zip(dst_bufs, src_bufs)):
                 self.assertEqual(bytes(dst_c), exp_raw, f"L3 segment {idx} mismatch")
-            self.assertTrue(st_b.contains(sha_a), "L3 fetched block MUST auto-promote into Pair B local NVMe!")
+            wk_b.flush_promotions(timeout_s=5.0)
+            self.assertTrue(st_b.contains(sha_a), "L3 fetched block MUST auto-promote asynchronously into Pair B local NVMe!")
             self.assertEqual(l3_b.promoted_to_local_nvme, 1)
             wk_b.shutdown()
             mgr_b.shutdown()
@@ -3413,7 +3414,8 @@ class TestV03EngineUpgradesOffline(unittest.TestCase):
                     self.assertEqual(bytes(dst_c), exp_raw, f"Peer HTTP segment {idx} mismatch")
                 self.assertEqual(peer_c.peer_hits, 1)
                 self.assertEqual(peer_c.peer_bytes_fetched, total_sz)
-                self.assertTrue(st_c.contains(sha_a), "Peer HTTP fetched block MUST auto-promote to Pair C local NVMe!")
+                wk_c.flush_promotions(timeout_s=5.0)
+                self.assertTrue(st_c.contains(sha_a), "Peer HTTP fetched block MUST auto-promote asynchronously to Pair C local NVMe!")
                 wk_c.shutdown()
                 mgr_c.shutdown()
             finally:

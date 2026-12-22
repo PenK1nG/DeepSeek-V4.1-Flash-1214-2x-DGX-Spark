@@ -120,7 +120,7 @@ for required_flag in \
   "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin" \
   "--prefill-yield short" \
   "--prefill-yield-limit-s 10" \
-  "MemAvailable < 1200 MiB (poll 0.25s)" \
+  "MemAvailable < 1200 MiB (poll 0.25s" \
   "GB10 PMU latch check" \
   '"table_memory":"disk"' \
   '"draft_tensor_parallel_size":2' \
@@ -208,10 +208,18 @@ else
   bad "MAX_PARALLEL_PREFILLS=4 failed mutual-exclusion guard with --prefill-yield"
 fi
 stop_plan="$(DRY_RUN=1 ./start.sh stop 2>&1 || true)"
-if printf '%s\n' "${stop_plan}" | grep -Fq "memguard"; then
-  ok "stop plan cleans up host memguard watchdogs"
+if printf '%s\n' "${stop_plan}" | grep -Fq "memguard" \
+   && printf '%s\n' "${stop_plan}" | grep -Fq "docker stop -t 15"; then
+  ok "stop plan cleans up host memguard watchdogs and stops containers gracefully"
 else
-  bad "stop plan missing memguard teardown"
+  bad "stop plan missing memguard teardown or graceful docker stop -t 15"
+fi
+serve_priv_ipc="$(DRY_RUN=1 DOCKER_IPC_MODE=private DOCKER_SHM_SIZE=2g ./start.sh serve 2>&1 | tr -d '\\' || true)"
+if printf '%s\n' "${serve_priv_ipc}" | grep -Fq -- "--ipc private" \
+   && printf '%s\n' "${serve_priv_ipc}" | grep -Fq -- "--shm-size 2g"; then
+  ok "DOCKER_IPC_MODE=private DOCKER_SHM_SIZE=2g emits isolated private /dev/shm"
+else
+  bad "DOCKER_IPC_MODE=private failed validation"
 fi
 serve_offnode="$(DRY_RUN=1 APISERVER_MODE=offnode ./start.sh serve 2>&1 | tr -d '\\' || true)"
 if printf '%s\n' "${serve_offnode}" | grep -Fq -- "--data-parallel-size-local 1" \
@@ -483,6 +491,9 @@ check_rejected "invalid SPARK_HEADLESS_INLINE_CORE=bogus" SPARK_HEADLESS_INLINE_
 check_rejected "SPARK_CROSS_SESSION_MAX_ENTRIES > 262144" SPARK_CROSS_SESSION_MAX_ENTRIES=500000
 check_rejected "SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS < 64" SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS=16
 check_rejected "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU > 1.0" SPARK_DS41F_DSPARK_DEAD_ROWS_TAU=2.0
+check_rejected "invalid DOCKER_IPC_MODE=bogus" DOCKER_IPC_MODE=bogus
+check_rejected "invalid DOCKER_SHM_SIZE=bad" DOCKER_SHM_SIZE=bad
+check_rejected "MEMGUARD_SUSTAINED_POLLS=0" MEMGUARD_SUSTAINED_POLLS=0
 
 echo "== 5. Static config & regression guards =="
 env_non_comment="$(grep -vE '^[[:space:]]*#' .env.example || true)"
@@ -608,6 +619,14 @@ if [[ -f tests/test_recall_and_inline.py ]]; then
     ok "tests/test_recall_and_inline.py"
   else
     bad "tests/test_recall_and_inline.py failed"
+  fi
+fi
+
+if [[ -f tests/test_v043_fixes.py ]]; then
+  if python3 -m unittest discover -s tests -p "test_v043_fixes.py" -v; then
+    ok "tests/test_v043_fixes.py"
+  else
+    bad "tests/test_v043_fixes.py failed"
   fi
 fi
 

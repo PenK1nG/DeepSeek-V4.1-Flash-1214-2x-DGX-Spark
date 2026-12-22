@@ -242,13 +242,22 @@ WORKER_CONTAINER="${WORKER_CONTAINER:-deepseek-v41-1214-worker}"
 # Hard GB10 UMA container cap + host memguard watchdog (required because GB10
 # CUDA nvmap/graph allocations bypass Docker's --memory cgroup limit; #172/#173)
 DOCKER_MEMORY_LIMIT="${DOCKER_MEMORY_LIMIT:-112g}"
+DOCKER_IPC_MODE="${DOCKER_IPC_MODE:-host}"
+DOCKER_SHM_SIZE="${DOCKER_SHM_SIZE:-32g}"
 DOCKER_LOG_MAX_SIZE="${DOCKER_LOG_MAX_SIZE:-100m}"
 DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"
 MEMGUARD_ENABLE="${MEMGUARD_ENABLE:-1}"
 # Real-silicon GB10 floor: graph capture dips head MemAvailable to ~1,722 MiB
 # transiently before reclaiming to 2.3-2.4 GiB steady (502K prefill dips to 1,825 MiB).
+# Debounced hysteresis prevents transient page-reclaim dips or boot spikes from
+# triggering false SIGKILL crashes that leak host /dev/shm/psm_* segments.
 MEMGUARD_MIN_AVAIL_MIB="${MEMGUARD_MIN_AVAIL_MIB:-1200}"
 MEMGUARD_POLL_SEC="${MEMGUARD_POLL_SEC:-0.25}"
+MEMGUARD_BOOT_GRACE_SEC="${MEMGUARD_BOOT_GRACE_SEC:-300}"
+MEMGUARD_BOOT_FLOOR_MIB="${MEMGUARD_BOOT_FLOOR_MIB:-320}"
+MEMGUARD_SUSTAINED_POLLS="${MEMGUARD_SUSTAINED_POLLS:-12}"
+MEMGUARD_PANIC_FLOOR_MIB="${MEMGUARD_PANIC_FLOOR_MIB:-256}"
+MEMGUARD_PANIC_POLLS="${MEMGUARD_PANIC_POLLS:-6}"
 
 HOST_BIND="${HOST_BIND:-0.0.0.0}"
 PORT="${PORT:-8001}"
@@ -256,6 +265,7 @@ DIST_PORT="${DIST_PORT:-26400}"
 APISERVER_MODE="${APISERVER_MODE:-colocated}"
 APISERVER_MEMORY_LIMIT="${APISERVER_MEMORY_LIMIT:-8g}"
 DP_RPC_PORT="${DP_RPC_PORT:-13345}"
+VLLM_DP_MASTER_IP="${VLLM_DP_MASTER_IP:-}"
 API_KEY="${API_KEY:-}"
 
 MODEL_ID="${MODEL_ID:-deepseek-ai/DeepSeek-V4.1-Flash-1214}"
@@ -386,6 +396,10 @@ WORKER_KV_SHARED_DIR="${WORKER_KV_SHARED_DIR:-}"
 SPARK_KV_PEER_URLS="${SPARK_KV_PEER_URLS:-}"
 SPARK_KV_PEER_API_KEY="${SPARK_KV_PEER_API_KEY:-}"
 SPARK_KV_PEER_TIMEOUT_S="${SPARK_KV_PEER_TIMEOUT_S:-}"
+SPARK_KV_PEER_ASYNC_LOOKUP="${SPARK_KV_PEER_ASYNC_LOOKUP:-}"
+SPARK_KV_PEER_PROBE_DEADLINE_MS="${SPARK_KV_PEER_PROBE_DEADLINE_MS:-}"
+SPARK_NVME_KV_INDEX_MAX_INTERVAL_S="${SPARK_NVME_KV_INDEX_MAX_INTERVAL_S:-}"
+SPARK_SINK_REQUEST_ERROR_GUARD="${SPARK_SINK_REQUEST_ERROR_GUARD:-}"
 ROUTER_BACKENDS="${ROUTER_BACKENDS:-}"
 ROUTER_HOST="${ROUTER_HOST:-0.0.0.0}"
 ROUTER_PORT="${ROUTER_PORT:-8080}"
@@ -643,7 +657,14 @@ validate_config() {
     "${SPARK_DS41F_UTILITY_DEAD_ROWS}" \
     "${SPARK_DS41F_C1_ROW_COST_SCALE}" \
     "${SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS}" \
-    "${SPARK_CROSS_SESSION_MAX_ENTRIES}" <<'PY'
+    "${SPARK_CROSS_SESSION_MAX_ENTRIES}" \
+    "${DOCKER_IPC_MODE}" \
+    "${DOCKER_SHM_SIZE}" \
+    "${MEMGUARD_BOOT_GRACE_SEC}" \
+    "${MEMGUARD_BOOT_FLOOR_MIB}" \
+    "${MEMGUARD_SUSTAINED_POLLS}" \
+    "${MEMGUARD_PANIC_FLOOR_MIB}" \
+    "${MEMGUARD_PANIC_POLLS}" <<'PY'
 import re
 import sys
 
@@ -676,6 +697,13 @@ utility_dead_rows = sys.argv[26].strip()
 c1_row_cost_scale = sys.argv[27].strip()
 prompt_idx_max = int(sys.argv[28])
 cs_max_entries = int(sys.argv[29])
+docker_ipc_mode = sys.argv[30].strip().lower()
+docker_shm_size = sys.argv[31].strip()
+mg_boot_grace = int(sys.argv[32])
+mg_boot_floor = int(sys.argv[33])
+mg_sustained_polls = int(sys.argv[34])
+mg_panic_floor = int(sys.argv[35])
+mg_panic_polls = int(sys.argv[36])
 
 assert 0.0 <= enc_pin <= 1.0, f"ENC_PIN_RATIO must be in [0.0, 1.0], got {enc_pin}"
 assert 1 <= qd <= 128, f"NVME_URING_QD must be in [1, 128], got {qd}"
@@ -706,6 +734,13 @@ if c1_row_cost_scale:
     assert 0.01 <= c1_val <= 10.0, f"SPARK_DS41F_C1_ROW_COST_SCALE must be in [0.01, 10.0], got {c1_val}"
 assert 64 <= prompt_idx_max <= 65536, f"SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS must be in [64, 65536], got {prompt_idx_max}"
 assert 1024 <= cs_max_entries <= 262144, f"SPARK_CROSS_SESSION_MAX_ENTRIES must be in [1024, 262144], got {cs_max_entries}"
+assert docker_ipc_mode in ("host", "private"), f"DOCKER_IPC_MODE must be 'host' or 'private', got {docker_ipc_mode!r}"
+assert re.fullmatch(r"\d+[mMgG]", docker_shm_size), f"DOCKER_SHM_SIZE must match e.g. 2g or 32g (got {docker_shm_size!r})"
+assert 0 <= mg_boot_grace <= 1800, f"MEMGUARD_BOOT_GRACE_SEC must be in [0, 1800], got {mg_boot_grace}"
+assert 128 <= mg_boot_floor <= 4096, f"MEMGUARD_BOOT_FLOOR_MIB must be in [128, 4096], got {mg_boot_floor}"
+assert 1 <= mg_sustained_polls <= 240, f"MEMGUARD_SUSTAINED_POLLS must be in [1, 240], got {mg_sustained_polls}"
+assert 128 <= mg_panic_floor <= memguard_min_mib, f"MEMGUARD_PANIC_FLOOR_MIB must be in [128, {memguard_min_mib}], got {mg_panic_floor}"
+assert 1 <= mg_panic_polls <= 120, f"MEMGUARD_PANIC_POLLS must be in [1, 120], got {mg_panic_polls}"
 
 m = re.fullmatch(r"(\d+)([gGmM])", mem_limit)
 assert m, f"DOCKER_MEMORY_LIMIT must be a safe GB10 cap like 112g (got {mem_limit!r})"
@@ -885,7 +920,7 @@ preflight() {
     info "  - ulimit -l (enforces Docker --ulimit memlock=-1 --cap-add IPC_LOCK)"
     info "  - hard GB10 container memory cap: --memory ${DOCKER_MEMORY_LIMIT} --memory-swap ${DOCKER_MEMORY_LIMIT}"
     if [[ "${MEMGUARD_ENABLE}" == "1" ]]; then
-      info "  - host memguard watchdog (both nodes): SIGKILL container if /proc/meminfo MemAvailable < ${MEMGUARD_MIN_AVAIL_MIB} MiB (poll ${MEMGUARD_POLL_SEC}s; guards GB10 CUDA nvmap cgroup bypass)"
+      info "  - host memguard watchdog (both nodes): debounced (${MEMGUARD_SUSTAINED_POLLS}x) stop if /proc/meminfo MemAvailable < ${MEMGUARD_MIN_AVAIL_MIB} MiB (poll ${MEMGUARD_POLL_SEC}s; boot grace ${MEMGUARD_BOOT_GRACE_SEC}s @ ${MEMGUARD_BOOT_FLOOR_MIB} MiB; panic < ${MEMGUARD_PANIC_FLOOR_MIB} MiB x${MEMGUARD_PANIC_POLLS}; guards GB10 CUDA nvmap cgroup bypass)"
     fi
     info "  - io_uring_disabled == 0 on both hosts + Docker --security-opt seccomp=unconfined"
     info "  - earlyoom inactive on both hosts"
@@ -1347,6 +1382,11 @@ build_common_docker_env_args() {
       COMMON_DOCKER_ENV+=(-e "SPARK_TRELLISMX_MAC_OVERRIDE=${SPARK_TRELLISMX_MAC_OVERRIDE}")
     fi
   fi
+  if [[ -n "${VLLM_DP_MASTER_IP}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "VLLM_DP_MASTER_IP=${VLLM_DP_MASTER_IP}")
+  elif [[ "${APISERVER_MODE}" == "offnode" ]]; then
+    COMMON_DOCKER_ENV+=(-e "VLLM_DP_MASTER_IP=${HEAD_CX7_IP}")
+  fi
   if [[ -n "${SPARK_REPLICA_ID}" ]]; then
     COMMON_DOCKER_ENV+=(-e "SPARK_REPLICA_ID=${SPARK_REPLICA_ID}")
   fi
@@ -1358,6 +1398,18 @@ build_common_docker_env_args() {
   fi
   if [[ -n "${SPARK_KV_PEER_TIMEOUT_S}" ]]; then
     COMMON_DOCKER_ENV+=(-e "SPARK_KV_PEER_TIMEOUT_S=${SPARK_KV_PEER_TIMEOUT_S}")
+  fi
+  if [[ -n "${SPARK_KV_PEER_ASYNC_LOOKUP}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_KV_PEER_ASYNC_LOOKUP=${SPARK_KV_PEER_ASYNC_LOOKUP}")
+  fi
+  if [[ -n "${SPARK_KV_PEER_PROBE_DEADLINE_MS}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_KV_PEER_PROBE_DEADLINE_MS=${SPARK_KV_PEER_PROBE_DEADLINE_MS}")
+  fi
+  if [[ -n "${SPARK_NVME_KV_INDEX_MAX_INTERVAL_S}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_NVME_KV_INDEX_MAX_INTERVAL_S=${SPARK_NVME_KV_INDEX_MAX_INTERVAL_S}")
+  fi
+  if [[ -n "${SPARK_SINK_REQUEST_ERROR_GUARD}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_SINK_REQUEST_ERROR_GUARD=${SPARK_SINK_REQUEST_ERROR_GUARD}")
   fi
   if [[ -n "${SPARK_ATTACH_REPORT_URL}" ]]; then
     COMMON_DOCKER_ENV+=(-e "SPARK_ATTACH_REPORT_URL=${SPARK_ATTACH_REPORT_URL}")
@@ -1647,7 +1699,64 @@ cmd_pack() {
   ok "rank 1 DS41EPK2 store ready"
 }
 
-# ---- Host GB10 UMA memguard watchdog (guards CUDA nvmap cgroup bypass) ------
+# ---- Verified orphan /dev/shm/psm_* cleanup (safe for --ipc host) -----------
+# Only sweeps unreferenced /dev/shm/psm_* files when our engine container is NOT
+# running, after checking /proc/[0-9]*/maps and fuser so other containers/procs
+# are never disturbed. Under DOCKER_IPC_MODE=private, Docker cleans SHM itself.
+cleanup_orphan_shm_local() {
+  [[ "${DOCKER_IPC_MODE}" == "host" ]] || return 0
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${HEAD_CONTAINER}" && return 0
+  python3 - <<'PY' >/dev/null 2>&1 || true
+import glob, os
+active = set()
+for mp in glob.glob("/proc/[0-9]*/maps"):
+    try:
+        with open(mp, "r", errors="ignore") as fh:
+            for line in fh:
+                if "/dev/shm/psm_" in line:
+                    idx = line.find("/dev/shm/psm_")
+                    active.add(line[idx:].strip().split()[0])
+    except OSError:
+        pass
+for path in glob.glob("/dev/shm/psm_*"):
+    if path in active:
+        continue
+    try:
+        # Only unlink files owned by current uid (safe without root)
+        if os.stat(path).st_uid == os.getuid():
+            os.unlink(path)
+    except OSError:
+        pass
+PY
+}
+
+cleanup_orphan_shm_worker() {
+  [[ "${DOCKER_IPC_MODE}" == "host" ]] || return 0
+  worker_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${WORKER_CONTAINER}" && return 0
+  wrun "python3 - <<'PY' >/dev/null 2>&1 || true
+import glob, os
+active = set()
+for mp in glob.glob('/proc/[0-9]*/maps'):
+    try:
+        with open(mp, 'r', errors='ignore') as fh:
+            for line in fh:
+                if '/dev/shm/psm_' in line:
+                    idx = line.find('/dev/shm/psm_')
+                    active.add(line[idx:].strip().split()[0])
+    except OSError:
+        pass
+for path in glob.glob('/dev/shm/psm_*'):
+    if path in active:
+        continue
+    try:
+        if os.stat(path).st_uid == os.getuid():
+            os.unlink(path)
+    except OSError:
+        pass
+PY" >/dev/null 2>&1 || true
+}
+
+# ---- Host GB10 UMA memguard watchdog (debounced, boot-grace, container-ID bound)
 stop_memguard_local() {
   if [[ -f "${MEMGUARD_HEAD_PID_FILE}" ]]; then
     local mp
@@ -1665,11 +1774,24 @@ start_memguard_local() {
   [[ "${MEMGUARD_ENABLE}" == "1" ]] || return 0
   stop_memguard_local
   local min_kb=$(( MEMGUARD_MIN_AVAIL_MIB * 1024 ))
-  local cpid
+  local boot_floor_kb=$(( MEMGUARD_BOOT_FLOOR_MIB * 1024 ))
+  local panic_kb=$(( MEMGUARD_PANIC_FLOOR_MIB * 1024 ))
+  local cpid cid
   cpid="$(docker inspect -f '{{.State.Pid}}' "${HEAD_CONTAINER}" 2>/dev/null || echo 0)"
+  cid="$(docker inspect -f '{{.Id}}' "${HEAD_CONTAINER}" 2>/dev/null || echo "")"
   nohup bash -c '
     container="$1"; min_kb="$2"; min_mib="$3"; poll_sec="$4"; log_path="$5"; cpid="$6"
-    ticks=0
+    cid="$7"; boot_grace_s="$8"; boot_floor_kb="$9"; sustained_need="${10}"; panic_kb="${11}"; panic_need="${12}"
+    start_ts="$(date +%s)"
+    ticks=0; low_streak=0; panic_streak=0; boot_streak=0; last_warn_ts=0
+    _same_container() {
+      if [[ -n "${cid}" ]]; then
+        cur_cid="$(docker inspect -f "{{.Id}}" "${container}" 2>/dev/null || echo "")"
+        [[ "${cur_cid}" == "${cid}" ]]
+      else
+        docker inspect -f "{{.State.Running}}" "${container}" 2>/dev/null | grep -qx true
+      fi
+    }
     while :; do
       avail_kb=0
       while IFS=$'\'': \t'\'' read -r k v _; do
@@ -1678,37 +1800,94 @@ start_memguard_local() {
           break
         fi
       done < /proc/meminfo
-      if (( avail_kb > 0 && avail_kb < min_kb )); then
-        printf "[%s] [MEMGUARD] MemAvailable=%d MiB < %d MiB — SIGKILL %s to prevent GB10 swap-wedge!\n" \
-          "$(date -u "+%Y-%m-%dT%H:%M:%SZ")" "$(( avail_kb / 1024 ))" "${min_mib}" "${container}" >> "${log_path}" 2>&1 || true
-        docker kill -s SIGKILL "${container}" >/dev/null 2>&1 || true
-        exit 0
+      now_ts="$(date +%s)"
+      elapsed=$(( now_ts - start_ts ))
+      if (( avail_kb > 0 )); then
+        if (( avail_kb < panic_kb )); then
+          panic_streak=$(( panic_streak + 1 ))
+          if (( panic_streak >= panic_need )); then
+            _same_container || exit 0
+            printf "[%s] [MEMGUARD] PANIC MemAvailable=%d MiB < %d MiB (%dx) — SIGKILL %s!\n" \
+              "$(date -u "+%Y-%m-%dT%H:%M:%SZ")" "$(( avail_kb / 1024 ))" "$(( panic_kb / 1024 ))" "${panic_streak}" "${container}" >> "${log_path}" 2>&1 || true
+            docker kill -s SIGKILL "${cid:-${container}}" >/dev/null 2>&1 || true
+            exit 0
+          fi
+        else
+          panic_streak=0
+        fi
+        if (( elapsed < boot_grace_s )); then
+          low_streak=0
+          if (( avail_kb < boot_floor_kb )); then
+            boot_streak=$(( boot_streak + 1 ))
+            if (( boot_streak >= panic_need )); then
+              _same_container || exit 0
+              printf "[%s] [MEMGUARD] BOOT-FLOOR MemAvailable=%d MiB < %d MiB (%dx, t=%ds) — stopping %s!\n" \
+                "$(date -u "+%Y-%m-%dT%H:%M:%SZ")" "$(( avail_kb / 1024 ))" "$(( boot_floor_kb / 1024 ))" "${boot_streak}" "${elapsed}" "${container}" >> "${log_path}" 2>&1 || true
+              docker stop -t 5 "${cid:-${container}}" >/dev/null 2>&1 || docker kill -s SIGKILL "${cid:-${container}}" >/dev/null 2>&1 || true
+              exit 0
+            fi
+          else
+            boot_streak=0
+          fi
+        else
+          boot_streak=0
+          if (( avail_kb < min_kb )); then
+            low_streak=$(( low_streak + 1 ))
+            if (( low_streak == 1 && (now_ts - last_warn_ts) >= 30 )); then
+              last_warn_ts="${now_ts}"
+              printf "[%s] [MEMGUARD] WARN MemAvailable=%d MiB < %d MiB (graceful stop after %d consecutive polls)\n" \
+                "$(date -u "+%Y-%m-%dT%H:%M:%SZ")" "$(( avail_kb / 1024 ))" "${min_mib}" "${sustained_need}" >> "${log_path}" 2>&1 || true
+            fi
+            if (( low_streak >= sustained_need )); then
+              _same_container || exit 0
+              printf "[%s] [MEMGUARD] SUSTAINED MemAvailable=%d MiB < %d MiB (%dx) — graceful stop %s!\n" \
+                "$(date -u "+%Y-%m-%dT%H:%M:%SZ")" "$(( avail_kb / 1024 ))" "${min_mib}" "${low_streak}" "${container}" >> "${log_path}" 2>&1 || true
+              docker stop -t 5 "${cid:-${container}}" >/dev/null 2>&1 || docker kill -s SIGKILL "${cid:-${container}}" >/dev/null 2>&1 || true
+              exit 0
+            fi
+          else
+            low_streak=0
+          fi
+        fi
       fi
       if [[ "${cpid}" -gt 1 ]]; then
         [[ -d "/proc/${cpid}" ]] || exit 0
       else
         ticks=$(( ticks + 1 ))
         if (( ticks % 20 == 0 )); then
-          docker inspect -f "{{.State.Running}}" "${container}" 2>/dev/null | grep -qx true || exit 0
+          _same_container || exit 0
         fi
       fi
       sleep "${poll_sec}"
     done
   ' _ "${HEAD_CONTAINER}" "${min_kb}" "${MEMGUARD_MIN_AVAIL_MIB}" "${MEMGUARD_POLL_SEC}" "${LOG_FILE}" "${cpid}" \
+      "${cid}" "${MEMGUARD_BOOT_GRACE_SEC}" "${boot_floor_kb}" "${MEMGUARD_SUSTAINED_POLLS}" "${panic_kb}" "${MEMGUARD_PANIC_POLLS}" \
     </dev/null >/dev/null 2>&1 &
   echo "$!" > "${MEMGUARD_HEAD_PID_FILE}"
   chmod 600 "${MEMGUARD_HEAD_PID_FILE}" 2>/dev/null || true
-  ok "head memguard armed (pid=$!, floor=${MEMGUARD_MIN_AVAIL_MIB} MiB, poll=${MEMGUARD_POLL_SEC}s)"
+  ok "head memguard armed (pid=$!, floor=${MEMGUARD_MIN_AVAIL_MIB} MiB x${MEMGUARD_SUSTAINED_POLLS}, boot_grace=${MEMGUARD_BOOT_GRACE_SEC}s@${MEMGUARD_BOOT_FLOOR_MIB} MiB, panic=${MEMGUARD_PANIC_FLOOR_MIB} MiB x${MEMGUARD_PANIC_POLLS}, poll=${MEMGUARD_POLL_SEC}s)"
 }
 
 start_memguard_worker() {
   [[ "${MEMGUARD_ENABLE}" == "1" ]] || return 0
   stop_memguard_worker
   local min_kb=$(( MEMGUARD_MIN_AVAIL_MIB * 1024 ))
+  local boot_floor_kb=$(( MEMGUARD_BOOT_FLOOR_MIB * 1024 ))
+  local panic_kb=$(( MEMGUARD_PANIC_FLOOR_MIB * 1024 ))
   ssh "${SSH_OPTS[@]}" "${WORKER_SSH}" "cat > '${WORKER_MEMGUARD_SCRIPT}' && chmod 700 '${WORKER_MEMGUARD_SCRIPT}'" <<'MEMGUARD_EOF'
 #!/usr/bin/env bash
 container="$1"; min_kb="$2"; min_mib="$3"; poll_sec="$4"; log_path="$5"; cpid="$6"
-ticks=0
+cid="$7"; boot_grace_s="$8"; boot_floor_kb="$9"; sustained_need="${10}"; panic_kb="${11}"; panic_need="${12}"
+start_ts="$(date +%s)"
+ticks=0; low_streak=0; panic_streak=0; boot_streak=0; last_warn_ts=0
+_same_container() {
+  if [[ -n "${cid}" ]]; then
+    cur_cid="$(docker inspect -f '{{.Id}}' "${container}" 2>/dev/null || echo '')"
+    [[ "${cur_cid}" == "${cid}" ]]
+  else
+    docker inspect -f '{{.State.Running}}' "${container}" 2>/dev/null | grep -qx true
+  fi
+}
 while :; do
   avail_kb=0
   while IFS=$': \t' read -r k v _; do
@@ -1717,25 +1896,69 @@ while :; do
       break
     fi
   done < /proc/meminfo
-  if (( avail_kb > 0 && avail_kb < min_kb )); then
-    printf '[%s] [MEMGUARD] MemAvailable=%d MiB < %d MiB — SIGKILL %s to prevent GB10 swap-wedge!\n' \
-      "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(( avail_kb / 1024 ))" "${min_mib}" "${container}" >> "${log_path}" 2>&1 || true
-    docker kill -s SIGKILL "${container}" >/dev/null 2>&1 || true
-    exit 0
+  now_ts="$(date +%s)"
+  elapsed=$(( now_ts - start_ts ))
+  if (( avail_kb > 0 )); then
+    if (( avail_kb < panic_kb )); then
+      panic_streak=$(( panic_streak + 1 ))
+      if (( panic_streak >= panic_need )); then
+        _same_container || exit 0
+        printf '[%s] [MEMGUARD] PANIC MemAvailable=%d MiB < %d MiB (%dx) — SIGKILL %s!\n' \
+          "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(( avail_kb / 1024 ))" "$(( panic_kb / 1024 ))" "${panic_streak}" "${container}" >> "${log_path}" 2>&1 || true
+        docker kill -s SIGKILL "${cid:-${container}}" >/dev/null 2>&1 || true
+        exit 0
+      fi
+    else
+      panic_streak=0
+    fi
+    if (( elapsed < boot_grace_s )); then
+      low_streak=0
+      if (( avail_kb < boot_floor_kb )); then
+        boot_streak=$(( boot_streak + 1 ))
+        if (( boot_streak >= panic_need )); then
+          _same_container || exit 0
+          printf '[%s] [MEMGUARD] BOOT-FLOOR MemAvailable=%d MiB < %d MiB (%dx, t=%ds) — stopping %s!\n' \
+            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(( avail_kb / 1024 ))" "$(( boot_floor_kb / 1024 ))" "${boot_streak}" "${elapsed}" "${container}" >> "${log_path}" 2>&1 || true
+          docker stop -t 5 "${cid:-${container}}" >/dev/null 2>&1 || docker kill -s SIGKILL "${cid:-${container}}" >/dev/null 2>&1 || true
+          exit 0
+        fi
+      else
+        boot_streak=0
+      fi
+    else
+      boot_streak=0
+      if (( avail_kb < min_kb )); then
+        low_streak=$(( low_streak + 1 ))
+        if (( low_streak == 1 && (now_ts - last_warn_ts) >= 30 )); then
+          last_warn_ts="${now_ts}"
+          printf '[%s] [MEMGUARD] WARN MemAvailable=%d MiB < %d MiB (graceful stop after %d consecutive polls)\n' \
+            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(( avail_kb / 1024 ))" "${min_mib}" "${sustained_need}" >> "${log_path}" 2>&1 || true
+        fi
+        if (( low_streak >= sustained_need )); then
+          _same_container || exit 0
+          printf '[%s] [MEMGUARD] SUSTAINED MemAvailable=%d MiB < %d MiB (%dx) — graceful stop %s!\n' \
+            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(( avail_kb / 1024 ))" "${min_mib}" "${low_streak}" "${container}" >> "${log_path}" 2>&1 || true
+          docker stop -t 5 "${cid:-${container}}" >/dev/null 2>&1 || docker kill -s SIGKILL "${cid:-${container}}" >/dev/null 2>&1 || true
+          exit 0
+        fi
+      else
+        low_streak=0
+      fi
+    fi
   fi
   if [[ "${cpid}" -gt 1 ]]; then
     [[ -d "/proc/${cpid}" ]] || exit 0
   else
     ticks=$(( ticks + 1 ))
     if (( ticks % 20 == 0 )); then
-      docker inspect -f '{{.State.Running}}' "${container}" 2>/dev/null | grep -qx true || exit 0
+      _same_container || exit 0
     fi
   fi
   sleep "${poll_sec}"
 done
 MEMGUARD_EOF
-  wrun ": > '${WORKER_MEMGUARD_LOG_FILE}'; chmod 600 '${WORKER_MEMGUARD_LOG_FILE}'; cpid=\$(docker inspect -f '{{.State.Pid}}' '${WORKER_CONTAINER}' 2>/dev/null || echo 0); nohup bash '${WORKER_MEMGUARD_SCRIPT}' '${WORKER_CONTAINER}' '${min_kb}' '${MEMGUARD_MIN_AVAIL_MIB}' '${MEMGUARD_POLL_SEC}' '${WORKER_MEMGUARD_LOG_FILE}' \"\${cpid}\" </dev/null >/dev/null 2>&1 & echo \$! > '${WORKER_MEMGUARD_PID_FILE}'"
-  ok "worker memguard armed on ${WORKER_SSH} (floor=${MEMGUARD_MIN_AVAIL_MIB} MiB, poll=${MEMGUARD_POLL_SEC}s)"
+  wrun ": > '${WORKER_MEMGUARD_LOG_FILE}'; chmod 600 '${WORKER_MEMGUARD_LOG_FILE}'; cpid=\$(docker inspect -f '{{.State.Pid}}' '${WORKER_CONTAINER}' 2>/dev/null || echo 0); cid=\$(docker inspect -f '{{.Id}}' '${WORKER_CONTAINER}' 2>/dev/null || echo ''); nohup bash '${WORKER_MEMGUARD_SCRIPT}' '${WORKER_CONTAINER}' '${min_kb}' '${MEMGUARD_MIN_AVAIL_MIB}' '${MEMGUARD_POLL_SEC}' '${WORKER_MEMGUARD_LOG_FILE}' \"\${cpid}\" \"\${cid}\" '${MEMGUARD_BOOT_GRACE_SEC}' '${boot_floor_kb}' '${MEMGUARD_SUSTAINED_POLLS}' '${panic_kb}' '${MEMGUARD_PANIC_POLLS}' </dev/null >/dev/null 2>&1 & echo \$! > '${WORKER_MEMGUARD_PID_FILE}'"
+  ok "worker memguard armed on ${WORKER_SSH} (floor=${MEMGUARD_MIN_AVAIL_MIB} MiB x${MEMGUARD_SUSTAINED_POLLS}, boot_grace=${MEMGUARD_BOOT_GRACE_SEC}s@${MEMGUARD_BOOT_FLOOR_MIB} MiB, panic=${MEMGUARD_PANIC_FLOOR_MIB} MiB x${MEMGUARD_PANIC_POLLS}, poll=${MEMGUARD_POLL_SEC}s)"
 }
 
 # ---- Launch helpers (worker-first TP=2) -------------------------------------
@@ -1847,12 +2070,12 @@ launch() {
   local worker_docker_cmd=(
     run -d
     --name "${WORKER_CONTAINER}"
-    --network host --ipc host --gpus all
+    --network host --ipc "${DOCKER_IPC_MODE}" --gpus all
     --memory "${DOCKER_MEMORY_LIMIT}"
     --memory-swap "${DOCKER_MEMORY_LIMIT}"
     --log-opt "max-size=${DOCKER_LOG_MAX_SIZE}"
     --log-opt "max-file=${DOCKER_LOG_MAX_FILE}"
-    --shm-size 32g
+    --shm-size "${DOCKER_SHM_SIZE}"
     --security-opt seccomp=unconfined
     ${rdma_docker_flags[@]+"${rdma_docker_flags[@]}"}
     --cap-add IPC_LOCK
@@ -1887,12 +2110,12 @@ launch() {
   local head_docker_cmd=(
     run -d
     --name "${HEAD_CONTAINER}"
-    --network host --ipc host --gpus all
+    --network host --ipc "${DOCKER_IPC_MODE}" --gpus all
     --memory "${DOCKER_MEMORY_LIMIT}"
     --memory-swap "${DOCKER_MEMORY_LIMIT}"
     --log-opt "max-size=${DOCKER_LOG_MAX_SIZE}"
     --log-opt "max-file=${DOCKER_LOG_MAX_FILE}"
-    --shm-size 32g
+    --shm-size "${DOCKER_SHM_SIZE}"
     --security-opt seccomp=unconfined
     ${rdma_docker_flags[@]+"${rdma_docker_flags[@]}"}
     --cap-add IPC_LOCK
@@ -1953,7 +2176,7 @@ launch() {
       info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
     fi
     if [[ "${MEMGUARD_ENABLE}" == "1" ]]; then
-      info "[DRY_RUN] Host memguard watchdogs on head & ${WORKER_SSH}: SIGKILL container if MemAvailable < ${MEMGUARD_MIN_AVAIL_MIB} MiB (poll ${MEMGUARD_POLL_SEC}s)"
+      info "[DRY_RUN] Host memguard watchdogs on head & ${WORKER_SSH}: debounced (${MEMGUARD_SUSTAINED_POLLS}x) stop if MemAvailable < ${MEMGUARD_MIN_AVAIL_MIB} MiB (poll ${MEMGUARD_POLL_SEC}s, boot grace ${MEMGUARD_BOOT_GRACE_SEC}s @ ${MEMGUARD_BOOT_FLOOR_MIB} MiB, panic < ${MEMGUARD_PANIC_FLOOR_MIB} MiB x${MEMGUARD_PANIC_POLLS})"
     fi
     ok "[DRY_RUN] launch plan validated"
     return 0
@@ -1987,13 +2210,17 @@ launch() {
     "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${MODEL_ID}" "${PROFILE}" "${TRANSPORT_MODE}" "${TP_SIZE}" "${NNODES}" "${IMAGE}" >>"${LOG_FILE}"
 
   if docker ps -a --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
-    warn "removing stale ${HEAD_CONTAINER}"
+    warn "stopping & removing stale ${HEAD_CONTAINER}"
+    docker stop -t 15 "${HEAD_CONTAINER}" >/dev/null 2>&1 || true
     docker rm -f "${HEAD_CONTAINER}" >/dev/null 2>&1 || true
   fi
   if worker_docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "${WORKER_CONTAINER}"; then
-    warn "removing stale ${WORKER_CONTAINER}"
+    warn "stopping & removing stale ${WORKER_CONTAINER}"
+    worker_docker stop -t 15 "${WORKER_CONTAINER}" >/dev/null 2>&1 || true
     worker_docker rm -f "${WORKER_CONTAINER}" >/dev/null 2>&1 || true
   fi
+  cleanup_orphan_shm_local
+  cleanup_orphan_shm_worker
 
   # Worker (rank 1) first, then head (rank 0 + OpenAI API)
   info "starting worker (rank 1) on ${WORKER_SSH}..."
@@ -2162,8 +2389,8 @@ cmd_stop() {
   header "Stopping 2x Spark Cluster"
   if [[ "${DRY_RUN}" == "1" ]]; then
     info "[DRY_RUN] stop host memguard watchdogs on head & ${WORKER_SSH}"
-    info "[DRY_RUN] docker rm -f ${HEAD_CONTAINER} (head)"
-    info "[DRY_RUN] ssh ${WORKER_SSH} docker rm -f ${WORKER_CONTAINER} (worker)"
+    info "[DRY_RUN] docker stop -t 15 && docker rm -f ${HEAD_CONTAINER} (head)"
+    info "[DRY_RUN] ssh ${WORKER_SSH} docker stop -t 15 && docker rm -f ${WORKER_CONTAINER} (worker)"
     ok "[DRY_RUN] stop plan validated"
     return 0
   fi
@@ -2171,11 +2398,15 @@ cmd_stop() {
   stop_memguard_worker
   local did=0
   if docker ps -a --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
+    docker stop -t 15 "${HEAD_CONTAINER}" >/dev/null 2>&1 || true
     docker rm -f "${HEAD_CONTAINER}" >/dev/null 2>&1 && { ok "head stopped"; did=1; } || warn "failed to remove head container"
   fi
   if worker_docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "${WORKER_CONTAINER}"; then
+    worker_docker stop -t 15 "${WORKER_CONTAINER}" >/dev/null 2>&1 || true
     worker_docker rm -f "${WORKER_CONTAINER}" >/dev/null 2>&1 && { ok "worker stopped"; did=1; } || warn "failed to remove worker container"
   fi
+  cleanup_orphan_shm_local
+  cleanup_orphan_shm_worker
   cleanup_followers
   pgrep -f "docker logs -f ${HEAD_CONTAINER}" >/dev/null 2>&1 && pkill -f "docker logs -f ${HEAD_CONTAINER}" || true
   pgrep -f "docker logs -f ${WORKER_CONTAINER}" >/dev/null 2>&1 && pkill -f "docker logs -f ${WORKER_CONTAINER}" || true

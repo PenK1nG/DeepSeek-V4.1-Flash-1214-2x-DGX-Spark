@@ -798,7 +798,10 @@ struct DS41KvStore {
     DS41KvUmaBuffer bounce[2]{};
     void*           cuda_stream = nullptr;
 
-    // Index state guarded by index_mu
+    // Index state guarded by index_mu; index file write/fsync/rename serialized by
+    // idx_io_mu so disk I/O NEVER blocks concurrent contains/read/write index_mu ops.
+    // Lock ordering invariant: ALWAYS acquire idx_io_mu BEFORE index_mu.
+    std::mutex idx_io_mu;
     std::mutex index_mu;
     std::unordered_map<Key256, IndexEntry, Key256Hash> index;
     std::map<uint64_t, Key256> offset_to_key;
@@ -905,27 +908,36 @@ struct DS41KvStore {
         return true;
     }
 
-    int save_index_locked() {
+    int save_index_unlocked_io() {
+        std::lock_guard<std::mutex> io_lk(idx_io_mu);
         std::vector<PersistedIdxRecord> recs;
-        recs.reserve(index.size());
-        for (const auto& kv : index) {
-            PersistedIdxRecord r{};
-            std::memcpy(r.key, kv.first.bytes.data(), DS41_KV_KEY_BYTES);
-            r.offset        = kv.second.offset;
-            r.payload_bytes = kv.second.payload_bytes;
-            r.aligned_bytes = kv.second.aligned_bytes;
-            r.crc32c        = kv.second.crc32c;
-            r.flags         = kv.second.flags;
-            r.lru_seq       = kv.second.lru_seq;
-            recs.push_back(r);
+        uint64_t snap_write_cursor = 0;
+        uint64_t snap_generation   = 0;
+        {
+            std::lock_guard<std::mutex> lk(index_mu);
+            recs.reserve(index.size());
+            for (const auto& kv : index) {
+                PersistedIdxRecord r{};
+                std::memcpy(r.key, kv.first.bytes.data(), DS41_KV_KEY_BYTES);
+                r.offset        = kv.second.offset;
+                r.payload_bytes = kv.second.payload_bytes;
+                r.aligned_bytes = kv.second.aligned_bytes;
+                r.crc32c        = kv.second.crc32c;
+                r.flags         = kv.second.flags;
+                r.lru_seq       = kv.second.lru_seq;
+                recs.push_back(r);
+            }
+            snap_write_cursor = write_cursor;
+            snap_generation   = generation;
         }
+        // index_mu is now RELEASED before CRC32C, write(), fsync(), and rename().
         PersistedIdxHeader hdr{};
         std::memcpy(hdr.magic, kIdxMagic, 8);
         hdr.version        = kIdxVersion;
         hdr.block_align    = block_align;
         hdr.capacity_bytes = capacity_bytes;
-        hdr.write_cursor   = write_cursor;
-        hdr.generation     = generation;
+        hdr.write_cursor   = snap_write_cursor;
+        hdr.generation     = snap_generation;
         hdr.num_entries    = static_cast<uint64_t>(recs.size());
         hdr.table_crc32c   = recs.empty() ? 0u : crc32c_compute(recs.data(), recs.size() * sizeof(PersistedIdxRecord));
         hdr.header_crc32c  = 0;
@@ -1639,10 +1651,7 @@ void ds41_kv_store_close(DS41KvStore* store) {
     if (store->worker.joinable()) {
         store->worker.join();
     }
-    {
-        std::lock_guard<std::mutex> lk(store->index_mu);
-        (void)store->save_index_locked();
-    }
+    (void)store->save_index_unlocked_io();
     if (store->cuda_stream && CudaApi::get().loaded && CudaApi::get().stream_destroy) {
         (void)CudaApi::get().stream_destroy(store->cuda_stream);
         store->cuda_stream = nullptr;
@@ -1659,8 +1668,7 @@ void ds41_kv_store_close(DS41KvStore* store) {
 
 int ds41_kv_store_sync_index(DS41KvStore* store) {
     if (!store) return -EINVAL;
-    std::lock_guard<std::mutex> lk(store->index_mu);
-    return store->save_index_locked();
+    return store->save_index_unlocked_io();
 }
 
 void ds41_kv_store_contains_batch(
