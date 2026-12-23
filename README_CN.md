@@ -3,18 +3,20 @@
 <p align="center">
   <a href="README.md">English</a> · <b>简体中文</b>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.5.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.5.0 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.6.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.6.0 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
-  <img src="https://img.shields.io/badge/Prefill-6%2C703%20tok%2Fs%20(%2B73.8%25)-D9534F?style=for-the-badge" alt="6,703 tok/s Prefill (+73.8%)" />
+  <img src="https://img.shields.io/badge/Prefill-7%2C069%20tok%2Fs%20(%2B83%25)-D9534F?style=for-the-badge" alt="7,069 tok/s Prefill (+83%)" />
+  <img src="https://img.shields.io/badge/Decode%20c%3D10-206.9%20tok%2Fs%20(100%25%20%E6%97%A0%E6%8D%9F)-8A2BE2?style=for-the-badge" alt="206.9 tok/s c=10 Decode" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
 </p>
 
 在 **两台 NVIDIA DGX Spark**（GB10 `sm_121a`，双机 2 × 121.69 GiB 可用统一内存，双轨 200GbE ConnectX-7 RoCEv2 或路由 TCP-Ring，`TP=2`）上全内存常驻部署 **`deepseek-ai/DeepSeek-V4.1-Flash-1214`**（总参 763.2B：552B MoE CED + 196.6B Engram + 14.2B DSpark MTP + 原生 ViT/Aligner），并支持通过 **三层多对 Spark 缓存复用架构** 横向扩展至 **`N` 对集群**，提供完整 **512K 上下文** 与 **文本 + 多图 + PyAV 视频** OpenAI 兼容 API。
 
-- **`v0.5.0` 引擎大升级（`spark-ds41f-1221` + DirectMesh 零 SM RoCE + `AB_FFN` 重叠预填充 + 层边界抢占）：** 将全 43 层全内存常驻 `b12x` TrellisMX P8（零专家卸载）完整变基至 TileLang `v0.1.16` + `sparknet v0.9.4`（`VLLM_DISABLE_PYNCCL=1`），开启 `AB_FFN` 半批序列并行重叠预填充、`display_carveout_weights`（每卡回收 `+1.35 GiB` UMA）、`draft_quantization`、`ced.prefix_extend(128)` 与层边界预填充抢占（`[2..38]`）：
-  - **满频 `2450 MHz` 冷启动 Prefill 暴涨 `+73.8%`：** `107K` 冷预填充达 **`6,702.6 tok/s`**（`27.96s → 15.98s`）、`214K` 达 **`6,676.8 tok/s`**（`56.52s → 32.07s`）、**`396K` 冷启动 NIAH 仅 `61.21s`（`6,476.2 tok/s`）** / 热 RAM APC **`1.061s`（`373.8K tok/s`）**（[`RESULTS-V0.5.0.md`](results/RESULTS-V0.5.0.md)）。
-  - **高并发 Decode 提速与混布长尾大降：** `c=8` **`150.9 → 175.7 tok/s`（`+16.4%`，p99 `-43.4%`）**，`c=10` **`168.1 → 181.2 tok/s`（默认 `+7.8%` / 低延迟 `M=4224` `185.8 tok/s` `+10.5%`）**；`c=4` 解码叠加 `110K` 冷预填充时，预填充提速 **`+41.2%`** 的同时解码 p99 ITL 暴降 **`-35.4%`**（默认 `M=8320`）至 **`-54.9%`**（低延迟 `M=4224`，`406.3 → 183.3 ms`）。
-  - **KV 容量扩容与更充裕的内存余量：** GPU RAM KV 扩容至 **`741,566` tokens（`1.41×` 524K，`+28%`）**，同时压测后剩余 UMA 反而从 `2.14 / 3.29 GiB` 提升至 **`3.63 / 4.87 GiB`**（`KV=0.80G` 下高达 `4.66 / 5.49 GiB`），并全通 **`3/3` 多模态多图 + PyAV MP4 验收**（[`eval-vision-v0.5.0.json`](results/eval-vision-v0.5.0.json)）。
+- **`v0.6.0` 零拷贝 P8 DirectMesh RoCE + 10 分带 SP + 寄存器直通 Prepack + 动态混布分块（冷启动 Prefill `+83.3%` 破 `7,000+ tok/s` / `c=10` 破 `206.9 tok/s` / `396K` 破 `7,003 tok/s`，100% 无损）：** 自研 `sm_121a` CUDA 内核将 `b12x` P8 直接融合写入 SparkNet DirectMesh RoCE（`p8_direct_roce.py`，Blackwell PDL，0-ULP）、10 分带序列并行重叠归约（`SPARK_TRELLISMX_BANDED_SP=1`）、零拷贝 SP-MXFP8 → P8 寄存器直通预打包（`p8_prepack_input.py`，每 `8192`-tok 块省 `3.20 GB` DRAM 搬运、`0.415 ms`、**0-ULP 比特完全一致**）、`ADAPTIVE_VERIFICATION_C1_SCALE=1.09375`、动态混布预填充分块（`SPARK_DYNAMIC_MIXED_PREFILL=1` + `PREFILL_LAYER_SEGMENTS_MIN_TOKENS=2048`）、短上下文闪电索引跳过与 `CopyFirst` 免草稿前向（[`RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md)）：
+  - **全长上下文冷启动预填充全线突破 `7,000+ tok/s`：** `14K` 达 **`6,242 tok/s`**（较 `v0.5.0` `+20.3%`）、`106K` 达 **`7,044–7,069 tok/s`**（**`14.94s`**）、`211K` 达 **`7,040 tok/s`**（**`29.998s`**，较 `v0.4.3` `+83.3%`）、**`395.7K` 冷启动 NIAH 仅 `56.50s`（`7,003.1 tok/s`）→ 热 RAM APC 跌破 1 秒达 `0.985s`（`401.8K tok/s`，`99.96%` 命中，`PASS`）**！
+  - **完全无损 `c=10` 突破 `200+ tok/s`、混布解码吞吐暴涨 `+49%`：** `c=1` **`64.5 tok/s`**（较 `v0.5.0` `+12.4%`，Long-Copy **`260.5–298.9 tok/s`**）、`c=4` **`121.4 tok/s`**（`+7.4%`）、**`c=10` `196.9–206.9 tok/s`**（较 `v0.5.0` `+8.6%..+14.2%`、较 `v0.4.3` `+23.1%`）；`c=4` 解码叠加 `110K` 冷预填充时，预填充提至 **`4,750 tok/s`**（`+8.7%`），并发解码速度同步暴涨 **`+49%`（`11.85 → 17.66 tok/s/路`）** 且中位延迟暴降 **`-29.8%`（`198.8 → 139.4 ms`）**！
+  - **单层精简生产镜像与 `5/5` 实时质检全通：** 发布压平后的 **单层 `26.88 GB` NGC 26.07 CUDA 13.3** 镜像（相比上游 `cu135-nightly` 多出 `+1.22 GiB` 安全 UMA 且解码快 `+2.6%–8.0%`），在 **`741,566` RAM KV（`1.41×` 524K）** 下跑完 396K NIAH 仍余 **`3.57 / 4.58 GiB`** 空闲内存，全通 **5/5 实时质检门**（Long-Copy、并行 Tool/DSML、`0.327s` 三图视觉、`0.677s` PyAV `libx264` MP4、`396K` 冷+热 NIAH、`/v1/spark/status` `on=17, off=0, fallbacks=0`，[`quality-gates-v0.6.0.json`](results/quality-gates-v0.6.0.json)）。
+- **`v0.5.0` 引擎大升级（`spark-ds41f-1221` + DirectMesh 零 SM RoCE + `AB_FFN` 重叠预填充 + 层边界抢占）：** 将全 43 层全内存常驻 `b12x` TrellisMX P8 完整变基至 TileLang `v0.1.16` + `sparknet v0.9.4`（`VLLM_DISABLE_PYNCCL=1`），开启 `AB_FFN`、`display_carveout_weights`（`+1.35 GiB/卡`）、`draft_quantization`、`ced.prefix_extend(128)` 与层边界抢占（[`RESULTS-V0.5.0.md`](results/RESULTS-V0.5.0.md)）。
 - **默认零专家裁剪精度：** 全 40 层主干 + 3 层 MTP **`3.0389 bpw` 均衡 `TrellisMX K=3` + 全 43 层真实激活 Hessian Block-32/16 LDLQ**（`9/9` 未见测试集全胜：主干 **`-12.2%` / MTP `-27.5%` MSE**；相对 `1017` EXL3 均值 **`+1.14 dB`**、`L18..22` **`+5.67 dB`**），**100% 原生 FP8/BF16 注意力、Indexer、共享专家、稠密层与在线 MXFP8 `lm_head`**（默认 `SPARK_EXPERT_BUDGET=0` 完全无损，并支持零重启热切换 `p=0.95/0.90` 单 CTA CUDA 图预算内核）。
 - **零同步投机加速栈（`v0.4.0–v0.4.2`）：** `b12x` P8 Gen-2 48-SM 补丁（`+8%–25.3%`）+ 在线 MXFP8 `lm_head`（每卡省 `315 MiB`、单步降 `-12.1%`）+ `aux_stream` 共享专家重叠 + **位精确 `eager_shared` 原地预填充别名**（`-20.4 ms/40L`, `-40 MiB`）+ **无损设备侧 `DeadRows` 死行跳过（`ROW_COST=0.08, c1_scale=2.8, tau=0.20`，GB10 安全矩阵 `60/60` 全过，接受率 `52.4% → 65.2%`，解码最高 `+24.6%`、`c=10` `182.4 tok/s`，[`RESULTS-V0.4.2-OPT.md`](results/RESULTS-V0.4.2-OPT.md)）** + 稀疏 `CopyDrafter=31`（**`210.7` `c=1` / `395.0 tok/s` `c=10`**）+ **零主机同步跨会话召回 & 4 级 `qhash`**（**`287.85 tok/s` `2.85×` JSON 位精确**、**`160.91 tok/s` `1.82×` Python**、**`T=0.7` 无损 27-tok 连发**，支持 `./start.sh seed-recall` / `POST /v1/recall/seed` 与 Prompt 自动索引）。
 - **512K 上下文、秒级 NVMe KV 与多对集群复用：** 零依赖 `io_uring` `O_DIRECT` **64 GiB 持久化 NVMe KV 环** + `POST /v1/kv/prewarm`（**跨重启 500K 查询仅 `1.023s` = 较冷启动快 `135.4×`**），叠加 **三层多对 Spark 缓存复用**（`./start.sh router` 前缀亲和 SSE 路由 + L3 共享/对等 `SKVB` KV 拉取 + 多副本 `qhash` 同步）。
@@ -23,27 +25,29 @@
 
 ---
 
-## `v0.5.0` vs `v0.4.3` 满频 `2450 MHz` 同机对比（`ENABLE_VISION=1`, `c <= 10`, `512K`）
+## `v0.6.0` vs `v0.5.0` vs `v0.4.3` 满频同机对比（`ENABLE_VISION=1`, `c <= 10`, `512K`）
 
 ```text
-冷启动 214K 预填充 (2450 MHz) │ v0.4.3 3,841 tok/s (56.5s) ██████████████████████      vs  v0.5.0 6,677 tok/s (32.1s) ████████████████████████████████████████ (+73.8%)
-混布 c=4 + 110K 解码 p99 延迟 │ v0.4.3 406.3 ms █████████████████████████████████████  vs  v0.5.0 M=4224 183.3 ms █████████████████ (-54.9%) │ M=8320 262.5 ms (-35.4%)
-纯文本并发解码 c=8 / c=10     │ v0.4.3 150.9 / 168.1 tok/s ███████████████████████████ vs  v0.5.0 175.7 (+16.4%) / 185.8 tok/s (+10.5%) ████████████████████████████████
-396K 冷启动 -> 热 APC NIAH    │ 冷启 61.21s (6,476 tok/s) ████████████████████████████ vs  热 RAM APC 1.06s (373.8K tok/s) ▏ (57.7×, 99.96% 命中, PASS)
-500K 跨重启恢复               │ 冷启动 138.56s ███████████████████████████████████████ vs  NVMe 预热 1.02s ▏ (135.4×)
-零同步 qhash 召回 (T=0)       │ JSON COPY=0 101.1 tok/s ██████████████                 vs  qhash 287.85 tok/s ████████████████████████████████████████ (2.85× 位精确)
-CopyDrafter=31 代码编辑       │ c=1 210.7 █████████████████████                        │   c=10 聚合 395.0 tok/s ████████████████████████████████████████ (97.6% 接受)
+冷启动 211K 预填充 (满频)     │ v0.4.3 3,841 (56.5s) ████████████████████       vs  v0.5.0 6,677 (32.1s) ███████████████████████████████████    vs  v0.6.0 7,040 tok/s (29.99s!) ████████████████████████████████████████ (+83.3%)
+396K 冷启动 -> 热 APC NIAH    │ 冷启 56.50s (7,003 tok/s!) ████████████████████ vs  热 RAM APC 0.985s (401.8K tok/s!) ▏ (57.4×, 99.96% 命中, PASS)
+纯文本并发解码 c=10 (聚合)    │ v0.4.3 168.1 █████████████████████████████      vs  v0.5.0 181.2 ████████████████████████████████               vs  v0.6.0 206.9 tok/s (196.9–206.9) ████████████████████████████████████████ (+23.1%)
+混布 c=4 解码 + 110K 预填充   │ v0.5.0 解码 11.9/路 (p50 198.8ms) █████████████ vs  v0.6.0 解码 17.7/路 (+49%!, p50 139.4ms -30%) + PF 4,750 tok/s ████████████████████████████████████████
+Long-Copy (CopyFirst+CD=31)   │ c=1 260.5–298.9 tok/s █████████████████████████ │   c=10 代码编辑聚合 395.0 tok/s ████████████████████████████████████████ (97.6% 接受)
+500K 跨重启 NVMe KV 恢复      │ 冷启动 138.56s ████████████████████████████████ vs  NVMe 预热 1.02s ▏ (135.4×)
+零同步 qhash 召回 (T=0)       │ JSON COPY=0 101.1 tok/s ██████████████          vs  qhash 287.85 tok/s ████████████████████████████████████████ (2.85× 位精确)
 ```
 
-| 实测场景（双机满频 `2450 MHz`，`ENABLE_VISION=1`） | `v0.4.3` (`M=4096, KV=0.80G`) | `v0.5.0` 低延迟 (`M=4224, KV=0.80G`) | **`v0.5.0` 默认 (`M=8320, KV=1.20G`)** | **对比 `v0.4.3` 提升** |
+| 实测场景（双机满频锁频，`ENABLE_VISION=1`） | `v0.4.3` (`M=4096, KV=0.80G`) | `v0.5.0` (`M=8320, KV=1.20G`) | **`v0.6.0` 默认 (`M=8320, KV=1.20G`)** | **对比 `v0.5.0` / `v0.4.3`** |
 |---|---:|---:|---:|---:|
-| **冷启动预填充 `107K` / `214K`**（`cached=0`） | `3,883` (`28.0s`) / `3,841` (`56.5s`) | `6,152` (`18.4s`) / `6,141` (`36.8s`) | **`6,703` (`16.0s`) / `6,677 tok/s` (`32.1s`)** | **`+72.6%` / `+73.8%`** (`1.76×` 首字) |
-| **`396K` 冷启动 → 热 APC NIAH** | `~3,604` (`~110s`) | — | **`6,476 tok/s` (`61.2s`) → `1.06s` (`374K`)** | **冷启 `~1.80×`** · `PASS` ([`niah-400k-v0.5.0.json`](results/niah-400k-v0.5.0.json)) |
-| **纯文本并发解码 `c=8` / `c=10`**（`out=160`） | `150.9` / `168.1 tok/s` (`p99 243/249ms`) | `174.1` / **`185.8 tok/s`** (`p99 128/141ms`) | **`175.7`** / `181.2 tok/s` (`p99 137/141ms`) | **`+16.4%` / `+7.8%`–`+10.5%`** (`p99 -43%`) |
-| **混布 `c=4` 解码 + `110K` 冷预填充**（`PF \| p99`） | `3,094 tok/s` \| `406.3 ms` | `4,322 tok/s` \| **`183.3 ms`** | **`4,370 tok/s`** \| **`262.5 ms`** | **预填充 `+41.2%` \| p99 `-35.4%`..`-54.9%`** |
-| **RAM KV 容量 & 剩余 UMA（Head/Worker）** | `579.2K` (`1.10×`) · `2.14 / 3.29 GiB` | `571.7K` (`1.09×`) · **`4.66 / 5.49 GiB`** | **`741.6K` (`1.41×`) · `3.63 / 4.87 GiB`** | **`+28%` KV 且多出 `+1.5`–`+2.5 GiB` 内存** |
+| **冷启动预填充 `14K` / `54K`**（`cached=0`） | `3,619` / `3,873 tok/s` | `5,187` / `6,550 tok/s` | **`6,242` / `6,931–6,939 tok/s`** | **`+20.3%` / `+5.8%`** (`+72.5%` / `+79%`) |
+| **冷启动预填充 `106K` / `211K`**（`cached=0`） | `3,883` (`28.0s`) / `3,841` (`56.5s`) | `6,703` (`16.0s`) / `6,677` (`32.1s`) | **`7,044–7,069` (`14.9s`) / `7,040 tok/s` (`30.0s`)** | **`+5.5%` / `+5.4%`** (**`+82%` / `+83.3%`**) |
+| **`396K` 冷启动 → 热 APC NIAH** | `~3,604` (`~110s`) | `6,476` (`61.2s`) → `1.06s` | **`7,003 tok/s` (`56.5s`) → `0.985s` (`401.8K`)** | **冷启 `+8.1%` · 热启破 1 秒** · `PASS` ([`quality-gates-v0.6.0.json`](results/quality-gates-v0.6.0.json)) |
+| **纯文本解码 `c=1` / `c=4`**（`out=160`） | `59.2` / `111.6 聚合` | `57.4` / `113.0 聚合` | **`59.6–64.5` / `118.6–121.4 聚合`** (`p99 87.8ms`) | **`+12.4%` / `+7.4%`** |
+| **纯文本并发解码 `c=8` / `c=10`**（`out=160`） | `150.9` / `168.1 聚合` (`p99 249ms`) | `175.7` / `181.2 聚合` (`p99 141ms`) | **`173.7–178.9` / `196.9–206.9 tok/s`** (`22.2–23.1/路`) | **`c=10` `+14.2%`** (**较 `v0.4.3` `+23.1%`!**) |
+| **混布 `c=4` 解码 + `110K` 冷预填充**（`PF \| 单路 \| p50`） | `3,094` \| — \| `p99 406ms` | `4,370` \| `11.85` \| `198.8 ms` | **`4,628–4,750`** \| **`16.8–17.7/路`** \| **`139.4–140.8 ms`** | **预填充 `+8.7%` \| 解码 `+49%` \| p50 `-30%`** |
+| **RAM KV & 396K 后剩余 UMA（Head/Worker）** | `579.2K` · `2.14 / 3.29 GiB` | `741.6K` · `3.63 / 4.87 GiB` | **`741.6K` (`1.41×`) · `3.57 / 4.58 GiB`** | **单层镜像 · `5/5` 质检全过** |
 
-*（完整满频 `v0.4.3` vs `v0.5.0` 对比报告与原始 JSON 见 [`results/RESULTS-V0.5.0.md`](results/RESULTS-V0.5.0.md)；6 大典型场景可复制 `curl` 与命令见 [`docs/SPEED_SHOWCASE.md`](docs/SPEED_SHOWCASE.md)。）*
+*（完整 `v0.6.0` Phase 0–2C 消融数据、CUDA 13.5 vs 13.3 实测与原始 JSON 见 [`results/RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md)；6 大典型场景可复制 `curl` 与命令见 [`docs/SPEED_SHOWCASE.md`](docs/SPEED_SHOWCASE.md)。）*
 
 ## 实测速度展示与典型示例（`v0.4.0–v0.5.0` 双机 GB10 真机实测）
 
@@ -131,7 +135,10 @@ DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # 在 macOS/Linux �
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `PROFILE` | `ram-3.04bpw` | `ram-3.04bpw`（40L 均衡 TrellisMX + 3L DSpark，`M=8320, LPTT=8192, KV=1.20G`）\| `ram-3.14bpw` \| `native-4.25bpw` |
-| `ENABLE_DIRECT_MESH` / `SPARK_TRELLISMX_AB_FFN` | `1` / `1` | `v0.5.0`：`sparknet v0.9.4` 零 SM DirectMesh RoCE（`VLLM_DISABLE_PYNCCL=1`）+ `AB_FFN` 半批重叠预填充（`6,703 tok/s`） |
+| `ENABLE_DIRECT_MESH` / `SPARK_TRELLISMX_AB_FFN` | `1` / `1` | `sparknet v0.9.4` 零 SM DirectMesh RoCE（`VLLM_DISABLE_PYNCCL=1`）+ `AB_FFN` 半批重叠预填充 |
+| `SPARK_TRELLISMX_DIRECT_ROCE` / `BANDED_SP` / `PREPACK_SP` | `1` / `1` / `1` | **`v0.6.0`：** 零拷贝 P8 → DirectMesh PDL（0-ULP）、10 分带 SP 重叠、零拷贝 SP-MXFP8 寄存器预打包（`7,069 tok/s`） |
+| `SPARK_DYNAMIC_MIXED_PREFILL` / `SHORT_INDEXER_SKIP` / `COPY_FIRST` | `1` / `1` / `1` | **`v0.6.0`：** 动态 `4096` 混布分块 + `min_tokens=2048`（混布解码 `+49%`）、短上下文索引跳过、CopyFirst 免草稿前向 |
+| `ADAPTIVE_VERIFICATION_ROW_COST` / `C1_SCALE` | `0.08` / `1.09375` | **`v0.6.0`：** GB10 Phase-0 帕累托最优标定（`c=10` `206.9 tok/s`，`c=1` `+12.4%`，完全无损） |
 | `SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS` / `ENABLE_PREFILL_LAYER_SEGMENTS` | `1` / `1` | 每卡回收 `+1.35 GiB` 显示预留 UMA + 每 2 层预填充抢占（`[2..38]`，混布 p99 延迟降 `-35%`..`-55%`） |
 | `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128`（视觉 `64`） | `1` = 原生 ViT + PyAV 视频（`v0.5.0` 下满 `524K` & `KV=1.20G` 全通 `3/3`）；纯文本默认 `128 MiB` |
 | `KV_NVME_ENABLE` / `KV_NVME_SPEC_NAME` | `1` / `TrellisMXNVMeOffloadingSpec` | 零依赖 `io_uring` `O_DIRECT` 持久化 NVMe 500K KV 环（自动按 SWA 块几何分命名空间 + `POST /v1/kv/prewarm`） |
@@ -159,7 +166,7 @@ tools/                          ring_download.py、collect_hessians.py、quantiz
 scripts/                        benchmark_1214.py、eval_realworld_scenarios.py、spark_probe.py、step_breakdown.py、
                                 spark_tune.py、prefix_router.py、expert_budget_autoshed.py、ci-validate.sh
 evals/, tests/, results/        质量/NIAH/DSML 验收、离线与 GPU 单测、全部真机 JSON/MD 原始数据
-docker/Dockerfile.v05           可复现 v0.5.0 spark-ds41f-1221 + DirectMesh + b12x + PyAV + 4 .so 容器构建文件
+docker/Dockerfile.v06           可复现 v0.6.0 spark-ds41f-1221 + DirectMesh + P8 DirectRoCE/Prepack + b12x + PyAV 容器构建文件
 ```
 
 ## 开源许可与致谢

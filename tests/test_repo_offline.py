@@ -409,6 +409,7 @@ class EnvTemplateTests(unittest.TestCase):
             "VLLM_CUDA_PREALLOC_POOL_MIB=0",
             "MAX_CUDAGRAPH_CAPTURE_SIZE=60",
             "CUDAGRAPH_CAPTURE_SIZES=1,2,4,6,8,12,16,18,24,30,36,42,48,54,60",
+            "PREFILL_LAYER_SEGMENTS_MIN_TOKENS=2048",
             "MAX_MODEL_LEN=524288",
             "MAX_NUM_SEQS=10",
             "MAX_NUM_BATCHED_TOKENS=8320",

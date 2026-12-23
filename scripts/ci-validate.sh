@@ -146,6 +146,7 @@ for required_flag in \
   '"enable_adaptive_verification":true' \
   '"cudagraph_mode":"FULL_DECODE_ONLY"' \
   '"cudagraph_capture_sizes":[1,2,4,6,8,12,16,18,24,30,36,42,48,54,60]' \
+  '"min_tokens":2048' \
   "ADAPTIVE_VERIFICATION_ROW_COST=0.08" \
   "SPARK_DS41F_UTILITY_DEAD_ROWS=1" \
   "SPARK_DS41F_C1_ROW_COST_SCALE=2.8" \
@@ -159,6 +160,15 @@ for required_flag in \
   "SPARK_TRELLISMX_OVERLAP_SHARED=1" \
   "SPARK_TRELLISMX_FUSED_SP_DEQUANT=1" \
   "SPARK_TRELLISMX_ALIAS_SHARED_OUT=1" \
+  "SPARK_TRELLISMX_DIRECT_ROCE=1" \
+  "SPARK_TRELLISMX_BANDED_SP=1" \
+  "SPARK_TRELLISMX_BANDED_SP_BANDS=10" \
+  "SPARK_TRELLISMX_PREPACK_SP=1" \
+  "SPARK_P8_ROCE_PDL=1" \
+  "SPARK_DYNAMIC_MIXED_PREFILL=1" \
+  "SPARK_SHORT_INDEXER_SKIP=1" \
+  "SPARK_COPY_FIRST=1" \
+  '"adaptive_verification_single_req_row_cost_scale":1.09375' \
   "SPARK_DSPARK_CHAINED=0" \
   "SPARK_CROSS_SESSION_COPY=0" \
   "SPARK_CROSS_SESSION_QHASH=1" \
@@ -518,6 +528,10 @@ check_rejected "aligned prefill_layer_segments insufficient decode headroom" MAX
 check_rejected "invalid KV_NVME_SPEC_NAME=bogus" KV_NVME_SPEC_NAME=bogus
 check_rejected "SPARK_WORKSPACE_FLOOR_MIB out of range" SPARK_WORKSPACE_FLOOR_MIB=9999
 check_rejected "SPARKNET_ROCE_DIRECT_MESH_MB out of range" SPARKNET_ROCE_DIRECT_MESH_MB=32
+check_rejected "invalid SPARK_TRELLISMX_DIRECT_ROCE=bogus" SPARK_TRELLISMX_DIRECT_ROCE=bogus
+check_rejected "SPARK_TRELLISMX_BANDED_SP_BANDS out of range" SPARK_TRELLISMX_BANDED_SP_BANDS=99
+check_rejected "SPARK_MIXED_PREFILL_CHUNK not multiple of 256" SPARK_MIXED_PREFILL_CHUNK=3000
+check_rejected "ADAPTIVE_VERIFICATION_C1_SCALE out of range" ADAPTIVE_VERIFICATION_C1_SCALE=99.0
 
 echo "== 5. Static config & regression guards =="
 env_non_comment="$(grep -vE '^[[:space:]]*#' .env.example || true)"
@@ -659,6 +673,14 @@ if [[ -f tests/test_v050_adapter.py ]]; then
     ok "tests/test_v050_adapter.py"
   else
     bad "tests/test_v050_adapter.py failed"
+  fi
+fi
+
+if [[ -f tests/test_v06_hooks.py ]]; then
+  if python3 -m unittest discover -s tests -p "test_v06_hooks.py" -v; then
+    ok "tests/test_v06_hooks.py"
+  else
+    bad "tests/test_v06_hooks.py failed"
   fi
 fi
 

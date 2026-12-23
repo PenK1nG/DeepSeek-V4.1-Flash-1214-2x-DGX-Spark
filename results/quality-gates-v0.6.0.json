@@ -1,0 +1,77 @@
+{
+  "version": "v0.6.0",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "timestamp": 1798038413,
+  "gates": {
+    "long_copy": {
+      "pass": true,
+      "completion_tokens": 900,
+      "wall_s": 3.455,
+      "tps": 260.48
+    },
+    "tool_roundtrip": {
+      "pass": true,
+      "num_tool_calls": 2,
+      "turn1_s": 1.363,
+      "turn2_s": 1.185,
+      "reply_preview": "Here's the current weather for both cities:\n\n- **Tokyo:** 21\u00b0C, sunny\n- **Paris:** 21\u00b0C, sunny\n\nBoth cities are enjoying"
+    },
+    "vision_3img": {
+      "pass": true,
+      "wall_s": 0.327,
+      "reply": "red\ngreen\nblue"
+    },
+    "vision_pyav_mp4": {
+      "pass": true,
+      "frames": 3,
+      "wall_s": 0.677,
+      "reply": "the colors of the frames in order are:\n\n1. **red**\n2. **green**\n3. **blue**"
+    },
+    "spark_status": {
+      "version": "v0.6.0",
+      "summary": {
+        "on": 17,
+        "idle": 4,
+        "off": 0,
+        "total_fallbacks": 0
+      },
+      "by_role": {
+        "apiserver": {
+          "on": 14,
+          "idle": 7,
+          "off": 0,
+          "total_fallbacks": 0
+        },
+        "engine_core": {
+          "on": 17,
+          "idle": 4,
+          "off": 0,
+          "total_fallbacks": 0
+        },
+        "worker": {
+          "on": 16,
+          "idle": 5,
+          "off": 0,
+          "total_fallbacks": 0
+        }
+      },
+      "pass": true
+    },
+    "niah_400k": {
+      "prompt_tokens": 395696,
+      "passkey": "FALCON-849271",
+      "cold_wall_s": 56.503,
+      "cold_prefill_tps": 7003.1,
+      "cold_pass": true,
+      "cold_content": "FALCON-849271",
+      "hot_wall_s": 0.985,
+      "hot_eff_tps": 401845.0,
+      "hot_cached_tokens": 395520,
+      "hot_hit_pct": 99.96,
+      "hot_pass": true,
+      "hot_content": "FALCON-849271",
+      "pass": true
+    }
+  },
+  "all_pass": true
+}

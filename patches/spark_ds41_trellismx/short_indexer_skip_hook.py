@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Short-context exact visible-prefix Indexer bypass for DeepSeek-V4.1-Flash-1214 (v0.6.0).
+
+Inspired by MiaAI-Lab patch U0050 (``dsv41_iota_vis``), adapted to ``spark_ds41``'s
+sparse MLA attention & indexer architecture:
+
+When every row in a non-captured step has compressed visible length
+``<= index_topk`` (``512`` compressed keys: i.e. ``seq_len <= 512`` for ratio-1
+indexer layers and ``seq_len <= 1024`` for ratio-2 indexer layers):
+  - Every visible compressed key ``0 .. L-1`` is mathematically guaranteed to be
+    selected in ascending order, padded with ``-1``.
+  - ``index_k_cache`` has ALREADY been written before ``_run_indexer`` is invoked,
+    so future long-context steps keep full exact index keys.
+  - Bypassing ``tl_metadata.pages`` + ``indexer_score_v41`` + ``IndexerTopK``
+    with a single zero-sync GPU ``iota_vis`` fill is **100% 0-ULP bit-exact**
+    and cuts short-context TTFT & eager extend latency across all 8 indexer layers.
+
+Also guards ``candidate_source_layer`` (writing exact ``0 .. ceil(L/8)-1``
+candidate block IDs + exact ``candidate_lengths``) so downstream reindex layers
+see bit-identical candidate tables.
+
+Zero host-device syncs: checks only CPU-resident ``im.max_seq_len`` (already
+computed on host by vLLM's attention metadata builder) and skips inside
+``torch.cuda.is_current_stream_capturing()`` so FULL CUDA Graphs stay untouched.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import os
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_HOOK_INSTALLED: bool = False
+_PATCHED_ATTR = "_ds41_1214_short_indexer_skip_patched"
+_INDEX_TOPK = 512
+_CANDIDATE_BLOCKS = 2048
+_CANDIDATE_BLOCK = 8
+
+_IOTA_CACHE: dict[tuple[str, int, int], Any] = {}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+@dataclass
+class ShortIndexerSkipStats:
+    bypass_calls: int = 0
+    passthrough_calls: int = 0
+
+
+_STATS = ShortIndexerSkipStats()
+
+
+def get_short_indexer_skip_stats() -> ShortIndexerSkipStats:
+    return _STATS
+
+
+def _get_iota_range(device: Any, width: int):
+    import torch
+
+    key = (str(device), int(getattr(device, "index", 0) or 0), int(width))
+    t = _IOTA_CACHE.get(key)
+    if t is None:
+        t = torch.arange(width, dtype=torch.int32, device=device)
+        _IOTA_CACHE[key] = t
+    return t
+
+
+def fill_short_iota_indices(
+    lengths: Any,
+    out_indices: Any,
+    *,
+    rows: int,
+    topk: int = _INDEX_TOPK,
+    candidate_out: Any | None = None,
+    candidate_lengths_out: Any | None = None,
+    candidate_blocks: int = _CANDIDATE_BLOCKS,
+    candidate_block_size: int = _CANDIDATE_BLOCK,
+) -> None:
+    """Bit-exact visible-prefix iota fill matching ``IndexerTopK`` ascending order."""
+    import torch
+
+    dev = out_indices.device
+    lens = lengths[:rows].clamp(min=0, max=topk).unsqueeze(1)  # [rows, 1] int32
+    cols = _get_iota_range(dev, topk).unsqueeze(0)  # [1, topk] int32
+    torch.where(cols < lens, cols, -1, out=out_indices[:rows, :topk])
+
+    if candidate_out is not None and candidate_lengths_out is not None:
+        n_pos = lengths[:rows].clamp(min=0, max=candidate_blocks * candidate_block_size)
+        candidate_lengths_out[:rows].copy_(n_pos)
+        n_blks = ((n_pos + (candidate_block_size - 1)) // candidate_block_size).unsqueeze(1)
+        bcols = _get_iota_range(dev, candidate_blocks).unsqueeze(0)
+        torch.where(bcols < n_blks, bcols, -1, out=candidate_out[:rows, :candidate_blocks])
+
+
+def install_short_indexer_skip_hook(attn_cls: Any | None = None) -> bool:
+    """Idempotently wrap ``DeepseekV4Attention._run_indexer`` with exact short-context bypass."""
+    global _HOOK_INSTALLED
+
+    if not _env_bool("SPARK_SHORT_INDEXER_SKIP", True):
+        return False
+
+    if attn_cls is None:
+        if _HOOK_INSTALLED:
+            return True
+        try:
+            from spark_ds41.model.attention import DeepseekV4Attention as _AttnCls
+        except Exception:
+            return False
+        attn_cls = _AttnCls
+
+    orig_fn = getattr(attn_cls, "_run_indexer", None)
+    if orig_fn is None:
+        return False
+    if getattr(orig_fn, _PATCHED_ATTR, False):
+        if attn_cls.__name__ == "DeepseekV4Attention":
+            _HOOK_INSTALLED = True
+        return True
+
+    def _wrapped_run_indexer(
+        self: Any,
+        mode: str,
+        rows: int,
+        decode_rows: int,
+        device: Any,
+        metadata: Any,
+        index_query: Any,
+        pad_mask: Any,
+        pending_aux: Any,
+        issue_pending_aux: Any,
+    ):
+        import torch
+
+        try:
+            if (
+                rows > 0
+                and not torch.cuda.is_current_stream_capturing()
+                and index_query is not None
+                and len(index_query) >= 2
+            ):
+                split = index_query[-2]
+                reference = index_query[-1]
+                if split is None and reference is None:
+                    im = self._query_metadata(metadata[self.indexer.k_cache.prefix])
+                    ratio = max(1, int(getattr(self, "compress_ratio", 1) or 1))
+                    max_seq = int(getattr(im, "max_seq_len", 0) or 0)
+                    # Conservative check: compressed visible count cdiv(max_seq, ratio) <= _INDEX_TOPK (512)
+                    if 0 < max_seq and ((max_seq + ratio - 1) // ratio) <= _INDEX_TOPK:
+                        im_lengths = (
+                            self._masked_cache_lengths(im.cache_lengths, pad_mask, rows)
+                            if pad_mask is not None
+                            else im.cache_lengths
+                        )
+                        cand_out = None
+                        cand_lens = None
+                        if getattr(self, "layer_id", -1) == getattr(
+                            self, "candidate_source_layer", -2
+                        ):
+                            cand_out = self._candidates[:rows]
+                            cand_lens = self._candidate_lens[:rows]
+                        ret_aux = issue_pending_aux()
+                        if ret_aux is not None:
+                            pending_aux = ret_aux
+                        fill_short_iota_indices(
+                            im_lengths,
+                            self.topk_indices_buffer,
+                            rows=rows,
+                            topk=_INDEX_TOPK,
+                            candidate_out=cand_out,
+                            candidate_lengths_out=cand_lens,
+                        )
+                        if pending_aux is not None:
+                            torch.cuda.current_stream(device).wait_stream(pending_aux)
+                            pending_aux = None
+                        _STATS.bypass_calls += 1
+                        return None, None, pending_aux
+        except Exception:
+            logger.debug("Short indexer bypass fallback on L%s", getattr(self, "layer_id", "?"), exc_info=True)
+
+        _STATS.passthrough_calls += 1
+        return orig_fn(
+            self,
+            mode,
+            rows,
+            decode_rows,
+            device,
+            metadata,
+            index_query,
+            pad_mask,
+            pending_aux,
+            issue_pending_aux,
+        )
+
+    setattr(_wrapped_run_indexer, _PATCHED_ATTR, True)
+    setattr(_wrapped_run_indexer, "_orig_fn", orig_fn)
+    setattr(attn_cls, "_run_indexer", _wrapped_run_indexer)
+
+    if attn_cls.__name__ == "DeepseekV4Attention":
+        _HOOK_INSTALLED = True
+
+    logger.info(
+        "Installed short-context exact Indexer bypass hook (max_seq_len <= ratio * %d)",
+        _INDEX_TOPK,
+    )
+    return True

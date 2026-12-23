@@ -203,6 +203,59 @@ HOOK_SPECS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], str], ...] =
         (),
         "Restore patches/spark_ds41_trellismx/cuda133_compat_hook.py (v0.5.0 DirectMesh timeout, Engram barrier, workspace floor & CUDA <13.4 guard).",
     ),
+    (
+        "p8_direct_roce",
+        "patches/spark_ds41_trellismx/p8_direct_roce.py",
+        (
+            "get_p8_roce_module",
+            "render_p8_roce_cuda_source",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/p8_direct_roce.py (v0.6.0 fused P8 DirectMesh RoCE & banded SP epilogue).",
+    ),
+    (
+        "p8_prepack_input",
+        "patches/spark_ds41_trellismx/p8_prepack_input.py",
+        (
+            "get_p8_prepack_module",
+            "render_p8_prepack_cuda_source",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/p8_prepack_input.py (v0.6.0 fused SP Hadamard + MXFP8 prepack kernel).",
+    ),
+    (
+        "dynamic_mixed_prefill_hook",
+        "patches/spark_ds41_trellismx/dynamic_mixed_prefill_hook.py",
+        (
+            "DynamicMixedPrefillConfig",
+            "compute_dynamic_mixed_chunk_threshold",
+            "install_dynamic_mixed_prefill_hook",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/dynamic_mixed_prefill_hook.py (v0.6.0 mixed-batch dynamic prefill chunking).",
+    ),
+    (
+        "short_indexer_skip_hook",
+        "patches/spark_ds41_trellismx/short_indexer_skip_hook.py",
+        (
+            "ShortIndexerSkipStats",
+            "fill_short_iota_indices",
+            "install_short_indexer_skip_hook",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/short_indexer_skip_hook.py (v0.6.0 short-context Lightning Indexer bypass).",
+    ),
+    (
+        "copy_first_hook",
+        "patches/spark_ds41_trellismx/copy_first_hook.py",
+        (
+            "CopyFirstStats",
+            "should_skip_dspark_for_copy_first",
+            "install_copy_first_hook",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/copy_first_hook.py (v0.6.0 CopyFirst DSpark skip on high-confidence CopyDrafter runs).",
+    ),
 )
 
 # Native C++/CUDA artifacts:

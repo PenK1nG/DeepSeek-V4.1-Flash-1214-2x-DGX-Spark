@@ -290,6 +290,19 @@ def _dequant_mxfp8_to_bf16(
     return res.contiguous()
 
 
+def _get_sp_prefill_mxfp8_payload(hidden_states: Any) -> Any | None:
+    """Return active SP-prefill ``MXFP8Rows`` payload without dequantizing it."""
+    try:
+        from spark_ds41.model import sp_prefill as _sp_prefill
+
+        if _sp_prefill.current() is None:
+            return None
+        from spark_ds41.tilelang.linear import optional_provided_mxfp8
+    except Exception:
+        return None
+    return optional_provided_mxfp8(hidden_states)
+
+
 def _maybe_resolve_sp_prefill_mxfp8(
     hidden_states: Any,
     m: int,
@@ -305,14 +318,7 @@ def _maybe_resolve_sp_prefill_mxfp8(
     Returns ``None`` outside SP prefill (zero overhead and zero workspace allocation
     during decode, CUDA graphs, or non-SP prefill steps).
     """
-    try:
-        from spark_ds41.model import sp_prefill as _sp_prefill
-        if _sp_prefill.current() is None:
-            return None
-        from spark_ds41.tilelang.linear import optional_provided_mxfp8
-    except Exception:
-        return None
-    mxfp8_q = optional_provided_mxfp8(hidden_states)
+    mxfp8_q = _get_sp_prefill_mxfp8_payload(hidden_states)
     if mxfp8_q is None:
         return None
     target_out = out_bf16
@@ -1044,6 +1050,59 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         if self._expert_budget_ctrl is not None and self._expert_budget_ctrl.config.hook_active:
             self._expert_budget_ctrl.prepare_device(device)
 
+        # Pre-compile P8 DirectMesh & Banded SP CUDA modules up front BEFORE CUDA Graph capture
+        if hidden % 512 == 0 and getattr(runtime, "full_coupled", False):
+            try:
+                from .p8_direct_roce import get_p8_roce_module
+
+                if os.environ.get("SPARK_TRELLISMX_BANDED_SP", "1").strip().lower() not in (
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                ):
+                    get_p8_roce_module(
+                        topk=topk,
+                        hidden=hidden,
+                        experts=int(runtime.experts),
+                        intermediate=int(runtime.intermediate),
+                        direct_roce_spec=None,
+                    )
+                if os.environ.get("SPARK_TRELLISMX_PREPACK_SP", "1").strip().lower() not in (
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                ):
+                    from .p8_prepack_input import get_p8_prepack_module
+
+                    get_p8_prepack_module(hidden=hidden)
+                if (
+                    self.world_size > 1
+                    and os.environ.get("SPARK_TRELLISMX_DIRECT_ROCE", "1")
+                    .strip()
+                    .lower()
+                    not in ("0", "false", "no", "off")
+                ):
+                    from spark_ds41.tilelang import roce_direct
+
+                    _comm, _handle = roce_direct.prepare_direct_roce(hidden * 2)
+                    if _handle is not None:
+                        _spec = roce_direct.direct_spec_from_handle(_handle)
+                        get_p8_roce_module(
+                            topk=topk,
+                            hidden=hidden,
+                            experts=int(runtime.experts),
+                            intermediate=int(runtime.intermediate),
+                            direct_roce_spec=_spec,
+                        )
+            except Exception:
+                logger.debug(
+                    "Deferred P8 DirectMesh/Banded cubin warmup on L%d",
+                    self.layer_idx,
+                    exc_info=True,
+                )
+
         # Preserve 3-D shapes on device="meta" (0 bytes VRAM) so vLLM FusedMoEModularKernel
         # shape inspection (w1.shape -> E, 2I, H/2) remains intact; if any parameter was
         # allocated on CPU/CUDA by a custom loader, move it to meta while keeping its shape.
@@ -1097,6 +1156,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 "call process_weights_after_loading() before apply()."
             )
 
+        self._direct_roce_fired = False
         m = int(hidden_states.shape[0])
         hidden = int(hidden_states.shape[1])
         topk = int(topk_ids.shape[1])
@@ -1144,9 +1204,9 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
 
         # Ensure P8 input contract: contiguous 16-byte-aligned BF16 [m, hidden].
         # During SP prefill, spark_ds41 hands over an uninitialized MXFP8Rows.rows
-        # placeholder alongside the gathered (values, scales) MXFP8 cast. Check the
-        # live sp_prefill.current() context (supports dynamic 1221 RoCE capacities
-        # where SP starts at 409+ rows) as well as m >= 205 fallback.
+        # placeholder alongside the gathered (values, scales) MXFP8 cast. Resolve
+        # the raw payload first so Fast Path B (Phase 2C prepack) can consume MXFP8
+        # directly into P8 packed_a/scale_flat without materializing [M, 5120] BF16.
         sp_active = m >= 205
         if not sp_active:
             try:
@@ -1155,29 +1215,34 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 sp_active = _sp_mod.current() is not None
             except Exception:
                 sp_active = False
-        sp_bf16 = (
-            _maybe_resolve_sp_prefill_mxfp8(
-                hidden_states,
-                m,
-                hidden,
-                out_bf16_alloc=lambda: self._workspace_pool.ensure_bf16_in(
-                    device, m, hidden, ephemeral=oversize
-                )[:m],
-            )
-            if sp_active
-            else None
+        sp_mxfp8_q = (
+            _get_sp_prefill_mxfp8_payload(hidden_states) if sp_active else None
         )
-        x_bf16 = sp_bf16 if sp_bf16 is not None else hidden_states
-        if (
-            x_bf16.dtype != torch.bfloat16
-            or not x_bf16.is_contiguous()
-            or (x_bf16.data_ptr() % 16) != 0
-        ):
-            buf_in = self._workspace_pool.ensure_bf16_in(
-                device, m, hidden, ephemeral=oversize
-            )[:m]
-            buf_in.copy_(x_bf16)
-            x_bf16 = buf_in
+
+        def _resolve_x_bf16() -> Any:
+            if sp_mxfp8_q is not None:
+                out_t = _dequant_mxfp8_to_bf16(
+                    sp_mxfp8_q.values,
+                    sp_mxfp8_q.scales,
+                    m,
+                    hidden,
+                    out_bf16=self._workspace_pool.ensure_bf16_in(
+                        device, m, hidden, ephemeral=oversize
+                    )[:m],
+                )
+            else:
+                out_t = hidden_states
+            if (
+                out_t.dtype != torch.bfloat16
+                or not out_t.is_contiguous()
+                or (out_t.data_ptr() % 16) != 0
+            ):
+                buf_in = self._workspace_pool.ensure_bf16_in(
+                    device, m, hidden, ephemeral=oversize
+                )[:m]
+                buf_in.copy_(out_t)
+                out_t = buf_in
+            return out_t
 
         # Ensure contiguous int32 topk_ids & contiguous float32 topk_weights (zero-alloc in graphs)
         ids_i32 = topk_ids
@@ -1241,7 +1306,386 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             except Exception:
                 ab_wait_sh_b = None
 
-        # Select target BF16 output tensor (direct into `output` when compatible, else pooled staging)
+        # Acquire shared 16B-aligned scratch arena (ephemeral if oversize so graph pointers stay valid)
+        if oversize:
+            specs = self._runtime.scratch_specs(device, m, self._launch_config)
+            req_bytes = max(self._max_scratch_nbytes, sum(int(s.nbytes) for s in specs))
+            arena = self._workspace_pool.ensure_arena(device, req_bytes, ephemeral=True)
+        else:
+            arena = self._workspace_pool.ensure_arena(
+                device, self._max_scratch_nbytes, ephemeral=False
+            )
+
+        # -------------------------------------------------------------------
+        # Fast Path A (v0.6.0): DirectMesh Zero-Copy RoCE FFN Producer (decode)
+        # Consumes P8 run_routed_fc1_fc2(mode_flags=2) route_output via PDL,
+        # fuses H512 + shared_out (preserving exact eager/deferred rounding),
+        # writes BF16x4 directly into send[seq & 1], and rings SparkNet's
+        # doorbell so next_layer.mhc.project_streams_roce consumes with zero
+        # intermediate buffer and overlapped RDMA.
+        # -------------------------------------------------------------------
+        direct_handle = getattr(self, "_direct_roce_handle", None)
+        roce_mod = None
+        use_direct_roce = (
+            direct_handle is not None
+            and (m * hidden * 2) <= int(getattr(direct_handle, "slot_bytes", 0))
+            and not self.defer_combine
+            and not oversize
+            and ab_wait_sh_b is None
+            and hidden % 512 == 0
+            and hasattr(self._runtime, "run_routed_fc1_fc2")
+            and getattr(self._runtime, "full_coupled", False)
+            and getattr(self._runtime, "deterministic_output", False)
+            and os.environ.get("SPARK_TRELLISMX_DIRECT_ROCE", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off")
+        )
+        if use_direct_roce:
+            try:
+                from spark_ds41.tilelang.roce_direct import direct_spec_from_handle
+                from .p8_direct_roce import get_p8_roce_module
+
+                spec = direct_spec_from_handle(direct_handle)
+                roce_mod = get_p8_roce_module(
+                    topk=topk,
+                    hidden=hidden,
+                    experts=int(self._runtime.experts),
+                    intermediate=int(self._runtime.intermediate),
+                    direct_roce_spec=spec,
+                )
+                if roce_mod is None:
+                    use_direct_roce = False
+            except Exception:
+                logger.warning(
+                    "DirectMesh P8 reducer unavailable on L%d; falling back to standard P8",
+                    self.layer_idx,
+                    exc_info=True,
+                )
+                use_direct_roce = False
+
+        if use_direct_roce:
+            x_bf16 = _resolve_x_bf16()
+            route_output, fp16_routes = self._runtime.run_routed_fc1_fc2(
+                weights_f32,
+                ids_i32,
+                scratch=arena,
+                x=x_bf16,
+                config=self._launch_config,
+                prepacked_input=False,
+            )
+            sh_tensor = None
+            sh_mode = 0
+            if deferred_shared_fn is not None:
+                sh_tensor = deferred_shared_fn()
+                if sh_tensor.dtype != torch.bfloat16 or not sh_tensor.is_contiguous():
+                    sh_tensor = sh_tensor.to(torch.bfloat16).contiguous()
+                sh_mode = 2  # BF16(BF16(r_fp32) + s_bf16) -> 0-ULP parity
+            elif eager_shared is not None:
+                sh_tensor = eager_shared
+                if sh_tensor.dtype != torch.bfloat16 or not sh_tensor.is_contiguous():
+                    sh_tensor = sh_tensor.to(torch.bfloat16).contiguous()
+                sh_mode = 1  # BF16(r_fp32 + s_bf16) -> 0-ULP parity
+
+            use_pdl = (
+                os.environ.get("SPARK_P8_ROCE_PDL", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            )
+            roce_mod.launch_roce(
+                route_output=route_output,
+                fp16_routes=bool(fp16_routes),
+                weights=weights_f32,
+                topk_ids=ids_i32,
+                scale_component_packed=self._runtime.scale_component_packed,
+                shared=sh_tensor,
+                shared_mode=sh_mode,
+                direct_handle=direct_handle,
+                active_m=m,
+                hidden=hidden,
+                stream_ptr=int(torch.cuda.current_stream(device).cuda_stream),
+                use_pdl=use_pdl,
+            )
+            self._direct_roce_fired = True
+            if self.layer_idx == 0 and not getattr(self, "_logged_direct_roce", False):
+                self._logged_direct_roce = True
+                logger.info(
+                    "L0 Fast Path A ACTIVE: DirectMesh P8 RoCE producer (m=%d, fp16=%s, sh_mode=%d, pdl=%s)",
+                    m,
+                    fp16_routes,
+                    sh_mode,
+                    use_pdl,
+                )
+            return
+
+        # -------------------------------------------------------------------
+        # Fast Path B (v0.6.0): Banded SP Prefill Combine + DirectMesh Overlap
+        # Runs P8 FC1 + FC2 once at full M (preserving full expert weight reuse),
+        # then hands sp_prefill.project_exchange_banded() a column-banded P8
+        # reducer that writes each owner slice directly into SparkNet's UMA
+        # slab send buffer (eliminating full-width [M, 5120] BF16 staging &
+        # _deferred_copy while overlapping 5-band RDMA with local reduction).
+        # -------------------------------------------------------------------
+        banded_sp_bands = 0
+        banded_mod = None
+        if (
+            self.defer_combine
+            and oversize
+            and deferred_shared_fn is None
+            and hidden % 512 == 0
+            and hasattr(self._runtime, "run_routed_fc1_fc2")
+            and getattr(self._runtime, "full_coupled", False)
+            and getattr(self._runtime, "deterministic_output", False)
+            and (
+                eager_shared is None
+                or (
+                    eager_shared.dtype == torch.bfloat16
+                    and eager_shared.is_contiguous()
+                    and tuple(eager_shared.shape) == (m, hidden)
+                )
+            )
+            and os.environ.get("SPARK_TRELLISMX_BANDED_SP", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off")
+        ):
+            try:
+                from spark_ds41.model import sp_prefill as _sp_mod
+                from .p8_direct_roce import get_p8_roce_module
+
+                n_blocks = hidden // 512
+                default_b = 10
+                try:
+                    from spark_ds41.tilelang.moe import default_moe_bands
+
+                    default_b = int(default_moe_bands(hidden))
+                except Exception:
+                    default_b = 10
+                pref_raw = os.environ.get(
+                    "SPARK_TRELLISMX_BANDED_SP_BANDS", ""
+                ).strip()
+                pref_b = int(pref_raw) if pref_raw.isdigit() else default_b
+                cand_bands = []
+                for b in (pref_b, default_b, 10, 5, 2):
+                    if b >= 2 and n_blocks % b == 0 and b not in cand_bands:
+                        cand_bands.append(b)
+                for b in cand_bands:
+                    if _sp_mod.can_project_exchange_banded_current(
+                        b, hidden, torch.bfloat16
+                    ):
+                        banded_sp_bands = b
+                        break
+                if banded_sp_bands > 0:
+                    banded_mod = get_p8_roce_module(
+                        topk=topk,
+                        hidden=hidden,
+                        experts=int(self._runtime.experts),
+                        intermediate=int(self._runtime.intermediate),
+                        direct_roce_spec=None,
+                    )
+            except Exception:
+                logger.warning(
+                    "Banded SP P8 reducer unavailable on L%d; falling back to standard P8",
+                    self.layer_idx,
+                    exc_info=True,
+                )
+                banded_sp_bands = 0
+                banded_mod = None
+
+        if banded_sp_bands > 0 and banded_mod is not None:
+            used_prepack = False
+            if (
+                sp_mxfp8_q is not None
+                and hasattr(self._runtime, "scratch_views")
+                and os.environ.get("SPARK_TRELLISMX_PREPACK_SP", "1")
+                .strip()
+                .lower()
+                not in ("0", "false", "no", "off")
+            ):
+                try:
+                    sp_vals = sp_mxfp8_q.values
+                    sp_sc = sp_mxfp8_q.scales
+                    if (
+                        sp_vals.device == device
+                        and sp_sc.device == device
+                        and sp_vals.dtype == torch.float8_e4m3fn
+                        and sp_sc.element_size() == 1
+                        and (sp_vals.data_ptr() & 3) == 0
+                        and sp_vals.ndim == 2
+                        and sp_sc.ndim == 2
+                        and int(sp_vals.shape[0]) >= m
+                        and int(sp_vals.shape[1]) == hidden
+                        and int(sp_vals.stride(0)) == hidden
+                        and int(sp_vals.stride(1)) == 1
+                        and int(sp_sc.shape[0]) >= m
+                        and int(sp_sc.shape[1]) >= (hidden // 32)
+                        and int(sp_sc.stride(1)) == 1
+                    ):
+                        views = self._runtime.scratch_views(
+                            m, arena, self._launch_config
+                        )
+                        if (
+                            views.get("supports_prepacked_input")
+                            and views.get("p8_input_mode") == "1plane"
+                        ):
+                            from .p8_prepack_input import get_p8_prepack_module
+
+                            prepack_mod = get_p8_prepack_module(hidden=hidden)
+                            if prepack_mod is not None:
+                                prepack_mod.launch(
+                                    sp_values=sp_vals,
+                                    sp_scales=sp_sc,
+                                    gate_up_suh=views["gate_up_suh"],
+                                    packed_a=views["packed_a"],
+                                    scale_flat=views["scale_flat"],
+                                    active_m=m,
+                                    hidden=hidden,
+                                    stream_ptr=int(
+                                        torch.cuda.current_stream(device).cuda_stream
+                                    ),
+                                )
+                                route_output, fp16_routes = (
+                                    self._runtime.run_routed_fc1_fc2(
+                                        weights_f32,
+                                        ids_i32,
+                                        scratch=arena,
+                                        x=None,
+                                        config=self._launch_config,
+                                        prepacked_input=True,
+                                    )
+                                )
+                                used_prepack = True
+                                if self.layer_idx == 0 and not getattr(
+                                    self, "_logged_prepack_sp", False
+                                ):
+                                    self._logged_prepack_sp = True
+                                    logger.info(
+                                        "L0 Fast Path B+2C ACTIVE: Banded SP (%d bands) + zero-copy SP-MXFP8 prepack (m=%d, fp16=%s, ab_ffn=%s)",
+                                        banded_sp_bands,
+                                        m,
+                                        fp16_routes,
+                                        ab_wait_sh_b is not None,
+                                    )
+                except Exception:
+                    logger.warning(
+                        "P8 SP-MXFP8 prepack unavailable on L%d; falling back to BF16 dequant",
+                        self.layer_idx,
+                        exc_info=True,
+                    )
+                    used_prepack = False
+            if not used_prepack:
+                x_bf16 = _resolve_x_bf16()
+                route_output, fp16_routes = self._runtime.run_routed_fc1_fc2(
+                    weights_f32,
+                    ids_i32,
+                    scratch=arena,
+                    x=x_bf16,
+                    config=self._launch_config,
+                    prepacked_input=False,
+                )
+                if self.layer_idx == 0 and not getattr(
+                    self, "_logged_banded_sp", False
+                ):
+                    self._logged_banded_sp = True
+                    logger.info(
+                        "L0 Fast Path B ACTIVE: Banded SP (%d bands, BF16 input, m=%d, fp16=%s, ab_ffn=%s)",
+                        banded_sp_bands,
+                        m,
+                        fp16_routes,
+                        ab_wait_sh_b is not None,
+                    )
+            # Synchronize AB_FFN Half-B shared_experts AFTER b12x P8 FC1+FC2 finishes
+            # (full overlap preserved!) and BEFORE any band reads eager_shared[Ma:M].
+            if ab_wait_sh_b is not None:
+                ab_wait_sh_b()
+            blocks_per_band = (hidden // 512) // banded_sp_bands
+            band_width = hidden // banded_sp_bands
+            scale_packed = self._runtime.scale_component_packed
+            sh_ref = eager_shared
+            sh_mode_b = (
+                0
+                if sh_ref is None
+                else (2 if ab_wait_sh_b is not None else 1)
+            )
+            # Keep arena + inputs pinned in closure until project_exchange_banded finishes
+            _keep_refs = (arena, route_output, weights_f32, ids_i32, sh_ref)
+
+            def _run_band(band_idx: int):
+                col_blk0 = int(band_idx) * blocks_per_band
+
+                def _combine_band(start: int, stop: int, rows_out: Any) -> None:
+                    _ = _keep_refs
+                    valid_stop = min(int(stop), m)
+                    valid_n = max(0, valid_stop - int(start))
+                    if valid_n > 0:
+                        dst_view = rows_out[:valid_n]
+                        if (
+                            dst_view.dtype == torch.bfloat16
+                            and dst_view.is_contiguous()
+                            and (dst_view.data_ptr() & 7) == 0
+                            and int(dst_view.shape[-1]) == band_width
+                        ):
+                            banded_mod.launch_banded(
+                                route_output=route_output,
+                                fp16_routes=bool(fp16_routes),
+                                weights=weights_f32,
+                                topk_ids=ids_i32,
+                                scale_component_packed=scale_packed,
+                                shared=sh_ref,
+                                shared_mode=sh_mode_b,
+                                dst=dst_view,
+                                row_start=int(start),
+                                num_rows=valid_n,
+                                col_block_start=col_blk0,
+                                num_col_blocks=blocks_per_band,
+                                dst_row_stride_elems=band_width,
+                                stream_ptr=int(
+                                    torch.cuda.current_stream(device).cuda_stream
+                                ),
+                                use_pdl=False,
+                            )
+                        else:
+                            tmp = torch.empty(
+                                (valid_n, band_width),
+                                dtype=torch.bfloat16,
+                                device=device,
+                            )
+                            banded_mod.launch_banded(
+                                route_output=route_output,
+                                fp16_routes=bool(fp16_routes),
+                                weights=weights_f32,
+                                topk_ids=ids_i32,
+                                scale_component_packed=scale_packed,
+                                shared=sh_ref,
+                                shared_mode=sh_mode_b,
+                                dst=tmp,
+                                row_start=int(start),
+                                num_rows=valid_n,
+                                col_block_start=col_blk0,
+                                num_col_blocks=blocks_per_band,
+                                dst_row_stride_elems=band_width,
+                                stream_ptr=int(
+                                    torch.cuda.current_stream(device).cuda_stream
+                                ),
+                                use_pdl=False,
+                            )
+                            dst_view.copy_(tmp.to(dst_view.dtype))
+                    if valid_n < (int(stop) - int(start)):
+                        rows_out[valid_n:].zero_()
+
+                return _combine_band
+
+            def _banded_deferred_combine(start: int, stop: int, rows_out: Any) -> None:
+                raise RuntimeError(
+                    "banded deferred combine must run through project_exchange_banded"
+                )
+
+            _banded_deferred_combine._sp_banded_run = _run_band  # type: ignore[attr-defined]
+            _banded_deferred_combine._sp_banded_count = banded_sp_bands  # type: ignore[attr-defined]
+            self.deferred_combine = _banded_deferred_combine
+            return
+
+        # Standard P8 fallback path (when DirectMesh RoCE and Banded SP do not apply)
+        x_bf16 = _resolve_x_bf16()
         direct_out_ok = (
             not self.defer_combine
             and output is not None
@@ -1250,13 +1694,6 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             and (output.data_ptr() % 16) == 0
             and tuple(output.shape) == (m, hidden)
         )
-        # During oversize SP prefill (defer_combine=True, outside CUDA graphs), vLLM's
-        # MoERunner pops and immediately discards `shared_output` when `fold_shared=True`,
-        # and TileLang's `_apply_block32` returns a fresh exclusive BF16 tensor for
-        # `shared_experts`. Accumulating routed outputs directly into `eager_shared`
-        # eliminates both the duplicate `[m, hidden]` BF16 staging buffer (-40 MiB peak
-        # UMA at M=4096, -20 MiB at M=2048) and the `p8_out.copy_(eager_shared)` pass
-        # (-20.4 ms/40L at M=4096, -11.9 ms/40L at M=2048) while remaining bit-exact.
         alias_shared_ok = (
             not direct_out_ok
             and ab_wait_sh_b is None
@@ -1300,16 +1737,6 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             if p8_out is not eager_shared:
                 p8_out.copy_(eager_shared)
             skip_zero_scatter = True
-
-        # Acquire shared 16B-aligned scratch arena (ephemeral if oversize so graph pointers stay valid)
-        if oversize:
-            specs = self._runtime.scratch_specs(device, m, self._launch_config)
-            req_bytes = max(self._max_scratch_nbytes, sum(int(s.nbytes) for s in specs))
-            arena = self._workspace_pool.ensure_arena(device, req_bytes, ephemeral=True)
-        else:
-            arena = self._workspace_pool.ensure_arena(
-                device, self._max_scratch_nbytes, ephemeral=False
-            )
 
         self._runtime(
             x_bf16,

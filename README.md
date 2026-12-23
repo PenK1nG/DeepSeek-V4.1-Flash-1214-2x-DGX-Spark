@@ -3,18 +3,20 @@
 <p align="center">
   <b>English</b> · <a href="README_CN.md">简体中文</a>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.5.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.5.0 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.6.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.6.0 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
-  <img src="https://img.shields.io/badge/Prefill-6%2C703%20tok%2Fs%20(%2B73.8%25)-D9534F?style=for-the-badge" alt="6,703 tok/s Prefill (+73.8%)" />
+  <img src="https://img.shields.io/badge/Prefill-7%2C069%20tok%2Fs%20(%2B83%25)-D9534F?style=for-the-badge" alt="7,069 tok/s Prefill (+83%)" />
+  <img src="https://img.shields.io/badge/Decode%20c%3D10-206.9%20tok%2Fs%20(100%25%20Lossless)-8A2BE2?style=for-the-badge" alt="206.9 tok/s c=10 Decode" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
 </p>
 
 Serve **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (763.2B total: 552B MoE CED + 196.6B Engram + 14.2B DSpark MTP + native ViT/Aligner) across **two NVIDIA DGX Sparks** (GB10 `sm_121a`, 2 × 121.69 GiB usable UMA, dual-rail 200GbE ConnectX-7 RoCEv2 or routed TCP-Ring, `TP=2`) — or scale horizontally across **`N` Spark pairs** with **3-Layer Multi-Pair Cache Reuse** — through an OpenAI-compatible API at **full 512K context** and **multimodal text + image + PyAV video**.
 
-- **`v0.5.0` Engine Rebase (`spark-ds41f-1221` + DirectMesh Zero-SM RoCE + `AB_FFN` + Layer-Boundary Preemption):** Rebased 43-layer RAM-resident `b12x` TrellisMX P8 onto TileLang `v0.1.16` + `sparknet v0.9.4` (`VLLM_DISABLE_PYNCCL=1`), `AB_FFN` overlapped Half-A/Half-B SP prefill, `display_carveout_weights` (`+1.35 GiB/rank` reclaimed UMA), `draft_quantization`, `ced.prefix_extend(128)`, and layer-boundary prefill preemption (`[2..38]`):
-  - **Full-Clock `2450 MHz` Cold Prefill (`+73.8%` vs `v0.4.3`):** **`6,702.6 tok/s`** at `107K` (`27.96s → 15.98s`), **`6,676.8 tok/s`** at `214K` (`56.52s → 32.07s`), and **`396K` Cold NIAH in `61.21s` (`6,476.2 tok/s`)** / Hot APC **`1.061s` (`373.8K tok/s`)** ([`RESULTS-V0.5.0.md`](results/RESULTS-V0.5.0.md)).
-  - **Concurrent Decode & Mixed-Load ITL:** `c=8` **`150.9 → 175.7 tok/s` (`+16.4%`, p99 `-43.4%`)**, `c=10` **`168.1 → 181.2 tok/s` (`+7.8%` default / `185.8` `+10.5%` low-latency `M=4224`)**; under `c=4` decode + `110K` cold prefill, lifts prefill **`+41.2%`** while slashing decode p99 ITL **`-35.4%`** (default `M=8320`) or **`-54.9%`** (low-latency `M=4224`, `406.3 → 183.3 ms`).
-  - **Expanded RAM KV & UMA Headroom:** **`741,566` RAM KV tokens (`1.41×` 524K, `+28%`)** while *increasing* post-bench free UMA from `2.14 / 3.29 GiB` to **`3.63 / 4.87 GiB`** (`4.66 / 5.49 GiB` at `KV=0.80G`), with **`3/3` Multimodal Vision + PyAV MP4 PASS** ([`eval-vision-v0.5.0.json`](results/eval-vision-v0.5.0.json)).
+- **`v0.6.0` Zero-Copy P8 DirectMesh RoCE + Banded SP + Register Prepack + Dynamic Mixed-Prefill (`+83.3%` Prefill / `206.9 tok/s` `c=10` / `7,003 tok/s` @ `396K`, 100% Lossless):** Custom `sm_121a` CUDA kernels fusing `b12x` P8 directly into SparkNet DirectMesh RoCE (`p8_direct_roce.py`, Blackwell PDL, 0-ULP), 10-band overlapped SP reduction (`SPARK_TRELLISMX_BANDED_SP=1`), zero-copy SP-MXFP8 → P8 register prepack (`p8_prepack_input.py`, `-3.20 GB` DRAM / `8192`-tok chunk, `0.415 ms`, **0-ULP bit-exact**), `ADAPTIVE_VERIFICATION_C1_SCALE=1.09375`, dynamic mixed-batch chunking (`SPARK_DYNAMIC_MIXED_PREFILL=1`, `PREFILL_LAYER_SEGMENTS_MIN_TOKENS=2048`), short-context Lightning Indexer bypass, and `CopyFirst` DSpark skip ([`RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md)):
+  - **Broke `7,000+ tok/s` Cold Prefill Across `106K`–`396K`:** **`6,242 tok/s`** at `14K` (`+20.3%` vs `v0.5.0`), **`7,044–7,069 tok/s`** at `106K` (**`14.94 s`**!), **`7,040 tok/s`** at `211K` (**`29.998 s`**, `+83.3%` vs `v0.4.3`), and **`395.7K` Cold NIAH in `56.50 s` (`7,003.1 tok/s`) → Hot RAM APC `0.985 s` (`401.8K tok/s`, `99.96%` hit, `PASS`)**!
+  - **Broke `200+ tok/s` Lossless `c=10` & `+49%` Mixed-Load Decode:** `c=1` **`64.5 tok/s`** (`+12.4%` vs `v0.5.0`, Long-Copy **`260.5–298.9 tok/s`**), `c=4` **`121.4 tok/s`** (`+7.4%`), **`c=10` `196.9–206.9 tok/s`** (`+8.6%..+14.2%` vs `v0.5.0`, `+23.1%` vs `v0.4.3`); under `c=4` decode + `110K` cold prefill, lifts prefill to **`4,750 tok/s`** (`+8.7%`) while boosting concurrent decode **`+49%` (`11.85 → 17.66 tok/s/req`)** and cutting median ITL **`-29.8%` (`198.8 → 139.4 ms`)**!
+  - **Flattened 1-Layer Production Image & 5/5 Live Quality Gates:** Ships as a **1-layer `26.88 GB` NGC 26.07 CUDA 13.3** image (`+1.22 GiB` safer UMA and `+2.6%–8.0%` faster than upstream `cu135-nightly`), holding **`741,566` RAM KV tokens (`1.41×` 524K)** with **`3.57 / 4.58 GiB` live free UMA** post-396K NIAH and **5/5 live gates PASS** (`Long-Copy`, Parallel `Tool/DSML`, `0.327 s` 3-Image Vision, `0.677 s` PyAV `libx264` MP4, `396K` Cold+Hot NIAH, `/v1/spark/status` `on=17, off=0, fallbacks=0`, [`quality-gates-v0.6.0.json`](results/quality-gates-v0.6.0.json)).
+- **`v0.5.0` Engine Rebase (`spark-ds41f-1221` + DirectMesh Zero-SM RoCE + `AB_FFN` + Layer-Boundary Preemption):** Rebased 43-layer RAM-resident `b12x` TrellisMX P8 onto TileLang `v0.1.16` + `sparknet v0.9.4` (`VLLM_DISABLE_PYNCCL=1`), `AB_FFN` overlapped Half-A/Half-B SP prefill, `display_carveout_weights` (`+1.35 GiB/rank` reclaimed UMA), `draft_quantization`, `ced.prefix_extend(128)`, and layer-boundary prefill preemption (`[2..38]`, [`RESULTS-V0.5.0.md`](results/RESULTS-V0.5.0.md)).
 - **Quality (`ZERO` Expert Pruning Default):** Full 40L backbone + 3L MTP **`3.0389 bpw` Uniform `TrellisMX K=3` + 43-Layer Real-Hessian Block-32/16 LDLQ** (`9/9` unseen held-out layer wins: **`-12.2%` backbone / `-27.5%` MTP MSE** vs isotropic; **`+1.14 dB` avg / `+5.67 dB` on `L18..22`** over `1017` EXL3), **100% native FP8/BF16 Attention, Indexer, Shared Experts, Dense, and online MXFP8 `lm_head`** (`SPARK_EXPERT_BUDGET=0` lossless default, optional live zero-reboot `p=0.95/0.90` CUDA-graph kernel).
 - **Zero-Host-Sync Speculative Stack (`v0.4.0–v0.4.2`):** `b12x` P8 Gen-2 48-SM patch (`+8%–25.3%`) + online MXFP8 `lm_head` (`-315 MiB/rank`, `-12.1%` step latency) + `aux_stream` shared-expert overlap + **bit-exact `eager_shared` in-place prefill alias** (`-20.4 ms/40L`, `-40 MiB`) + **lossless device-side `DeadRows` (`ROW_COST=0.08, c1_scale=2.8, tau=0.20`, `60/60` GB10 safety pass, spec acceptance `52.4% → 65.2%`, up to `+24.6%` decode & `182.4 tok/s` at `c=10`, [`RESULTS-V0.4.2-OPT.md`](results/RESULTS-V0.4.2-OPT.md))** + Sparse `CopyDrafter=31` (**`210.7` `c=1` / `395.0 tok/s` `c=10`**) + **Zero-Sync Cross-Session Recall & 4-Level `qhash`** (**`287.85 tok/s` `2.85×` bit-exact JSON**, **`160.91 tok/s` `1.82×` Python**, **`T=0.7` lossless 27-tok bursts**, plus `./start.sh seed-recall` / `POST /v1/recall/seed` & prompt auto-indexing).
 - **512K Context, Instant NVMe KV & Multi-Pair Fleet Scaling:** Zero-dep `io_uring` `O_DIRECT` **64 GiB Persistent NVMe KV Ring** + `POST /v1/kv/prewarm` (**`1.023 s` post-prewarm 500K TTFT = `135.4×` faster than cold**), plus **3-Layer Multi-Pair Cache Reuse** (`./start.sh router` prefix-affinity SSE router + L3 shared/peer `SKVB` KV block fetch + multi-replica `qhash` sync).
@@ -23,27 +25,29 @@ Serve **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (763.2B total: 552B MoE CED + 1
 
 ---
 
-## `v0.5.0` vs `v0.4.3` Full-Clock `2450 MHz` Showcase (`ENABLE_VISION=1`, `c <= 10`, `512K`)
+## `v0.6.0` vs `v0.5.0` vs `v0.4.3` Locked-Clock Showcase (`ENABLE_VISION=1`, `c <= 10`, `512K`)
 
 ```text
-Cold 214K Prefill (2450 MHz) │ v0.4.3 3,841 tok/s (56.5s) ██████████████████████      vs  v0.5.0 6,677 tok/s (32.1s) ████████████████████████████████████████ (+73.8%)
-Mixed c=4 + 110K p99 ITL     │ v0.4.3 406.3 ms █████████████████████████████████████  vs  v0.5.0 M=4224 183.3 ms █████████████████ (-54.9%) │ M=8320 262.5 ms (-35.4%)
-Free-Text Decode c=8 / c=10  │ v0.4.3 150.9 / 168.1 tok/s ███████████████████████████ vs  v0.5.0 175.7 (+16.4%) / 185.8 tok/s (+10.5%) ████████████████████████████████
-396K Cold -> Hot APC NIAH    │ Cold 61.21s (6,476 tok/s) ████████████████████████████ vs  Hot RAM APC 1.06s (373.8K tok/s) ▏ (57.7×, 99.96% hit, PASS)
-500K Cold-Restart Reload     │ Cold 138.56s ████████████████████████████████████████  vs  NVMe Prewarm 1.02s ▏ (135.4×)
-Zero-Sync qhash (T=0)        │ JSON COPY=0 101.1 tok/s ██████████████                 vs  qhash 287.85 tok/s ████████████████████████████████████████ (2.85× bit-exact)
-CopyDrafter=31 Code-Edit     │ c=1 210.7 █████████████████████                        │   c=10 agg 395.0 tok/s ████████████████████████████████████████ (97.6% acc)
+Cold 211K Prefill (Full Clk) │ v0.4.3 3,841 (56.5s) ████████████████████       vs  v0.5.0 6,677 (32.1s) ███████████████████████████████████    vs  v0.6.0 7,040 tok/s (29.99s!) ████████████████████████████████████████ (+83.3%)
+396K Cold -> Hot APC NIAH    │ Cold 56.50s (7,003 tok/s!) ████████████████████ vs  Hot RAM APC 0.985s (401.8K tok/s!) ▏ (57.4×, 99.96% hit, PASS)
+Free-Text Decode c=10 (agg)  │ v0.4.3 168.1 █████████████████████████████      vs  v0.5.0 181.2 ████████████████████████████████               vs  v0.6.0 206.9 tok/s (196.9–206.9) ████████████████████████████████████████ (+23.1%)
+Mixed c=4 Dec + 110K Prefill │ v0.5.0 Dec 11.9/req (p50 198.8ms) █████████████ vs  v0.6.0 Dec 17.7/req (+49%!, p50 139.4ms -30%) + PF 4,750 tok/s ████████████████████████████████████████
+Long-Copy (CopyFirst+CD=31)  │ c=1 260.5–298.9 tok/s █████████████████████████ │   c=10 Code-Edit agg 395.0 tok/s ████████████████████████████████████████ (97.6% acc)
+500K Cold-Restart NVMe KV    │ Cold 138.56s ██████████████████████████████████ vs  NVMe Prewarm 1.02s ▏ (135.4×)
+Zero-Sync qhash (T=0)        │ JSON COPY=0 101.1 tok/s ██████████████          vs  qhash 287.85 tok/s ████████████████████████████████████████ (2.85× bit-exact)
 ```
 
-| Workload (`2450 MHz` Full-Clock, `ENABLE_VISION=1`) | `v0.4.3` (`M=4096, KV=0.80G`) | `v0.5.0` Low-Lat (`M=4224, KV=0.80G`) | **`v0.5.0` Default (`M=8320, KV=1.20G`)** | **Delta (`v0.5.0` vs `v0.4.3`)** |
+| Workload (Locked Full Clock, `ENABLE_VISION=1`) | `v0.4.3` (`M=4096, KV=0.80G`) | `v0.5.0` (`M=8320, KV=1.20G`) | **`v0.6.0` Default (`M=8320, KV=1.20G`)** | **Delta (`v0.6.0` vs `v0.5.0` / `v0.4.3`)** |
 |---|---:|---:|---:|---:|
-| **Cold Prefill `107K` / `214K`** (`cached=0`) | `3,883` (`28.0s`) / `3,841` (`56.5s`) | `6,152` (`18.4s`) / `6,141` (`36.8s`) | **`6,703` (`16.0s`) / `6,677 tok/s` (`32.1s`)** | **`+72.6%` / `+73.8%`** (`1.76×` TTFT) |
-| **Cold `396K` → Hot APC NIAH** | `~3,604` (`~110s`) | — | **`6,476 tok/s` (`61.2s`) → `1.06s` (`374K`)** | **`~1.80×` cold** · `PASS` ([`niah-400k-v0.5.0.json`](results/niah-400k-v0.5.0.json)) |
-| **Free-Text Decode `c=8` / `c=10`** (`out=160`) | `150.9` / `168.1 tok/s` (`p99 243/249ms`) | `174.1` / **`185.8 tok/s`** (`p99 128/141ms`) | **`175.7`** / `181.2 tok/s` (`p99 137/141ms`) | **`+16.4%` / `+7.8%`–`+10.5%`** (`p99 -43%`) |
-| **Mixed `c=4` Dec + Cold `110K` PF** (`PF \| p99`) | `3,094 tok/s` \| `406.3 ms` | `4,322 tok/s` \| **`183.3 ms`** | **`4,370 tok/s`** \| **`262.5 ms`** | **PF `+41.2%` \| p99 `-35.4%`..`-54.9%`** |
-| **GPU RAM KV Tokens & Free UMA (Head/Worker)** | `579.2K` (`1.10×`) · `2.14 / 3.29 GiB` | `571.7K` (`1.09×`) · **`4.66 / 5.49 GiB`** | **`741.6K` (`1.41×`) · `3.63 / 4.87 GiB`** | **`+28%` KV & `+1.5`–`+2.5 GiB` UMA** |
+| **Cold Prefill `14K` / `54K`** (`cached=0`) | `3,619` / `3,873 tok/s` | `5,187` / `6,550 tok/s` | **`6,242` / `6,931–6,939 tok/s`** | **`+20.3%` / `+5.8%`** (`+72.5%` / `+79%`) |
+| **Cold Prefill `106K` / `211K`** (`cached=0`) | `3,883` (`28.0s`) / `3,841` (`56.5s`) | `6,703` (`16.0s`) / `6,677` (`32.1s`) | **`7,044–7,069` (`14.9s`) / `7,040 tok/s` (`30.0s`)** | **`+5.5%` / `+5.4%`** (**`+82%` / `+83.3%`**) |
+| **Cold `396K` → Hot APC NIAH** | `~3,604` (`~110s`) | `6,476` (`61.2s`) → `1.06s` | **`7,003 tok/s` (`56.5s`) → `0.985s` (`401.8K`)** | **`+8.1%` cold · sub-1s hot** · `PASS` ([`quality-gates-v0.6.0.json`](results/quality-gates-v0.6.0.json)) |
+| **Free-Text Decode `c=1` / `c=4`** (`out=160`) | `59.2` / `111.6 agg` | `57.4` / `113.0 agg` | **`59.6–64.5` / `118.6–121.4 agg`** (`p99 87.8ms`) | **`+12.4%` / `+7.4%`** |
+| **Free-Text Decode `c=8` / `c=10`** (`out=160`) | `150.9` / `168.1 agg` (`p99 249ms`) | `175.7` / `181.2 agg` (`p99 141ms`) | **`173.7–178.9` / `196.9–206.9 tok/s`** (`22.2–23.1/req`) | **`+14.2%` `c=10`** (**`+23.1%` vs `v0.4.3`!**) |
+| **Mixed `c=4` Dec + Cold `110K` PF** (`PF \| Dec/req \| p50`) | `3,094` \| — \| `p99 406ms` | `4,370` \| `11.85` \| `198.8 ms` | **`4,628–4,750`** \| **`16.8–17.7/req`** \| **`139.4–140.8 ms`** | **PF `+8.7%` \| Dec `+49%` \| p50 `-30%`** |
+| **RAM KV & Post-396K Free UMA (Head/Worker)** | `579.2K` · `2.14 / 3.29 GiB` | `741.6K` · `3.63 / 4.87 GiB` | **`741.6K` (`1.41×`) · `3.57 / 4.58 GiB`** | **1-Layer Image · `5/5` Gates PASS** |
 
-*(Full apples-to-apples `v0.4.3` vs `v0.5.0` tables & raw JSONs in [`results/RESULTS-V0.5.0.md`](results/RESULTS-V0.5.0.md); copy-pasteable `curl` & CLI recipes for all 6 speed showcase examples live in [`docs/SPEED_SHOWCASE.md`](docs/SPEED_SHOWCASE.md).)*
+*(Full `v0.6.0` Phase 0–2C A/B tables, CUDA 13.5 vs 13.3 comparison & raw JSONs in [`results/RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md); copy-pasteable `curl` & CLI recipes for all 6 speed showcase examples live in [`docs/SPEED_SHOWCASE.md`](docs/SPEED_SHOWCASE.md).)*
 
 ## Speed Showcase & Real-World Examples (`v0.4.0–v0.5.0` Real Silicon)
 
@@ -131,7 +135,10 @@ DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # CPU-only CI valida
 | Setting | Default | Purpose |
 |---|---|---|
 | `PROFILE` | `ram-3.04bpw` | `ram-3.04bpw` (40L Uniform TrellisMX + 3L DSpark, `M=8320, LPTT=8192, KV=1.20G`) \| `ram-3.14bpw` \| `native-4.25bpw` |
-| `ENABLE_DIRECT_MESH` / `SPARK_TRELLISMX_AB_FFN` | `1` / `1` | `v0.5.0`: `sparknet v0.9.4` Zero-SM DirectMesh RoCE (`VLLM_DISABLE_PYNCCL=1`) + `AB_FFN` overlapped SP prefill (`6,703 tok/s`) |
+| `ENABLE_DIRECT_MESH` / `SPARK_TRELLISMX_AB_FFN` | `1` / `1` | `sparknet v0.9.4` Zero-SM DirectMesh RoCE (`VLLM_DISABLE_PYNCCL=1`) + `AB_FFN` overlapped SP prefill |
+| `SPARK_TRELLISMX_DIRECT_ROCE` / `BANDED_SP` / `PREPACK_SP` | `1` / `1` / `1` | **`v0.6.0`:** Zero-copy P8 → DirectMesh PDL (`0`-ULP), 10-band SP overlap, zero-copy SP-MXFP8 register prepack (`7,069 tok/s`) |
+| `SPARK_DYNAMIC_MIXED_PREFILL` / `SHORT_INDEXER_SKIP` / `COPY_FIRST` | `1` / `1` / `1` | **`v0.6.0`:** Dynamic `4096` mixed chunk + `min_tokens=2048` (`+49%` mixed dec), short indexer skip, CopyFirst DSpark skip |
+| `ADAPTIVE_VERIFICATION_ROW_COST` / `C1_SCALE` | `0.08` / `1.09375` | **`v0.6.0`:** GB10 Phase-0 Pareto optimum (`206.9 tok/s` `c=10`, `+12.4%` `c=1`, `0` loss) |
 | `SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS` / `ENABLE_PREFILL_LAYER_SEGMENTS` | `1` / `1` | Reclaims `+1.35 GiB/rank` UMA + 2-layer prefill preemption (`[2..38]`, cuts mixed p99 ITL `-35%`..`-55%`) |
 | `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128` (`64` vis) | `1` = ViT + PyAV video (`3/3 PASS` at full `524K` & `KV=1.20G` with `v0.5.0` carveout); `0` = text-only (`SLRU=128 MiB`) |
 | `KV_NVME_ENABLE` / `KV_NVME_SPEC_NAME` | `1` / `TrellisMXNVMeOffloadingSpec` | Zero-dep `io_uring` `O_DIRECT` persistent NVMe 500K KV ring (auto SWA geometry namespace + `POST /v1/kv/prewarm`) |
@@ -160,7 +167,7 @@ tools/                          ring_download.py, collect_hessians.py, quantize_
 scripts/                        benchmark_1214.py, eval_realworld_scenarios.py, spark_probe.py, step_breakdown.py,
                                 spark_tune.py, prefix_router.py, expert_budget_autoshed.py, ci-validate.sh
 evals/, tests/, results/        Quality/NIAH/DSML gate, offline/GPU test suites, raw JSON/MD proof artifacts
-docker/Dockerfile.v05           Reproducible v0.5.0 spark-ds41f-1221 + DirectMesh + b12x + PyAV + 4 .so container build
+docker/Dockerfile.v06           Reproducible v0.6.0 spark-ds41f-1221 + DirectMesh + P8 DirectRoCE/Prepack + b12x + PyAV container build
 ```
 
 ## License & Credits

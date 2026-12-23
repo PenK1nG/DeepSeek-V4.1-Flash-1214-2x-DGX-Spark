@@ -52,6 +52,9 @@ _STATE: dict[str, bool] = {
     "cross_session_copy_hook": False,
     "expert_budget_hook": False,
     "headless_inline_core_hook": False,
+    "dynamic_mixed_prefill_hook": False,
+    "short_indexer_skip_hook": False,
+    "copy_first_hook": False,
 }
 
 _ROUTED_EXPERT_WEIGHT_RE = re.compile(
@@ -764,6 +767,30 @@ def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
             "Run inside vLLM GPU worker container",
             "SPARK_LM_HEAD_FP8=off",
         ),
+        (
+            "dynamic_mixed_prefill_hook",
+            os.environ.get("SPARK_DYNAMIC_MIXED_PREFILL", "1").strip().lower()
+            not in ("0", "false", "no", "off"),
+            "Scheduler._spark_context_aware_chunk_threshold not found",
+            "Verify spark-ds41f-1221 vLLM scheduler is installed",
+            "SPARK_DYNAMIC_MIXED_PREFILL=0",
+        ),
+        (
+            "short_indexer_skip_hook",
+            os.environ.get("SPARK_SHORT_INDEXER_SKIP", "1").strip().lower()
+            not in ("0", "false", "no", "off"),
+            "DeepseekV4Attention._run_indexer not found",
+            "Verify spark_ds41 attention module is installed",
+            "SPARK_SHORT_INDEXER_SKIP=0",
+        ),
+        (
+            "copy_first_hook",
+            os.environ.get("SPARK_COPY_FIRST", "1").strip().lower()
+            not in ("0", "false", "no", "off"),
+            "DSparkSpeculator.propose not found",
+            "Verify spark_ds41 DSparkSpeculator is installed",
+            "SPARK_COPY_FIRST=0",
+        ),
     ]
     for name, cfg_enabled, off_reason, off_fix, idle_reason in specs:
         ok = bool(results.get(name, False))
@@ -784,14 +811,17 @@ def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
 
 def register_1214_stack() -> dict[str, bool]:
     """Entry point registered under ``vllm.general_plugins`` (and safe via sitecustomize)."""
+    from .copy_first_hook import install_copy_first_hook
     from .cross_session_copy_hook import install_cross_session_copy_hook
     from .dspark_chained_hook import install_dspark_chained_hook
+    from .dynamic_mixed_prefill_hook import install_dynamic_mixed_prefill_hook
     from .engram_prefetch_hook import install_engram_early_prefetch_hook
     from .expert_budget_hook import install_expert_budget_hook
     from .headless_inline_core_hook import install_headless_inline_core_hook
     from .kv_prewarm_hook import install_kv_prewarm_router_hook
     from .lm_head_fp8_hook import install_lm_head_fp8_hook
     from .nvme_kv_connector import install_nvme_kv_connector_hook
+    from .short_indexer_skip_hook import install_short_indexer_skip_hook
     from .sink_request_error_hook import install_sink_request_error_hook
     from .sparse_cudagraph_hook import install_sparse_cudagraph_hook
 
@@ -818,6 +848,9 @@ def register_1214_stack() -> dict[str, bool]:
         "cross_session_copy_hook": install_cross_session_copy_hook(),
         "expert_budget_hook": install_expert_budget_hook(),
         "headless_inline_core_hook": install_headless_inline_core_hook(),
+        "dynamic_mixed_prefill_hook": install_dynamic_mixed_prefill_hook(),
+        "short_indexer_skip_hook": install_short_indexer_skip_hook(),
+        "copy_first_hook": install_copy_first_hook(),
     }
     for key in (
         "sink_request_error_hook",
@@ -830,6 +863,9 @@ def register_1214_stack() -> dict[str, bool]:
         "cross_session_copy_hook",
         "expert_budget_hook",
         "headless_inline_core_hook",
+        "dynamic_mixed_prefill_hook",
+        "short_indexer_skip_hook",
+        "copy_first_hook",
     ):
         _STATE[key] = results[key]
     _record_stack_attach_ledger(results)
