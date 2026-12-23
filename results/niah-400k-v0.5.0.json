@@ -1,0 +1,21 @@
+{
+  "cold": {
+    "prompt_tokens": 396433,
+    "cached_tokens": 0,
+    "ttft_s": 61.213,
+    "prefill_tps": 6476.2,
+    "total_s": 62.137,
+    "content": "SPARK-V050-74921",
+    "reasoning": "We need answer exact passkey. Need locate CRITICAL_RECORD in long context. It says \"The secret launch verification passk"
+  },
+  "hot": {
+    "prompt_tokens": 396437,
+    "cached_tokens": 396288,
+    "ttft_s": 1.061,
+    "prefill_tps": 373751.7,
+    "total_s": 1.491,
+    "content": "SPARK-V050-74921",
+    "reasoning": "We need answer only passkey. Need locate critical record: SPARK-V050-74921. Confirm once more maybe just passkey."
+  },
+  "passkey": "SPARK-V050-74921"
+}

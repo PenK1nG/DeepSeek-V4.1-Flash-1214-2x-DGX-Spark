@@ -310,6 +310,22 @@ def install_quant_config_hook(quant_config_cls: Any | None = None) -> bool:
         )
 
     quant_config_cls._ds41_1214_trellismx_quant_patched = True
+    try:
+        from .hybrid_moe import install_ab_ffn_control_hook
+
+        install_ab_ffn_control_hook()
+    except Exception:
+        logger.debug("Optional AB_FFN env gate hook skipped", exc_info=True)
+    try:
+        from .cuda133_compat_hook import (
+            install_cuda133_cp_async_compat_hook,
+            install_direct_mesh_startup_sync_hook,
+        )
+
+        install_cuda133_cp_async_compat_hook()
+        install_direct_mesh_startup_sync_hook()
+    except Exception:
+        logger.debug("Optional CUDA 13.3 / DirectMesh startup hook skipped", exc_info=True)
     _STATE["quant_hook"] = True
     return True
 
@@ -879,6 +895,17 @@ class _LazyVllmArgUtilsFinder:
 def install_lazy_cli_import_hook() -> bool:
     """Install a zero-cost lazy import watcher for ``EngineArgs``, serve CLI, & API routers."""
     import sys
+
+    try:
+        from .cuda133_compat_hook import (
+            install_cuda133_cp_async_compat_hook,
+            install_direct_mesh_startup_sync_hook,
+        )
+
+        install_cuda133_cp_async_compat_hook()
+        install_direct_mesh_startup_sync_hook()
+    except Exception:
+        logger.debug("Optional CUDA 13.3 / DirectMesh startup hook skipped", exc_info=True)
 
     if "vllm.engine.arg_utils" in sys.modules:
         install_cli_arg_hook()

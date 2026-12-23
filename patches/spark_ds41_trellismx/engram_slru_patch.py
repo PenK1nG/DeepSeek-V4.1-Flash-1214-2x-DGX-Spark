@@ -241,47 +241,71 @@ _PLAN_USE_INSERT = """    bool use_slru = reader->slru_cache != NULL && (count <
     bool fill_cache = use_slru || use_cache;
 """
 
+_PLAN_USE_ANCHOR_1221 = """    size_t count_limit = ids_compact ? reader->max_owned_lookups : reader->max_lookups;
+    bool use_cache = reader->cache_sets > 0 && (count <= count_limit || dst_is_cached);
+    bool check_cache = use_cache && reader->cache_populated > 0;
+    bool fill_cache = use_cache;
+"""
+_PLAN_USE_INSERT_1221 = """    size_t count_limit = ids_compact ? reader->max_owned_lookups : reader->max_lookups;
+    bool use_slru = reader->slru_cache != NULL && (count <= count_limit || dst_is_cached);
+    bool use_cache = !use_slru && reader->cache_sets > 0 && (count <= count_limit || dst_is_cached);
+    bool check_cache = use_cache && reader->cache_populated > 0;
+    bool fill_cache = use_slru || use_cache;
+"""
+
 _PLAN_LOOKUP_ANCHOR = """        uint32_t frag_miss = PLE_NO_MISS;
         if (use_cache) {
 """
-_PLAN_LOOKUP_INSERT = """        uint32_t frag_miss = PLE_NO_MISS;
-        if (use_slru) {
+_PLAN_LOOKUP_INSERT_TEMPLATE = """        uint32_t frag_miss = PLE_NO_MISS;
+        if (use_slru) {{
             uint32_t slru_misses = 0u;
-            uint8_t *w_dst = dst_weights ? (uint8_t *)(dst_weights + i * 256u) : NULL;
-            uint8_t *s_dst = dst_scales ? (uint8_t *)(dst_scales + i * 8u) : NULL;
+            uint8_t *w_dst = dst_weights ? (uint8_t *)(dst_weights + {idx_expr} * 256u) : NULL;
+            uint8_t *s_dst = dst_scales ? (uint8_t *)(dst_scales + {idx_expr} * 8u) : NULL;
             if (reader->slru_lookup(
                     reader->slru_cache, 0u, 1u, &id, w_dst, s_dst,
-                    NULL, NULL, &slru_misses) == 0 && slru_misses == 0u) {
+                    NULL, NULL, &slru_misses) == 0 && slru_misses == 0u) {{
                 reader->cache_hits++;
                 continue;
-            }
+            }}
             reader->cache_misses++;
-            if (fill_cache && reader->miss_count < reader->miss_cap) {
+            if (fill_cache && reader->miss_count < reader->miss_cap) {{
                 size_t dedup_slot = ple_cache_set_index(id, PLE_STEP_DEDUP_SLOTS - 1u);
-                if (step_seen_id[dedup_slot] != id) {
+                if (step_seen_id[dedup_slot] != id) {{
                     step_seen_id[dedup_slot] = id;
                     size_t m = reader->miss_count++;
-                    reader->miss_lookups[m] = (uint32_t)i;
+                    reader->miss_lookups[m] = (uint32_t){idx_expr};
                     reader->miss_ids[m] = id;
                     if (!dst_is_cached) frag_miss = (uint32_t)m;
-                }
-            }
-        } else if (use_cache) {
+                }}
+            }}
+        }} else if (use_cache) {{
 """
+_PLAN_LOOKUP_INSERT = _PLAN_LOOKUP_INSERT_TEMPLATE.format(idx_expr="i")
+_PLAN_LOOKUP_INSERT_1221 = _PLAN_LOOKUP_INSERT_TEMPLATE.format(idx_expr="slot")
 
 
 def patch_row_plan_source(src: str) -> str:
-    """Return patched ``_row_plan.h`` source wiring ``libengram_lru_cache.so``."""
+    """Return patched ``_row_plan.h`` source wiring ``libengram_lru_cache.so``.
+
+    Supports both spark-ds41f-1209 (flat lookup index ``i`` and ``max_lookups``)
+    and spark-ds41f-1221+ (column-owned compact index ``slot`` and ``count_limit``).
+    """
     if PATCH_MARKER in src:
         return src
+    is_1221_compact = _PLAN_USE_ANCHOR_1221 in src
+    plan_use_anchor = _PLAN_USE_ANCHOR_1221 if is_1221_compact else _PLAN_USE_ANCHOR
+    plan_use_insert = _PLAN_USE_INSERT_1221 if is_1221_compact else _PLAN_USE_INSERT
+    plan_lookup_insert = (
+        _PLAN_LOOKUP_INSERT_1221 if is_1221_compact else _PLAN_LOOKUP_INSERT
+    )
     replacements = [
         ("header include", _HEADER_ANCHOR, _HEADER_INSERT),
         ("ple_plan_t struct", _STRUCT_ANCHOR, _STRUCT_INSERT),
         ("ple_plan_release", _RELEASE_ANCHOR, _RELEASE_INSERT),
         ("ple_plan_init", _INIT_ANCHOR, _INIT_INSERT),
         ("ple_cache_commit", _COMMIT_ANCHOR, _COMMIT_INSERT),
-        ("ple_plan flags", _PLAN_USE_ANCHOR, _PLAN_USE_INSERT),
-        ("ple_plan lookup", _PLAN_LOOKUP_ANCHOR, _PLAN_LOOKUP_INSERT),
+        ("ple_plan flags", plan_use_anchor, plan_use_insert),
+        ("ple_plan lookup", _PLAN_LOOKUP_ANCHOR, plan_lookup_insert),
     ]
     out = src
     for label, anchor, replacement in replacements:

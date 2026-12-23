@@ -1,0 +1,139 @@
+{
+  "label": "v0.5.0_final",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "timestamp": 1798016487,
+  "prefill": [
+    {
+      "prompt_tokens": 13416,
+      "completion_tokens": 24,
+      "ttft_s": 2.5863,
+      "total_s": 2.8604,
+      "prefill_tps": 5187.4,
+      "decode_tps": 83.89,
+      "itl_p50_ms": 42.26,
+      "itl_p95_ms": 53.65,
+      "itl_p99_ms": 53.65,
+      "itl_max_ms": 53.65,
+      "preview": "We need answer exactly one sentence: confirm nonce prefix and state 17*23. Need identify nonce prefix?",
+      "target_len": 4096
+    },
+    {
+      "prompt_tokens": 53560,
+      "completion_tokens": 24,
+      "ttft_s": 8.1777,
+      "total_s": 8.4149,
+      "prefill_tps": 6549.5,
+      "decode_tps": 96.98,
+      "itl_p50_ms": 46.28,
+      "itl_p95_ms": 54.1,
+      "itl_p99_ms": 54.1,
+      "itl_max_ms": 54.1,
+      "preview": "We need answer exactly one sentence: confirm nonce prefix and state 17*23. Need identify nonce prefix?",
+      "target_len": 16384
+    },
+    {
+      "prompt_tokens": 107079,
+      "completion_tokens": 24,
+      "ttft_s": 15.9757,
+      "total_s": 16.2108,
+      "prefill_tps": 6702.6,
+      "decode_tps": 97.82,
+      "itl_p50_ms": 47.66,
+      "itl_p95_ms": 53.73,
+      "itl_p99_ms": 53.73,
+      "itl_max_ms": 53.73,
+      "preview": "We need answer exactly one sentence: confirm nonce prefix and state 17*23. Need identify nonce prefix likely",
+      "target_len": 32768
+    },
+    {
+      "prompt_tokens": 214143,
+      "completion_tokens": 24,
+      "ttft_s": 32.0728,
+      "total_s": 32.3143,
+      "prefill_tps": 6676.8,
+      "decode_tps": 95.24,
+      "itl_p50_ms": 47.77,
+      "itl_p95_ms": 54.48,
+      "itl_p99_ms": 54.48,
+      "itl_max_ms": 54.48,
+      "preview": "We need answer exactly one sentence: confirm nonce prefix and state 17*23. Need identify nonce prefix?",
+      "target_len": 65536
+    }
+  ],
+  "decode": [
+    {
+      "concurrency": 1,
+      "wall_s": 3.136,
+      "total_completion_tokens": 160,
+      "agg_tok_s": 51.02,
+      "per_req_mean_tok_s": 57.39,
+      "ttft_mean_s": 0.3641,
+      "itl_p50_ms": 41.07,
+      "itl_p95_ms": 47.97,
+      "itl_p99_ms": 55.35,
+      "itl_max_ms": 55.35
+    },
+    {
+      "concurrency": 4,
+      "wall_s": 5.662,
+      "total_completion_tokens": 640,
+      "agg_tok_s": 113.03,
+      "per_req_mean_tok_s": 31.48,
+      "ttft_mean_s": 0.3903,
+      "itl_p50_ms": 66.81,
+      "itl_p95_ms": 78.83,
+      "itl_p99_ms": 91.07,
+      "itl_max_ms": 91.41
+    },
+    {
+      "concurrency": 8,
+      "wall_s": 7.287,
+      "total_completion_tokens": 1280,
+      "agg_tok_s": 175.65,
+      "per_req_mean_tok_s": 24.86,
+      "ttft_mean_s": 0.4444,
+      "itl_p50_ms": 93.86,
+      "itl_p95_ms": 112.17,
+      "itl_p99_ms": 137.37,
+      "itl_max_ms": 137.72
+    },
+    {
+      "concurrency": 10,
+      "wall_s": 8.828,
+      "total_completion_tokens": 1600,
+      "agg_tok_s": 181.24,
+      "per_req_mean_tok_s": 21.03,
+      "ttft_mean_s": 0.4989,
+      "itl_p50_ms": 107.26,
+      "itl_p95_ms": 130.2,
+      "itl_p99_ms": 141.14,
+      "itl_max_ms": 231.4
+    }
+  ],
+  "mixed": [
+    {
+      "prefill_target_len": 16384,
+      "prefill_prompt_tokens": 55038,
+      "prefill_ttft_s": 15.8275,
+      "prefill_tps": 3477.4,
+      "decode_c": 4,
+      "decode_per_req_mean_tok_s": 13.19,
+      "decode_itl_p50_ms": 194.48,
+      "decode_itl_p95_ms": 251.04,
+      "decode_itl_p99_ms": 267.19,
+      "decode_itl_max_ms": 408.16
+    },
+    {
+      "prefill_target_len": 32768,
+      "prefill_prompt_tokens": 110031,
+      "prefill_ttft_s": 25.1813,
+      "prefill_tps": 4369.5,
+      "decode_c": 4,
+      "decode_per_req_mean_tok_s": 11.85,
+      "decode_itl_p50_ms": 198.84,
+      "decode_itl_p95_ms": 250.76,
+      "decode_itl_p99_ms": 262.46,
+      "decode_itl_max_ms": 262.51
+    }
+  ]
+}

@@ -41,7 +41,7 @@ import urllib.request
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
-STACK_VERSION = "v0.4.3"
+STACK_VERSION = "v0.5.0"
 DEFAULT_ATTACH_DIR = "/tmp/spark-ds41-attach"
 VALID_STATUSES = frozenset({"on", "idle", "off"})
 VALID_ROLES = frozenset({"engine_core", "worker", "apiserver", "unknown"})

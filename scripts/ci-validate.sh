@@ -89,7 +89,11 @@ for required_flag in \
   "SPARKNET_ROCE_HCA=rocep1s0f0,roceP2p1s0f0" \
   'SPARKNET_ROCE_SUBNETS={"rocep1s0f1":"10.10.23.0/24","roceP2p1s0f1":"10.10.24.0/24"}' \
   'SPARKNET_ROCE_SUBNETS={"rocep1s0f0":"10.10.23.0/24","roceP2p1s0f0":"10.10.24.0/24"}' \
-  "SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES=2097152" \
+  "SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES=4194304" \
+  "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES=16777216" \
+  "SPARKNET_ROCE_DIRECT_MESH_MB=320" \
+  "SPARKNET_ROCE_TIMEOUT_MS=300000" \
+  "VLLM_DISABLE_PYNCCL=1" \
   "SPARKNET_ROCE_PROXY_CPU=big" \
   "VLLM_L2_PREFETCH_KERNELS=tilelang" \
   "SPARK_DS41F_DSPARK_MAIN_PROJ_TP=1" \
@@ -103,6 +107,10 @@ for required_flag in \
   "VLLM_DS41_EXPERT_SLOTS=0" \
   "VLLM_USE_BREAKABLE_CUDAGRAPH=0" \
   "VLLM_DS41_PACKED_BF16_LM_HEAD=0" \
+  "SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS=1" \
+  "SPARK_WORKSPACE_FLOOR_MIB=64" \
+  "SPARK_ENGRAM_EARLY_PREFETCH=0" \
+  "SPARK_TRELLISMX_AB_FFN=1" \
   "SPARK_DS41F_ENGRAM_PACKED_DIR=" \
   "VLLM_CUDA_PREALLOC_POOL_MIB=0" \
   "MAX_CUDAGRAPH_CAPTURE_SIZE=60" \
@@ -110,13 +118,21 @@ for required_flag in \
   "--language-model-only" \
   "--max-model-len 524288" \
   "--max-num-seqs 10" \
-  "--max-num-batched-tokens 4096" \
-  "--kv-cache-memory-bytes 966367641" \
+  "--max-num-batched-tokens 8320" \
+  "--long-prefill-token-threshold 8192" \
+  "--kv-cache-memory-bytes 1288490188" \
+  "--additional-config" \
+  '"display_carveout_weights":true' \
+  '"draft_quantization":true' \
+  '"prefix_extend":true' \
+  '"prefill_layer_segments":{' \
+  '"bos_cos_threshold":0.7' \
   "--kv-transfer-config" \
-  '"spec_name":"SparkNVMeOffloadingSpec"' \
+  '"spec_name":"TrellisMXNVMeOffloadingSpec"' \
   '"blocks_per_chunk":1' \
   '"queue_depth":16' \
   ":/var/cache/deepseek-kv" \
+  ":/cache/spark-ds41f" \
   "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin" \
   "--prefill-yield short" \
   "--prefill-yield-limit-s 10" \
@@ -167,6 +183,7 @@ for required_flag in \
   "TILELANG_CACHE_DIR=/cache/jit/tilelang" \
   "CUDA_CACHE_PATH=/cache/jit/cuda" \
   "VLLM_CACHE_DIR=/cache/jit/vllm" \
+  "VLLM_CACHE_ROOT=/cache/jit/vllm" \
   "XDG_CACHE_HOME=/cache/jit/xdg" \
   ":/cache/jit" \
   "ENABLE_1214_ENCODING_PATCH=1" \
@@ -375,6 +392,8 @@ for forbidden_tcp in \
   "SPARKNET_ROCE_SUBNETS=" \
   "SPARKNET_ROCE_TOPOLOGY=" \
   "SPARKNET_ROCE_TIMEOUT_MS=" \
+  "SPARKNET_ROCE_DIRECT_MESH_MB=" \
+  "VLLM_DISABLE_PYNCCL=1" \
   "NCCL_NET=IB" \
   "10.10.24.2" \
   "10.10.24.3"
@@ -494,6 +513,11 @@ check_rejected "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU > 1.0" SPARK_DS41F_DSPARK_DEAD_
 check_rejected "invalid DOCKER_IPC_MODE=bogus" DOCKER_IPC_MODE=bogus
 check_rejected "invalid DOCKER_SHM_SIZE=bad" DOCKER_SHM_SIZE=bad
 check_rejected "MEMGUARD_SUSTAINED_POLLS=0" MEMGUARD_SUSTAINED_POLLS=0
+check_rejected "aligned prefill_layer_segments with LPTT >= MAX_NUM_BATCHED_TOKENS" MAX_NUM_BATCHED_TOKENS=4096 LONG_PREFILL_TOKEN_THRESHOLD=4096
+check_rejected "aligned prefill_layer_segments insufficient decode headroom" MAX_NUM_BATCHED_TOKENS=8200 LONG_PREFILL_TOKEN_THRESHOLD=8192
+check_rejected "invalid KV_NVME_SPEC_NAME=bogus" KV_NVME_SPEC_NAME=bogus
+check_rejected "SPARK_WORKSPACE_FLOOR_MIB out of range" SPARK_WORKSPACE_FLOOR_MIB=9999
+check_rejected "SPARKNET_ROCE_DIRECT_MESH_MB out of range" SPARKNET_ROCE_DIRECT_MESH_MB=32
 
 echo "== 5. Static config & regression guards =="
 env_non_comment="$(grep -vE '^[[:space:]]*#' .env.example || true)"
@@ -518,7 +542,7 @@ done
 
 # Open-source hygiene guard: scan the ENTIRE repo (excluding .git, __pycache__, and this guard script)
 if grep -rnIiE --exclude-dir=.git --exclude-dir=__pycache__ --exclude=ci-validate.sh \
-  'volta|sparkforge|yee[_-]|[_-]yee|(^|[^a-z])yee([^a-z]|$)|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|192\.168\.|10\.10\.1\.|10\.10\.23\.127|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
+  'volta|sparkforge|yee[_-]|[_-]yee|(^|[^a-z])yee([^a-z]|$)|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|weilan|welion|jiuhuan|卫蓝|九环|jh234|jh50|192\.168\.|10\.10\.1\.|10\.10\.23\.127|172\.19\.1\.|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
   . >/dev/null 2>&1; then
   bad "open-source hygiene guard found private host/user/IP/brand leak in repo"
 else
@@ -627,6 +651,14 @@ if [[ -f tests/test_v043_fixes.py ]]; then
     ok "tests/test_v043_fixes.py"
   else
     bad "tests/test_v043_fixes.py failed"
+  fi
+fi
+
+if [[ -f tests/test_v050_adapter.py ]]; then
+  if python3 -m unittest discover -s tests -p "test_v050_adapter.py" -v; then
+    ok "tests/test_v050_adapter.py"
+  else
+    bad "tests/test_v050_adapter.py failed"
   fi
 fi
 

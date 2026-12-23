@@ -636,7 +636,10 @@ def _process_image_blocks(
         btype = block.get("type")
         if _is_image_block(block):
             new_blocks.append({"type": "text", "text": _special(image_placeholder)})
-            images.append(_extract_image(block))
+            extracted = _extract_image(block)
+            if "_ds1214_img_idx" in block:
+                extracted["_ds1214_img_idx"] = int(block["_ds1214_img_idx"])
+            images.append(extracted)
         elif btype == "tool_result":
             tc = block.get("content")
             if isinstance(tc, str) and image_placeholder in tc:
@@ -1192,6 +1195,33 @@ def _normalize_vllm_messages(messages: list[Mapping[str, Any]]) -> list[dict[str
     return normalized
 
 
+def _tag_input_image_indices(messages: list[dict[str, Any]]) -> None:
+    """Attach 0-based input-order indices to every image block in ``messages``."""
+    next_idx = 0
+
+    def _tag_blocks(blocks: list[Any]) -> None:
+        nonlocal next_idx
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            if _is_image_block(blk):
+                blk["_ds1214_img_idx"] = next_idx
+                next_idx += 1
+            elif blk.get("type") == "tool_result" and isinstance(
+                blk.get("content"), list
+            ):
+                _tag_blocks(blk["content"])
+
+    for msg in messages:
+        cb = msg.get("content_blocks")
+        if isinstance(cb, list):
+            _tag_blocks(cb)
+        else:
+            content = msg.get("content")
+            if isinstance(content, list):
+                _tag_blocks(content)
+
+
 def apply_1214_chat_template(
     tokenizer: Any,
     messages: list[Mapping[str, Any]],
@@ -1208,9 +1238,12 @@ def apply_1214_chat_template(
     continue_final_message: bool = False,
     truncation: bool = False,
     max_length: int | None = None,
+    image_order: list[int] | None = None,
 ) -> _Prompt | list[int]:
     """Drop-in replacement for vLLM's `DeepseekV41Tokenizer.apply_chat_template`."""
     conversation = _normalize_vllm_messages(messages)
+    if image_order is not None:
+        _tag_input_image_indices(conversation)
 
     if tools or response_format is not None:
         system = (
@@ -1279,14 +1312,25 @@ def apply_1214_chat_template(
     if continue_final_message and final is not None and final.get("role") == "assistant":
         final["wo_eos"] = True
 
-    prompt = encode_messages(
+    encoded = encode_messages(
         conversation,
         thinking_mode=thinking_mode,
         drop_thinking=drop_thinking,
         reasoning_effort=effort,
-        return_multi_modal_data=False,
+        return_multi_modal_data=(image_order is not None),
         allow_api_aliases=True,
     )
+    if image_order is not None:
+        assert isinstance(encoded, tuple)
+        prompt, mm_out = encoded
+        image_order.clear()
+        image_order.extend(
+            int(img["_ds1214_img_idx"])
+            for img in mm_out.get("images", ())
+            if isinstance(img, Mapping) and "_ds1214_img_idx" in img
+        )
+    else:
+        prompt = encoded
     assert isinstance(prompt, _Prompt)
     prompt = _apply_generation_controls_prompt(
         prompt,
@@ -1356,6 +1400,7 @@ def install_vllm_1214_encoding_patch() -> bool:
                     ),
                     truncation=bool(kwargs.get("truncation", False)),
                     max_length=kwargs.get("max_length"),
+                    image_order=kwargs.get("image_order"),
                 )
 
         _DS1214Tokenizer.__name__ = f"DS1214{base_cls.__name__}"

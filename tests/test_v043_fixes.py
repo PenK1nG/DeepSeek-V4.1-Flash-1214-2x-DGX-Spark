@@ -172,7 +172,7 @@ class TestSinkRequestErrorHook(unittest.TestCase):
             self.assertTrue(ok)
             try:
                 payload = attach_ledger.build_spark_status_payload(attach_dir=attach_dir)
-                self.assertEqual(payload["version"], "v0.4.3")
+                self.assertEqual(payload["version"], attach_ledger.STACK_VERSION)
                 self.assertIn("by_role", payload)
                 self.assertIn("engine_core", payload["by_role"])
                 self.assertEqual(

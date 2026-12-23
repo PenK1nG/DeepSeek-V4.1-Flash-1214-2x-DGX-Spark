@@ -877,6 +877,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
     folds_deferred_shared_output: bool = True
     defer_combine: bool = False
     deferred_combine: Callable[[int, int, Any], None] | None = None
+    _direct_roce_handle: Any = None
+    _direct_roce_fired: bool = False
     _is_zero_shard: bool = False
     _slot_cache: Any = None
     _next_lookahead: Any = None
@@ -1141,11 +1143,18 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             return
 
         # Ensure P8 input contract: contiguous 16-byte-aligned BF16 [m, hidden].
-        # During SP prefill (T >= 205), spark_ds41 hands over an uninitialized
-        # MXFP8Rows.rows placeholder alongside the gathered (values, scales) MXFP8
-        # cast; lazily acquire our workspace buffer ONLY when SP MXFP8 is active
-        # (zero wasted 40 MiB/layer alloc on non-SP prefill) and dequantize in a
-        # single pass via sm_121a ds41_mxfp8_dequant_bf16.
+        # During SP prefill, spark_ds41 hands over an uninitialized MXFP8Rows.rows
+        # placeholder alongside the gathered (values, scales) MXFP8 cast. Check the
+        # live sp_prefill.current() context (supports dynamic 1221 RoCE capacities
+        # where SP starts at 409+ rows) as well as m >= 205 fallback.
+        sp_active = m >= 205
+        if not sp_active:
+            try:
+                from spark_ds41.model import sp_prefill as _sp_mod
+
+                sp_active = _sp_mod.current() is not None
+            except Exception:
+                sp_active = False
         sp_bf16 = (
             _maybe_resolve_sp_prefill_mxfp8(
                 hidden_states,
@@ -1155,7 +1164,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                     device, m, hidden, ephemeral=oversize
                 )[:m],
             )
-            if m >= 205
+            if sp_active
             else None
         )
         x_bf16 = sp_bf16 if sp_bf16 is not None else hidden_states
@@ -1214,6 +1223,24 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                         weights_f32 = buf_w
                     eb_ctrl.apply_in_place(ids_i32, weights_f32, num_experts=eff_experts)
 
+        # Detect spark-ds41f-1221 AB_FFN overlapped Half-A / Half-B SP prefill.
+        # Under AB_FFN, shared_experts(Half B) is still running asynchronously on
+        # the side stream into eager_shared[Ma:M] until wait_sh_b() completes!
+        # Keep p8_out disjoint from eager_shared so b12x P8 overlaps Half-B shared
+        # expert cleanly, then wait_sh_b() and fold eager_shared after _runtime().
+        ab_wait_sh_b: Any = None
+        if eager_shared is not None and self.defer_combine:
+            try:
+                from spark_ds41.model import kernels as _ds41_k
+
+                _ab_fn = getattr(_ds41_k, "current_ab_ffn_state", None)
+                if callable(_ab_fn):
+                    _ab_q, _ab_wait = _ab_fn()
+                    if _ab_wait is not None:
+                        ab_wait_sh_b = _ab_wait
+            except Exception:
+                ab_wait_sh_b = None
+
         # Select target BF16 output tensor (direct into `output` when compatible, else pooled staging)
         direct_out_ok = (
             not self.defer_combine
@@ -1232,6 +1259,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         # (-20.4 ms/40L at M=4096, -11.9 ms/40L at M=2048) while remaining bit-exact.
         alias_shared_ok = (
             not direct_out_ok
+            and ab_wait_sh_b is None
             and self.defer_combine
             and oversize
             and eager_shared is not None
@@ -1268,7 +1296,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             )[:m]
 
         skip_zero_scatter = False
-        if eager_shared is not None:
+        if eager_shared is not None and ab_wait_sh_b is None:
             if p8_out is not eager_shared:
                 p8_out.copy_(eager_shared)
             skip_zero_scatter = True
@@ -1292,6 +1320,17 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             config=self._launch_config,
             skip_zero_scatter=skip_zero_scatter,
         )
+
+        # Synchronize AB_FFN Half-B shared_experts AFTER b12x P8 finishes and fold
+        if ab_wait_sh_b is not None:
+            ab_wait_sh_b()
+            if eager_shared is not None:
+                sh_add = (
+                    eager_shared.to(p8_out.dtype)
+                    if eager_shared.dtype != p8_out.dtype
+                    else eager_shared
+                )
+                p8_out.add_(sh_add)
 
         # Wait on aux_stream shared_experts AFTER P8NativeTPMoE completes and fold in-place
         if deferred_shared_fn is not None:
@@ -1621,3 +1660,36 @@ class _OfflineTrellisMXMoEMethod:
         self.world_size = world_size
         self.hybrid_config = hybrid_config
         self.uses_meta_device = True
+
+
+def install_ab_ffn_control_hook(kernels_mod: Any | None = None) -> bool:
+    """Wrap ``spark_ds41.model.kernels.can_ab_ffn_sp`` with an opt-out env gate.
+
+    In ``spark-ds41f-1221``, ``can_ab_ffn_sp`` automatically enables overlapped
+    Half-A / Half-B FFN + Zero-SM DirectMesh AllGather during SP prefill.
+    Wrapping it to honor ``SPARK_TRELLISMX_AB_FFN`` (default ``1``; set ``0`` to
+    disable) provides a zero-overhead A/B benchmarking lever and production
+    kill-switch without modifying upstream ``spark_ds41``.
+    """
+    if kernels_mod is None:
+        try:
+            from spark_ds41.model import kernels as _kernels_mod
+        except ImportError:
+            return False
+        kernels_mod = _kernels_mod
+
+    orig_can_ab = getattr(kernels_mod, "can_ab_ffn_sp", None)
+    if not callable(orig_can_ab):
+        return False
+    if getattr(orig_can_ab, "_ds41_1214_ab_ffn_gate_patched", False):
+        return True
+
+    def _gated_can_ab_ffn_sp(*args: Any, **kwargs: Any) -> bool:
+        raw = os.environ.get("SPARK_TRELLISMX_AB_FFN", "1").strip().lower()
+        if raw in ("0", "false", "no", "off"):
+            return False
+        return bool(orig_can_ab(*args, **kwargs))
+
+    _gated_can_ab_ffn_sp._ds41_1214_ab_ffn_gate_patched = True  # type: ignore[attr-defined]
+    kernels_mod.can_ab_ffn_sp = _gated_can_ab_ffn_sp
+    return True

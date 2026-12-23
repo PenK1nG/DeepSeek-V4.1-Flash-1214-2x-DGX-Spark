@@ -96,6 +96,7 @@ HOOK_SPECS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], str], ...] =
         "patches/spark_ds41_trellismx/nvme_kv_connector.py",
         (
             "SparkNVMeOffloadingSpec",
+            "TrellisMXNVMeOffloadingSpec",
             "SparkNVMeOffloadingWorker",
             "install_nvme_kv_connector_hook",
         ),
@@ -180,6 +181,27 @@ HOOK_SPECS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], str], ...] =
         ),
         (),
         "Add patches/spark_ds41_trellismx/headless_inline_core_hook.py (reclaims ~946 MiB idle PID 1 PSS on headless rank 0).",
+    ),
+    (
+        "sink_request_error_hook",
+        "patches/spark_ds41_trellismx/sink_request_error_hook.py",
+        (
+            "install_sink_request_error_hook",
+            "coerce_sink_quarantine_errors",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/sink_request_error_hook.py (prevents EngineCore ZMQ Msgpack crash on sink quarantine).",
+    ),
+    (
+        "cuda133_compat_hook",
+        "patches/spark_ds41_trellismx/cuda133_compat_hook.py",
+        (
+            "install_cuda133_cp_async_compat_hook",
+            "install_direct_mesh_startup_sync_hook",
+            "patch_workspace_floor",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/cuda133_compat_hook.py (v0.5.0 DirectMesh timeout, Engram barrier, workspace floor & CUDA <13.4 guard).",
     ),
 )
 

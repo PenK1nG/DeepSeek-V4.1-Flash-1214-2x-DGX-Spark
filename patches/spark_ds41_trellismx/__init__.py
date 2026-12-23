@@ -61,6 +61,12 @@ from .cross_session_copy_hook import (
     verify_onehot_rejection_sampling_distribution,
     write_recall_seed_snapshot,
 )
+from .cuda133_compat_hook import (
+    detect_cuda_toolkit_version,
+    install_cuda133_cp_async_compat_hook,
+    needs_cuda133_cp_async_guard,
+    sanitize_cp_async_cache_hint_header,
+)
 from .dspark_chained_hook import (
     ChainedDSparkConfig,
     ChainedDSparkStats,
@@ -262,6 +268,7 @@ __all__ = [
     "compute_qhash_keys",
     "compute_sparse_varlen_decode_shapes",
     "delete_recall_seed_snapshot",
+    "detect_cuda_toolkit_version",
     "device_merge",
     "emit_startup_attach_summary",
     "estimate_cudagraph_savings",
@@ -287,6 +294,7 @@ __all__ = [
     "install_1214_encoding_hook",
     "install_cli_arg_hook",
     "install_cross_session_copy_hook",
+    "install_cuda133_cp_async_compat_hook",
     "install_direct_loader_skip_hook",
     "install_dspark_chained_hook",
     "install_engram_early_prefetch_hook",
@@ -310,6 +318,7 @@ __all__ = [
     "maybe_extend_dspark_with_block2",
     "maybe_quantize_model_lm_head",
     "merge_process_ledgers",
+    "needs_cuda133_cp_async_guard",
     "normalize_prewarm_messages",
     "offload_key_to_sha256",
     "open_kv_nvme_store",
@@ -327,6 +336,7 @@ __all__ = [
     "register_1214_stack",
     "reset_sink_request_error_stats",
     "resolve_verify_width",
+    "sanitize_cp_async_cache_hint_header",
     "sanitize_seed_namespace",
     "select_chain_eligible_requests",
     "should_apply_expert_budget",

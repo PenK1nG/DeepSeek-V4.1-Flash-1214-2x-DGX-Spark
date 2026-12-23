@@ -151,8 +151,8 @@ class FP8LMHeadRuntime:
             return
         scale_words_fn = self._tl["scale_words"]
         gemm_decode_fn = self._tl["mxfp8_gemm_decode"]
-        # Preallocate static scratch for FULL CUDA Graph capture across M <= 64
-        max_tile_m = 64
+        # Preallocate static scratch for FULL CUDA Graph capture across M <= 128 (covers drafts=7 c=10)
+        max_tile_m = 128
         xq = torch.zeros((max_tile_m, self.k), dtype=torch.float8_e4m3fn, device=device)
         sf = torch.zeros(
             (max_tile_m, 4 * scale_words_fn(self.k)), dtype=torch.uint8, device=device
@@ -285,6 +285,25 @@ def quantize_lm_head_module(
     if hasattr(lm_head, "packed_bf16_exponent_base"):
         logger.info("Skipping FP8 lm_head: 12-bit packed_bf16 is already active")
         return None
+    try:
+        from spark_ds41.worker import display_carveout as _dc
+
+        carveouts = getattr(_dc, "_carveouts", None)
+        holds = getattr(_dc, "_holds", None)
+        w_check = getattr(lm_head, "weight", None)
+        if (
+            carveouts
+            and callable(holds)
+            and w_check is not None
+            and any(holds(c, w_check.data) for c in carveouts)
+        ):
+            logger.info(
+                "Skipping FP8 lm_head: weight resides in GB10 display carve-out "
+                "(preserving BF16 in-place and zero ordinary UMA usage)"
+            )
+            return None
+    except Exception:
+        pass
 
     weight = getattr(lm_head, "weight", None)
     if weight is None or getattr(weight, "is_meta", False) or weight.ndim != 2:

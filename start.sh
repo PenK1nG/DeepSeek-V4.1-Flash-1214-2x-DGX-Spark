@@ -5,19 +5,23 @@
 #                           5-Token DSpark / Hybrid 3.14 bpw) + Native 4.25 bpw
 #
 #  Single-entrypoint cluster lifecycle tool modeled after MiaAI-Lab's DGX Spark
-#  recipes, built on `vLLM` + `spark-ds41f-1209` (TileLang + DeepSeek
-#  TileKernels 2.0) + `b12x TrellisMX P8` (CuTe DSL 4.8 SM121 FP8 Tensor Cores)
-#  + `sparknet v0.6.0` (dual-rail 200GbE RoCEv2) + `-1214` encoding patch.
+#  recipes, built on `vLLM` + `spark-ds41f-1221` (TileLang v0.1.16 + 21 SM121
+#  patches, AB_FFN overlapped SP prefill, layer-boundary prefill preemption,
+#  display_carveout_weights) + `b12x TrellisMX P8` (CuTe DSL 4.8 SM121 FP8 Tensor
+#  Cores) + `sparknet v0.9.4` (DirectMesh Zero-SM dual-rail 200GbE RoCEv2) + `-1214`
+#  encoding patch.
 #
 #  Profiles (`PROFILE=` in .env or inline):
-#    * ram-3.04bpw (DEFAULT — Primary, v0.3.0 + 43L Real-Hessian LDLQ):
+#    * ram-3.04bpw (DEFAULT — Primary, v0.5.0 + 43L Real-Hessian LDLQ):
 #        Uniform 40L TrellisMX K=3 (procedural-npk E4M3, 96.15 GiB/rank, 0.0000003%
 #        CSF exc) + 100% Native Dense/Attn/Indexer/Shared/Head (online MXFP8 lm_head
 #        freeing 315 MiB/rank) + FULL 3L 5-token resident DSpark (mtp.0..2 LDLQ
-#        saves +0.94 GiB/n, lossless verify) + b12x P8 Gen-2 + Sparse CopyDrafter=31
+#        saves +0.94 GiB/n, lossless verify, draft_quantization) + b12x P8 Gen-2 +
+#        AB_FFN overlapped prefill + DirectMesh Zero-SM RoCE + Sparse CopyDrafter=31
 #        + Persistent NVMe 500K KV (/v1/kv/prewarm) + Engram SLRU L1 cache.
-#        Tuned for c <= 10 + 512K context (MAX_NUM_SEQS=10, KV_CACHE_GIB=0.90 =
-#        681,790 RAM KV tok + 64 GiB NVMe ring) inside --memory 112g + memguard.
+#        Tuned for c <= 10 + 512K context (MAX_NUM_SEQS=10, M=8320, LPTT=8192,
+#        KV_CACHE_GIB=1.20 = 741,566 RAM KV tok = 1.41x 524K + 64 GiB NVMe ring)
+#        inside --memory 112g + host memguard. Low-latency preset: M=4224, LPTT=4096.
 #    * ram-3.14bpw (Max-SQNR Hybrid RAM-Resident):
 #        36L TrellisMX K=3 + 4L Native MXFP4 (L0,1,20,39) + 100% Native Dense/Attn
 #        (+1.60 dB SQNR over 1017 EXL3 2.9 bpw). Defaults DSPARK_MODE=off to stay
@@ -135,7 +139,7 @@ CG_SIZES_SET=0
 case "${PROFILE}" in
   ram-3.04bpw)
     [[ "${NATIVE_MXFP4_LAYERS_SET}" == "0" ]] && NATIVE_MXFP4_LAYERS=""
-    [[ "${KV_CACHE_GIB_SET}" == "0" ]] && KV_CACHE_GIB="0.90"
+    [[ "${KV_CACHE_GIB_SET}" == "0" ]] && KV_CACHE_GIB="1.20"
     DSPARK_MODE="${DSPARK_MODE:-adaptive}"
     QUANTIZE_INCLUDE_MTP="${QUANTIZE_INCLUDE_MTP:-1}"
     VLLM_DS41_EXPERT_SLOTS="${VLLM_DS41_EXPERT_SLOTS:-0}"
@@ -143,11 +147,13 @@ case "${PROFILE}" in
     CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-FULL_DECODE_ONLY}"
     GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
     MAX_NUM_SEQS="${MAX_NUM_SEQS:-10}"
+    MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8320}"
+    SPARK_TRELLISMX_AB_FFN="${SPARK_TRELLISMX_AB_FFN:-1}"
     KV_NVME_ENABLE="${KV_NVME_ENABLE:-1}"
     ;;
   ram-3.14bpw)
     [[ "${NATIVE_MXFP4_LAYERS_SET}" == "0" ]] && NATIVE_MXFP4_LAYERS="0,1,20,39"
-    [[ "${KV_CACHE_GIB_SET}" == "0" ]] && KV_CACHE_GIB="0.90"
+    [[ "${KV_CACHE_GIB_SET}" == "0" ]] && KV_CACHE_GIB="1.20"
     DSPARK_MODE="${DSPARK_MODE:-off}"
     QUANTIZE_INCLUDE_MTP="${QUANTIZE_INCLUDE_MTP:-0}"
     VLLM_DS41_EXPERT_SLOTS="${VLLM_DS41_EXPERT_SLOTS:-0}"
@@ -155,6 +161,8 @@ case "${PROFILE}" in
     CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-FULL_DECODE_ONLY}"
     GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
     MAX_NUM_SEQS="${MAX_NUM_SEQS:-10}"
+    MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8320}"
+    SPARK_TRELLISMX_AB_FFN="${SPARK_TRELLISMX_AB_FFN:-1}"
     KV_NVME_ENABLE="${KV_NVME_ENABLE:-1}"
     ;;
   native-4.25bpw)
@@ -167,6 +175,8 @@ case "${PROFILE}" in
     CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-PIECEWISE}"
     GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.84}"
     MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+    MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+    SPARK_TRELLISMX_AB_FFN="${SPARK_TRELLISMX_AB_FFN:-0}"
     KV_NVME_ENABLE="${KV_NVME_ENABLE:-0}"
     ;;
   *)
@@ -219,11 +229,13 @@ if [[ "${TRANSPORT_MODE}" == "tcp-ring" ]]; then
   REQUIRE_MTU_9000="${REQUIRE_MTU_9000:-0}"
   VLLM_ENABLE_ROCE_ALLREDUCE_REQUESTED="${VLLM_ENABLE_ROCE_ALLREDUCE:-0}"
   VLLM_ENABLE_ROCE_ALLREDUCE="0"
+  ENABLE_DIRECT_MESH="0"
 else
   NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-4194304}"
   REQUIRE_MTU_9000="${REQUIRE_MTU_9000:-1}"
   VLLM_ENABLE_ROCE_ALLREDUCE_REQUESTED=""
   VLLM_ENABLE_ROCE_ALLREDUCE="${VLLM_ENABLE_ROCE_ALLREDUCE:-1}"
+  ENABLE_DIRECT_MESH="${ENABLE_DIRECT_MESH:-1}"
 fi
 
 WORKER_USER="${WORKER_USER:-}"
@@ -242,8 +254,8 @@ WORKER_CONTAINER="${WORKER_CONTAINER:-deepseek-v41-1214-worker}"
 # Hard GB10 UMA container cap + host memguard watchdog (required because GB10
 # CUDA nvmap/graph allocations bypass Docker's --memory cgroup limit; #172/#173)
 DOCKER_MEMORY_LIMIT="${DOCKER_MEMORY_LIMIT:-112g}"
-DOCKER_IPC_MODE="${DOCKER_IPC_MODE:-host}"
-DOCKER_SHM_SIZE="${DOCKER_SHM_SIZE:-32g}"
+DOCKER_IPC_MODE="${DOCKER_IPC_MODE:-private}"
+DOCKER_SHM_SIZE="${DOCKER_SHM_SIZE:-2g}"
 DOCKER_LOG_MAX_SIZE="${DOCKER_LOG_MAX_SIZE:-100m}"
 DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"
 MEMGUARD_ENABLE="${MEMGUARD_ENABLE:-1}"
@@ -312,7 +324,19 @@ else
     MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-60}"
   fi
 fi
-SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS="${SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS:-0}"
+SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS="${SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS:-1}"
+# v0.5.0 spark-ds41f-1221 structured --additional-config & DirectMesh levers
+ENABLE_V05_ADDITIONAL_CONFIG="${ENABLE_V05_ADDITIONAL_CONFIG:-1}"
+ENABLE_DRAFT_QUANTIZATION="${ENABLE_DRAFT_QUANTIZATION:-1}"
+ENABLE_CED_PREFIX_EXTEND="${ENABLE_CED_PREFIX_EXTEND:-1}"
+ENABLE_PREFILL_LAYER_SEGMENTS="${ENABLE_PREFILL_LAYER_SEGMENTS:-1}"
+PREFILL_LAYER_SEGMENTS_MIN_TOKENS="${PREFILL_LAYER_SEGMENTS_MIN_TOKENS:-4096}"
+ENABLE_L2_PREFETCH_CONFIG="${ENABLE_L2_PREFETCH_CONFIG:-1}"
+ENABLE_SINK_V2="${ENABLE_SINK_V2:-1}"
+SPARK_WORKSPACE_FLOOR_MIB="${SPARK_WORKSPACE_FLOOR_MIB:-64}"
+SPARK_ENGRAM_EARLY_PREFETCH="${SPARK_ENGRAM_EARLY_PREFETCH:-0}"
+SPARK_DS41_CP_ASYNC_CACHE_HINT="${SPARK_DS41_CP_ASYNC_CACHE_HINT:-auto}"
+SPARKNET_ROCE_DIRECT_MESH_MB="${SPARKNET_ROCE_DIRECT_MESH_MB:-320}"
 VLLM_DS41_PACKED_BF16_LM_HEAD="${VLLM_DS41_PACKED_BF16_LM_HEAD:-0}"
 SPARK_DS41F_ENGRAM_PACKED_DIR="${SPARK_DS41F_ENGRAM_PACKED_DIR-}"
 VLLM_CUDA_PREALLOC_POOL_MIB="${VLLM_CUDA_PREALLOC_POOL_MIB:-0}"
@@ -383,6 +407,7 @@ AUTOSHED_CTRL_PATHS="${AUTOSHED_CTRL_PATHS:-}"
 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 
 # Persistent NVMe 500K KV Ring Store (csrc/kv_nvme_store + /v1/kv/prewarm)
+KV_NVME_SPEC_NAME="${KV_NVME_SPEC_NAME:-TrellisMXNVMeOffloadingSpec}"
 KV_NVME_DIR="${KV_NVME_DIR:-${HOME}/.cache/deepseek-v41-1214/kv-nvme}"
 WORKER_KV_NVME_DIR="${WORKER_KV_NVME_DIR:-}"
 KV_NVME_CAPACITY_GIB="${KV_NVME_CAPACITY_GIB:-64}"
@@ -410,20 +435,28 @@ ENABLE_E8M0_LUT2="${ENABLE_E8M0_LUT2:-1}"
 ENABLE_TWO_WAVE_MOE="${ENABLE_TWO_WAVE_MOE:-1}"
 ENABLE_L1_STREAM_RING="${ENABLE_L1_STREAM_RING:-1}"
 DSPARK_BLOCK_SIZE="${DSPARK_BLOCK_SIZE:-5}"
-SPARKNET_ROCE_TIMEOUT_MS="${SPARKNET_ROCE_TIMEOUT_MS:-30000}"
+SPARKNET_ROCE_TIMEOUT_MS="${SPARKNET_ROCE_TIMEOUT_MS:-300000}"
 NVME_URING_QD="${NVME_URING_QD:-4}"
-# Official spark-ds41f-1209 cluster.json CPU split: 0-4 A725 for NCCL_PROXY_CPUSET,
+# Official spark-ds41f-1221 cluster.json CPU split: 0-4 A725 for NCCL_PROXY_CPUSET,
 # 5-9,15-19 X925 big cores for vLLM + SPARKNET_ROCE_PROXY_CPU=big, 10-14 free for host OS/SSH.
 CPUSET="${CPUSET:-0-9,15-19}"
 GPU_LOCK_CLOCK="${GPU_LOCK_CLOCK:-2450}"
 
-# Serving shape, KV cache & -1214 patch controls (512K context + c<=10 low-latency defaults)
+# Serving shape, KV cache & -1214 patch controls (512K context + c<=10 v0.5.0 defaults)
 TP_SIZE="${TP_SIZE:-2}"
 NNODES="${NNODES:-2}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-524288}"
-MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8320}"
 MAX_PARALLEL_PREFILLS="${MAX_PARALLEL_PREFILLS:-1}"
-LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-1024}"
+if [[ -z "${LONG_PREFILL_TOKEN_THRESHOLD+x}" || -z "${LONG_PREFILL_TOKEN_THRESHOLD}" ]]; then
+  if (( MAX_NUM_BATCHED_TOKENS >= 8320 )); then
+    LONG_PREFILL_TOKEN_THRESHOLD="8192"
+  elif (( MAX_NUM_BATCHED_TOKENS >= 4224 )); then
+    LONG_PREFILL_TOKEN_THRESHOLD="4096"
+  else
+    LONG_PREFILL_TOKEN_THRESHOLD="1024"
+  fi
+fi
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENGRAM_NVME_DIRECT="${ENGRAM_NVME_DIRECT:-1}"
 ENABLE_1214_ENCODING_PATCH="${ENABLE_1214_ENCODING_PATCH:-1}"
@@ -770,13 +803,23 @@ PY
     warn "TRANSPORT_MODE=tcp-ring disables RoCE AllReduce (overriding VLLM_ENABLE_ROCE_ALLREDUCE=1 -> 0)"
   fi
 
-  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_TRELLISMX_ALIAS_SHARED_OUT SPARK_ENGRAM_SLRU SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC; do
+  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_TRELLISMX_ALIAS_SHARED_OUT SPARK_TRELLISMX_AB_FFN SPARK_ENGRAM_SLRU SPARK_ENGRAM_EARLY_PREFETCH SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS ENABLE_DIRECT_MESH ENABLE_V05_ADDITIONAL_CONFIG ENABLE_DRAFT_QUANTIZATION ENABLE_CED_PREFIX_EXTEND ENABLE_PREFILL_LAYER_SEGMENTS ENABLE_L2_PREFETCH_CONFIG ENABLE_SINK_V2; do
     local val="${!flag_name}"
     case "${val}" in
       0|1) ;;
       *) error "${flag_name} must be 0 or 1 (got '${val}')"; exit 1 ;;
     esac
   done
+
+  case "${SPARK_DS41_CP_ASYNC_CACHE_HINT}" in
+    auto|on|off|true|false|1|0) ;;
+    *) error "SPARK_DS41_CP_ASYNC_CACHE_HINT must be auto|on|off|true|false|1|0 (got '${SPARK_DS41_CP_ASYNC_CACHE_HINT}')"; exit 1 ;;
+  esac
+
+  case "${KV_NVME_SPEC_NAME}" in
+    TrellisMXNVMeOffloadingSpec|SparkNVMeOffloadingSpec) ;;
+    *) error "KV_NVME_SPEC_NAME must be TrellisMXNVMeOffloadingSpec|SparkNVMeOffloadingSpec (got '${KV_NVME_SPEC_NAME}')"; exit 1 ;;
+  esac
 
   case "${SPARK_TRELLISMX_CSF_INLINE_SCALES}" in
     auto|on|off|true|false|1|0) ;;
@@ -800,7 +843,14 @@ PY
     "${SPARK_ENGRAM_SLRU_BUDGET_MIB}" \
     "${KV_NVME_CAPACITY_GIB}" \
     "${KV_NVME_QUEUE_DEPTH}" \
-    "${OMP_NUM_THREADS}" <<'PY'
+    "${OMP_NUM_THREADS}" \
+    "${SPARK_WORKSPACE_FLOOR_MIB}" \
+    "${SPARKNET_ROCE_DIRECT_MESH_MB}" \
+    "${PREFILL_LAYER_SEGMENTS_MIN_TOKENS}" \
+    "${MAX_NUM_BATCHED_TOKENS}" \
+    "${LONG_PREFILL_TOKEN_THRESHOLD}" \
+    "${ENABLE_PREFILL_LAYER_SEGMENTS}" \
+    "${DSPARK_MODE}" <<'PY'
 import sys
 pf_chunk = int(sys.argv[1])
 rp2_max = int(sys.argv[2])
@@ -809,6 +859,13 @@ slru_mib = int(sys.argv[4])
 kv_cap_gib = int(sys.argv[5])
 kv_qd = int(sys.argv[6])
 omp_threads = int(sys.argv[7])
+ws_floor_mib = int(sys.argv[8])
+dmesh_mb = int(sys.argv[9])
+pls_min_tok = int(sys.argv[10])
+max_batched = int(sys.argv[11])
+lptt = int(sys.argv[12])
+enable_pls = int(sys.argv[13])
+dspark_mode = sys.argv[14]
 assert 0 <= pf_chunk <= 8192 and (pf_chunk == 0 or pf_chunk % 64 == 0), (
     f"SPARK_TRELLISMX_PREFILL_CHUNK must be 0 or a multiple of 64 (<=8192), got {pf_chunk}"
 )
@@ -820,6 +877,19 @@ assert 0 <= slru_mib <= 2048, f"SPARK_ENGRAM_SLRU_BUDGET_MIB must be in 0..2048,
 assert 4 <= kv_cap_gib <= 2048, f"KV_NVME_CAPACITY_GIB must be in 4..2048, got {kv_cap_gib}"
 assert 1 <= kv_qd <= 128, f"KV_NVME_QUEUE_DEPTH must be in 1..128, got {kv_qd}"
 assert 1 <= omp_threads <= 32, f"OMP_NUM_THREADS must be in 1..32, got {omp_threads}"
+assert 0 <= ws_floor_mib <= 512, f"SPARK_WORKSPACE_FLOOR_MIB must be in 0..512, got {ws_floor_mib}"
+assert 64 <= dmesh_mb <= 1024, f"SPARKNET_ROCE_DIRECT_MESH_MB must be in 64..1024, got {dmesh_mb}"
+assert 1024 <= pls_min_tok <= 32768, f"PREFILL_LAYER_SEGMENTS_MIN_TOKENS must be in 1024..32768, got {pls_min_tok}"
+assert 512 <= max_batched <= 65536, f"MAX_NUM_BATCHED_TOKENS out of bounds: {max_batched}"
+assert 0 <= lptt < max_batched, (
+    f"LONG_PREFILL_TOKEN_THRESHOLD ({lptt}) must be in [0, MAX_NUM_BATCHED_TOKENS={max_batched})"
+)
+if enable_pls and lptt > 0 and dspark_mode != "off":
+    assert (max_batched - lptt) >= 64, (
+        f"Aligned prefill_layer_segments needs decode-row headroom: "
+        f"MAX_NUM_BATCHED_TOKENS ({max_batched}) - LONG_PREFILL_TOKEN_THRESHOLD ({lptt}) < 64 "
+        f"(use e.g. M=8320/LPTT=8192 or M=4224/LPTT=4096)"
+    )
 PY
 
   case "${DSPARK_MODE}" in
@@ -1032,10 +1102,10 @@ preflight() {
   [[ "${wclk_max}" =~ ^[0-9]+$ ]] || wclk_max=0
   [[ "${wclk}"     =~ ^[0-9]+$ ]] || wclk=0
   if (( (hclk_max > 0 && hclk_max < 1000) || (hclk > 0 && hclk < 1000) )); then
-    warn "head GPU graphics clock is ${hclk} MHz (max ${hclk_max} MHz) — if latched at ~637 MHz / ~16.8W under load after a hard power-cycle, run a clean soft reboot ('sudo reboot') to clear the GB10 PMU latch"
+    warn "head GPU graphics clock is ${hclk} MHz (max ${hclk_max} MHz) — if latched at ~637 MHz / ~16W under load, a soft 'sudo reboot' or 'nvidia-smi -rgc' will NOT clear the GB10 Embedded Controller (EC) latch; power off and unplug AC/USB-C power for ~60s to drain the EC"
   fi
   if (( (wclk_max > 0 && wclk_max < 1000) || (wclk > 0 && wclk < 1000) )); then
-    warn "worker GPU graphics clock is ${wclk} MHz (max ${wclk_max} MHz) — if latched at ~637 MHz / ~16.8W under load after a hard power-cycle, run a clean soft reboot ('ssh ${WORKER_SSH} sudo reboot') to clear the GB10 PMU latch"
+    warn "worker GPU graphics clock is ${wclk} MHz (max ${wclk_max} MHz) — if latched at ~637 MHz / ~16W under load, a soft 'sudo reboot' or 'nvidia-smi -rgc' will NOT clear the GB10 Embedded Controller (EC) latch; power off and unplug AC/USB-C power for ~60s to drain the EC"
   fi
   if [[ -n "${GPU_LOCK_CLOCK}" ]]; then
     ok "GPU clocks: head=${hclk}/${hclk_max} MHz, worker=${wclk}/${wclk_max} MHz (serve locks matched 0,${GPU_LOCK_CLOCK} MHz)"
@@ -1136,7 +1206,9 @@ build_vllm_args() {
     --max-model-len "${MAX_MODEL_LEN}"
     --max-num-seqs "${MAX_NUM_SEQS}"
     --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}"
-    --long-prefill-token-threshold "${LONG_PREFILL_TOKEN_THRESHOLD}"
+    --prefix-cache-retention-interval 8192
+    --enable-prompt-tokens-details
+    --enable-chunked-prefill
     --async-scheduling
     --no-scheduler-reserve-full-isl
     --no-enable-flashinfer-autotune
@@ -1152,6 +1224,63 @@ build_vllm_args() {
     --host "${HOST_BIND}"
     --port "${PORT}"
   )
+
+  if (( LONG_PREFILL_TOKEN_THRESHOLD > 0 )); then
+    VLLM_ARGS+=(--long-prefill-token-threshold "${LONG_PREFILL_TOKEN_THRESHOLD}")
+  fi
+
+  if [[ "${ENABLE_V05_ADDITIONAL_CONFIG}" == "1" ]]; then
+    local additional_json
+    additional_json="$(python3 - \
+      "${SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS}" \
+      "${ENABLE_DRAFT_QUANTIZATION}" \
+      "${SPARK_DS41F_DSPARK_DEAD_ROWS_TAU}" \
+      "${ENABLE_CED_PREFIX_EXTEND}" \
+      "${ENABLE_PREFILL_LAYER_SEGMENTS}" \
+      "${PREFILL_LAYER_SEGMENTS_MIN_TOKENS}" \
+      "${ENABLE_L2_PREFETCH_CONFIG}" \
+      "${ENABLE_SINK_V2}" <<'PY'
+import json, sys
+cfg = {
+    "display_carveout_weights": bool(int(sys.argv[1])),
+    "draft_quantization": bool(int(sys.argv[2])),
+    "dead_rows_tau": float(sys.argv[3]),
+}
+if int(sys.argv[4]):
+    cfg["ced"] = {"prefix_extend": True, "replay_window": 128}
+if int(sys.argv[5]):
+    cfg["scheduler"] = {
+        "idle_burst_coalesce_ms": 20,
+        "idle_burst_quiet_ms": 0.4,
+        "late_admission_layer": 30,
+        "prefill_layer_segments": {
+            "enabled": True,
+            "min_tokens": int(sys.argv[6]),
+            "boundaries": list(range(2, 40, 2)),
+            "max_interleave_steps": 1,
+        },
+    }
+if int(sys.argv[7]):
+    cfg["l2_prefetch"] = {
+        "enabled": True,
+        "wo_mb": 18,
+        "ffn_mb": 15,
+        "next_mb": 15,
+        "grid": 4,
+        "wo_bands": "17-32=12",
+    }
+if int(sys.argv[8]):
+    cfg["sink"] = {
+        "enabled": True,
+        "threshold": 70000.0,
+        "low_threshold": 40000.0,
+        "bos_cos_threshold": 0.7,
+    }
+print(json.dumps(cfg, separators=(",", ":")))
+PY
+)"
+    VLLM_ARGS+=(--additional-config "${additional_json}")
+  fi
 
   if [[ -n "${KV_CACHE_GIB}" ]]; then
     local kv_cache_bytes
@@ -1199,7 +1328,7 @@ build_vllm_args() {
     [[ "${KV_NVME_VERIFY_CRC}" == "0" ]] && kv_crc_bool="false"
     VLLM_ARGS+=(
       --kv-transfer-config
-      "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"SparkNVMeOffloadingSpec\",\"spec_module_path\":\"spark_ds41_trellismx.nvme_kv_connector\",\"ring_path\":\"/var/cache/deepseek-kv/kv_ring.bin\",\"capacity_bytes\":${kv_cap_bytes},\"blocks_per_chunk\":1,\"queue_depth\":${KV_NVME_QUEUE_DEPTH},\"direct\":true,\"verify_crc\":${kv_crc_bool},\"register_cuda\":true}}"
+      "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"${KV_NVME_SPEC_NAME}\",\"spec_module_path\":\"spark_ds41_trellismx.nvme_kv_connector\",\"ring_path\":\"/var/cache/deepseek-kv/kv_ring.bin\",\"capacity_bytes\":${kv_cap_bytes},\"blocks_per_chunk\":1,\"queue_depth\":${KV_NVME_QUEUE_DEPTH},\"direct\":true,\"verify_crc\":${kv_crc_bool},\"register_cuda\":true}}"
     )
   fi
 
@@ -1279,20 +1408,31 @@ build_common_docker_env_args() {
       -e "NCCL_IGNORE_CPU_AFFINITY=1"
       -e "NCCL_DEBUG=${NCCL_DEBUG}"
       -e "VLLM_SHARE_PYNCCL_COMMS=1"
-      -e "VLLM_DISABLE_PYNCCL=0"
       -e "VLLM_ENABLE_PCIE_ALLREDUCE=0"
       -e "VLLM_ENABLE_ROCE_ALLREDUCE=${VLLM_ENABLE_ROCE_ALLREDUCE}"
       -e "SPARKNET_ROCE_TOPOLOGY=direct"
       -e "SPARKNET_ROCE_TIMEOUT_MS=${SPARKNET_ROCE_TIMEOUT_MS}"
-      -e "SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES=2097152"
       -e "SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES=2097152"
       -e "SPARKNET_ROCE_ALLGATHER_MAX_BYTES=4194304"
-      -e "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES=4194304"
       -e "SPARKNET_ROCE_HOST_WAKE=1"
       -e "SPARKNET_ROCE_IDLE_SPIN_MS=25"
       -e "SPARKNET_ROCE_PREFILL_POLL_BUSY=1"
       -e "SPARKNET_ROCE_PROXY_CPU=big"
     )
+    if [[ "${ENABLE_DIRECT_MESH}" == "1" ]]; then
+      COMMON_DOCKER_ENV+=(
+        -e "VLLM_DISABLE_PYNCCL=1"
+        -e "SPARKNET_ROCE_DIRECT_MESH_MB=${SPARKNET_ROCE_DIRECT_MESH_MB}"
+        -e "SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES=4194304"
+        -e "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES=16777216"
+      )
+    else
+      COMMON_DOCKER_ENV+=(
+        -e "VLLM_DISABLE_PYNCCL=0"
+        -e "SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES=2097152"
+        -e "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES=4194304"
+      )
+    fi
     if [[ -n "${ROCE_GID_INDEX}" ]]; then
       COMMON_DOCKER_ENV+=(-e "NCCL_IB_GID_INDEX=${ROCE_GID_INDEX}")
     fi
@@ -1325,9 +1465,13 @@ build_common_docker_env_args() {
     -e "SPARK_LM_HEAD_FP8=${SPARK_LM_HEAD_FP8}"
     -e "SPARK_ENGRAM_SLRU=${SPARK_ENGRAM_SLRU}"
     -e "SPARK_ENGRAM_SLRU_BUDGET_MIB=${SPARK_ENGRAM_SLRU_BUDGET_MIB}"
+    -e "SPARK_ENGRAM_EARLY_PREFETCH=${SPARK_ENGRAM_EARLY_PREFETCH}"
+    -e "SPARK_WORKSPACE_FLOOR_MIB=${SPARK_WORKSPACE_FLOOR_MIB}"
+    -e "SPARK_DS41_CP_ASYNC_CACHE_HINT=${SPARK_DS41_CP_ASYNC_CACHE_HINT}"
     -e "SPARK_TRELLISMX_OVERLAP_SHARED=${SPARK_TRELLISMX_OVERLAP_SHARED}"
     -e "SPARK_TRELLISMX_FUSED_SP_DEQUANT=${SPARK_TRELLISMX_FUSED_SP_DEQUANT}"
     -e "SPARK_TRELLISMX_ALIAS_SHARED_OUT=${SPARK_TRELLISMX_ALIAS_SHARED_OUT}"
+    -e "SPARK_TRELLISMX_AB_FFN=${SPARK_TRELLISMX_AB_FFN}"
     -e "SPARK_DSPARK_CHAINED=${SPARK_DSPARK_CHAINED}"
     -e "SPARK_CROSS_SESSION_COPY=${SPARK_CROSS_SESSION_COPY}"
     -e "SPARK_CROSS_SESSION_QHASH=${SPARK_CROSS_SESSION_QHASH}"
@@ -1367,6 +1511,7 @@ build_common_docker_env_args() {
     -e "TILELANG_CACHE_DIR=/cache/jit/tilelang"
     -e "CUDA_CACHE_PATH=/cache/jit/cuda"
     -e "VLLM_CACHE_DIR=/cache/jit/vllm"
+    -e "VLLM_CACHE_ROOT=/cache/jit/vllm"
     -e "XDG_CACHE_HOME=/cache/jit/xdg"
   )
   if [[ "${PROFILE}" == "ram-3.14bpw" || "${PROFILE}" == "ram-3.04bpw" ]]; then
@@ -2091,6 +2236,7 @@ launch() {
     -v "${worker_cache_root}/triton:/root/.triton"
     -v "${worker_cache_root}/flashinfer:/root/.cache/flashinfer"
     -v "${worker_cache_root}/jit:/cache/jit"
+    -v "${worker_cache_root}/jit/engram:/cache/spark-ds41f"
     ${worker_preload[@]+"${worker_preload[@]}"}
     "${COMMON_DOCKER_ENV[@]}"
     -e "VLLM_HOST_IP=${WORKER_CX7_IP}"
@@ -2132,6 +2278,7 @@ launch() {
     -v "${TRITON_CACHE_DIR}:/root/.triton"
     -v "${FLASHINFER_CACHE_DIR}:/root/.cache/flashinfer"
     -v "${JIT_CACHE_DIR}:/cache/jit"
+    -v "${JIT_CACHE_DIR}/engram:/cache/spark-ds41f"
     ${head_preload[@]+"${head_preload[@]}"}
     "${COMMON_DOCKER_ENV[@]}"
     -e "VLLM_HOST_IP=${HEAD_CX7_IP}"
@@ -2183,8 +2330,8 @@ launch() {
   fi
 
   mkdir -p "${TRITON_CACHE_DIR}" "${FLASHINFER_CACHE_DIR}" "${SPARK_ATTACH_DIR}" \
-    "${JIT_CACHE_DIR}/tilelang" "${JIT_CACHE_DIR}/cuda" "${JIT_CACHE_DIR}/vllm" "${JIT_CACHE_DIR}/xdg"
-  wrun "mkdir -p '${worker_cache_root}/triton' '${worker_cache_root}/flashinfer' '${worker_attach_dir}' '${worker_cache_root}/jit/tilelang' '${worker_cache_root}/jit/cuda' '${worker_cache_root}/jit/vllm' '${worker_cache_root}/jit/xdg'"
+    "${JIT_CACHE_DIR}/tilelang" "${JIT_CACHE_DIR}/cuda" "${JIT_CACHE_DIR}/vllm" "${JIT_CACHE_DIR}/xdg" "${JIT_CACHE_DIR}/engram"
+  wrun "mkdir -p '${worker_cache_root}/triton' '${worker_cache_root}/flashinfer' '${worker_attach_dir}' '${worker_cache_root}/jit/tilelang' '${worker_cache_root}/jit/cuda' '${worker_cache_root}/jit/vllm' '${worker_cache_root}/jit/xdg' '${worker_cache_root}/jit/engram'"
   if [[ -n "${SPARK_CROSS_SESSION_COPY_DIR}" ]]; then
     mkdir -p "${SPARK_CROSS_SESSION_COPY_DIR}"
   fi

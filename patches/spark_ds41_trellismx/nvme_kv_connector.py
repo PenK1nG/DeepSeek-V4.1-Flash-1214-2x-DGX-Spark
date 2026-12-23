@@ -1887,6 +1887,10 @@ try:
         iter_pointer_groups as _iter_pointer_groups,
     )
     from vllm.v1.metrics.cache_hit_source import CacheHitSource as _CacheHitSource
+    try:
+        from vllm.v1.kv_offload.base import StepResult as _StepResult
+    except ImportError:
+        _StepResult = None  # type: ignore[misc,assignment]
 
     _HAS_VLLM_OFFLOAD = True
 except ImportError:
@@ -1897,6 +1901,7 @@ except ImportError:
     _FSOffloadingWorker = object  # type: ignore[misc,assignment]
     _LoadStoreSpec = object  # type: ignore[misc,assignment]
     _iter_pointer_groups = None
+    _StepResult = None  # type: ignore[misc,assignment]
 
 
 class SparkNVMeLoadStoreSpec(_LoadStoreSpec):  # type: ignore[misc]
@@ -2184,17 +2189,18 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
             self._delta_misses += 1
         return _LookupResult.MISS if _HAS_VLLM_OFFLOAD else "MISS"
 
-    def on_schedule_end(self, context: Any = None) -> None:
+    def on_schedule_end(self, context: Any = None) -> bool:
         """Flush accumulated async peer lookup probes onto the background probe pool.
 
         Strictly non-blocking: never waits on network I/O on the scheduler thread.
+        Returns True when async peer probes remain pending (vLLM 1221 contract).
         """
         if self._probe_executor is None:
-            return
+            return False
         batch: list[bytes] = []
         with self._lock:
             if not self._pending_probe_shas:
-                return
+                return bool(self._inflight_probe_shas)
             now = time.monotonic()
             gen = self._cache_generation
             for sha in list(self._pending_probe_shas.keys()):
@@ -2214,7 +2220,7 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
                 self._peer_probe_batches_submitted += 1
 
         if not batch:
-            return
+            return self.has_pending_work()
 
         def _run_probe(keys_batch: list[bytes] = batch, batch_gen: int = gen) -> None:
             try:
@@ -2229,10 +2235,62 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         except RuntimeError:
             # Executor shut down
             self._record_peer_probe_results(batch, gen, {})
+        return self.has_pending_work()
 
     def has_pending_work(self) -> bool:
         with self._lock:
             return bool(self._pending_probe_shas or self._inflight_probe_shas)
+
+    def commit_hits(
+        self,
+        keys: Collection[Any],
+        req_context: Any,
+    ) -> dict[Any, Any] | None:
+        """Commit to reading ``keys`` after a converged lookup (vLLM 1221 contract)."""
+        if not keys:
+            return None
+        unique_keys = list(dict.fromkeys(keys))
+        now = time.monotonic()
+        with self._lock:
+            gen = self._cache_generation
+            for key in unique_keys:
+                sha = offload_key_to_sha256(key, namespace=self.namespace)
+                if sha in self._present:
+                    self._present.move_to_end(sha)
+                    continue
+                if self.shared_tier.enabled:
+                    if self.shared_tier.shared_dir is not None and self.shared_tier.has_block_l3(sha):
+                        continue
+                    entry = self._peer_cache.get(sha)
+                    if (
+                        entry is not None
+                        and entry.generation == gen
+                        and entry.owners
+                        and now < entry.expires_at + 5.0
+                    ):
+                        continue
+                return None
+        src = _CacheHitSource.DISK if _HAS_VLLM_OFFLOAD else "DISK"
+        return dict.fromkeys(unique_keys, src)
+
+    def on_step_end(self, context: Any) -> Any:
+        """Complete finished worker loads/stores and return StepResult (vLLM 1221 contract)."""
+        transfers = getattr(context, "transfers", ()) or ()
+        for transfer in transfers:
+            if getattr(transfer, "trigger", None) is not None:
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=bool(getattr(transfer, "success", True)),
+                )
+            else:
+                self.complete_load(transfer.keys, transfer.req_context)
+        pending = self.has_pending_work()
+        stats = self.get_stats() if _HAS_VLLM_OFFLOAD else None
+        if _StepResult is not None:
+            return _StepResult(pending=pending, events=[], stats=stats)
+        return {"pending": pending, "events": [], "stats": stats}
 
     def get_load_source(self, key: Any, req_context: Any) -> Any:
         return _CacheHitSource.DISK if _HAS_VLLM_OFFLOAD else "DISK"
@@ -3011,7 +3069,25 @@ class SparkNVMeOffloadingSpec(_OffloadingSpec):  # type: ignore[misc]
         self.verify_crc = bool(extra.get("verify_crc", True))
         self.register_cuda = bool(extra.get("register_cuda", True))
         self.cpuset = extra.get("cpuset")
-        self.namespace = str(extra.get("namespace", "ds41v2"))
+        base_ns = str(extra.get("namespace", "ds41v2"))
+        tpb = getattr(self, "tokens_per_block", None)
+        _LEGACY_DS41_TPB = (
+            128, 128, 128, 128, 128, 128, 128, 256,
+            64, 64, 64,
+            128, 128, 128, 128, 128, 128, 128, 128,
+        )
+        if (
+            "namespace" not in extra
+            and isinstance(tpb, tuple)
+            and len(tpb) > 0
+            and tpb != _LEGACY_DS41_TPB
+        ):
+            layout_tag = hashlib.sha256(
+                ",".join(str(x) for x in tpb).encode("utf-8")
+            ).hexdigest()[:8]
+            self.namespace = f"{base_ns}:g{layout_tag}"
+        else:
+            self.namespace = base_ns
         self._shared_tier = SharedTierKVClient.from_env(
             extra=extra, verify_crc=self.verify_crc
         )
@@ -3156,6 +3232,15 @@ def install_nvme_kv_connector_hook(
     registered = False
     if offloading_spec_factory_cls is not None:
         reg = getattr(offloading_spec_factory_cls, "_registry", {})
+        # Always register collision-free TrellisMXNVMeOffloadingSpec (for spark-ds41f-1221
+        # where upstream spark_ds41 registers its own SparkNVMeOffloadingSpec), and keep
+        # SparkNVMeOffloadingSpec registered on 1209/legacy builds when unclaimed.
+        if "TrellisMXNVMeOffloadingSpec" not in reg:
+            offloading_spec_factory_cls.register_spec(
+                "TrellisMXNVMeOffloadingSpec",
+                "spark_ds41_trellismx.nvme_kv_connector",
+                "SparkNVMeOffloadingSpec",
+            )
         if "SparkNVMeOffloadingSpec" not in reg:
             offloading_spec_factory_cls.register_spec(
                 "SparkNVMeOffloadingSpec",
