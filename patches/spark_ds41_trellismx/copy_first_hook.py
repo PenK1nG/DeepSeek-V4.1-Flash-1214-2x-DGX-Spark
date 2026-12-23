@@ -35,7 +35,10 @@ import logging
 import os
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib-only CPU CI
+    np = None
 
 logger = logging.getLogger(__name__)
 
@@ -93,10 +96,15 @@ def should_skip_dspark_for_copy_first(
         if min_scheduled_override > 0
         else int(base_draft_steps) + 1
     )
-    arr = np.asarray(sched[:num_reqs])
-    if arr.size != num_reqs:
+    if np is not None:
+        arr = np.asarray(sched[:num_reqs])
+        if arr.size != num_reqs:
+            return False
+        return bool(np.all(arr > threshold))
+    vals = list(sched[:num_reqs])
+    if len(vals) != num_reqs:
         return False
-    return bool(np.all(arr > threshold))
+    return all(int(v) > threshold for v in vals)
 
 
 def install_copy_first_hook(speculator_cls: Any | None = None) -> bool:
