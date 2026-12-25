@@ -1,0 +1,36 @@
+{
+  "version": "v0.7.0",
+  "track": "kernels",
+  "base_image": "deepseek-v41-1214-spark:v0.6.2",
+  "base_image_digest": "sha256:aea4bb00cd08eca00e0963ad482a0ad5edfdb6cf381c375c25c505101c25c3da",
+  "files": [
+    {
+      "source": "patches/v070_upstream/grouped_fc2_grid376.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/_shared/p8/kernels/grouped_fc2_grid376.py",
+      "base_v062_sha256": "9218b23da71af72c78db9279a15bf9f07c786413ff4a200983bd83a03871564b",
+      "feature_flags": ["SPARK_V070_FC2_STRIP"],
+      "description": "v0.7.0 Wave-2 SPARK_V070_FC2_STRIP=1: generalize P8CoupledPrefillFC2Kernel.launch_strip to tiles_per_strip in {4, 8} (512-col for M<=2560, 1024-col for M=2561..8320) and add _P8ColdM16FromM64FC2Kernel.launch_strip with per-strip zeroed work-stealing counter slots"
+    },
+    {
+      "source": "patches/v070_upstream/p8_decode_prologue.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/_shared/p8/kernels/route_hoist_dynamic.py",
+      "base_v062_sha256": "2d7b60c1f0bfad5096ac95efb08efa351df383a6e40fdb40dba12e166a693784",
+      "feature_flags": ["SPARK_V070_RP2_HIST", "SPARK_V070_RESERVE_SMS", "SPARK_V070_FC2_STRIP"],
+      "description": "v0.7.0 Wave-1/2 SPARK_V070_RP2_HIST=1 O(1) 4-warp match.any.sync.b32 + SMEM histogram decode prologue (exact (bucket, leader_j) order), SPARK_V070_RESERVE_SMS plumbing, 32-slot prologue counter tail zeroing, and MODE_FC1_ONLY/MODE_FC2_STRIP dispatch"
+    },
+    {
+      "source": "patches/v070_upstream/indexer.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/indexer.py",
+      "base_v062_sha256": "9efb62e69b8109c5d3d6cc56b06eefcdea5ee6cd9c9ee68ea1306399456775eb",
+      "feature_flags": ["SPARK_V070_INDEX_STRIP"],
+      "description": "v0.7.0 Wave-2 SPARK_V070_INDEX_STRIP=1: 24 MiB L2-resident 32K-position strip BlockMax + TopK selector/merger (-248 MiB/rank scratch, 0-ULP global last-block 0xFF80 boost and L20 16384-candidate re-score)"
+    },
+    {
+      "source": "patches/v070_upstream/fused_wqa_wkv.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/attention.py",
+      "base_v062_sha256": "a1712841aa00ba99502765d40792b0d0a540cac760223e7557d64605a7bc611e",
+      "feature_flags": ["SPARK_V070_WQA_MESH"],
+      "description": "v0.7.0 Wave-2 SPARK_V070_WQA_MESH=1: DirectMesh Stage-A mxfp8_gemm_decode_roce + Stage-B attention_front_roce_ag_kernel decode AllGather fusion overlapped with aux_stream indexer.weights_proj / compressor._project_local"
+    }
+  ]
+}

@@ -588,33 +588,56 @@ class SparkSchedulerMixin:
         return segments[0]
 
     def _spark_select_preemption_victim(self, current_request: "Request") -> "Request":
-        """Pick the preemption victim, preferring non-paused requests over
-        ``self._paused_prefill`` to preserve its GPU carry when possible."""
+        """Pick the preemption victim, preferring non-paused lower-priority
+        requests over ``self._paused_prefill`` while never preempting any
+        request with higher priority than ``current_request``."""
         from vllm.v1.core.sched.request_queue import SchedulingPolicy
 
         paused = getattr(self, "_paused_prefill", None)
-        if paused is not None:
-            paused_id = paused.req_id
-            non_paused_others = [
-                r
-                for r in self.running
-                if r.request_id != paused_id and r is not current_request
-            ]
-            if non_paused_others:
-                if self.policy == SchedulingPolicy.PRIORITY:
+        if self.policy == SchedulingPolicy.PRIORITY:
+            cur_key = (current_request.priority, current_request.arrival_time)
+            if paused is not None:
+                paused_id = paused.req_id
+                non_paused_lower = [
+                    r
+                    for r in self.running
+                    if r.request_id != paused_id
+                    and r is not current_request
+                    and (r.priority, r.arrival_time) > cur_key
+                ]
+                if non_paused_lower:
                     return max(
-                        non_paused_others,
+                        non_paused_lower,
                         key=lambda r: (r.priority, r.arrival_time),
                     )
-                return non_paused_others[-1]
-            for r in self.running:
-                if r.request_id == paused_id and r is not current_request:
-                    return r
-        if self.policy == SchedulingPolicy.PRIORITY:
+                for r in self.running:
+                    if (
+                        r.request_id == paused_id
+                        and r is not current_request
+                        and (r.priority, r.arrival_time) > cur_key
+                    ):
+                        return r
+                return current_request
             return max(
                 self.running,
-                key=lambda r: (r.priority, r.arrival_time),
+                key=lambda r: (r.priority, r.arrival_time, r is current_request),
             )
+
+        if paused is not None:
+            paused_id = paused.req_id
+            try:
+                cur_idx = self.running.index(current_request)
+            except ValueError:
+                cur_idx = 0
+            lower_tail = self.running[cur_idx + 1 :]
+            non_paused_tail = [
+                r for r in lower_tail if r.request_id != paused_id
+            ]
+            if non_paused_tail:
+                return non_paused_tail[-1]
+            if lower_tail:
+                return lower_tail[-1]
+            return current_request
         return self.running[-1]
 
     def _spark_schedule_paused_prefill_segment(

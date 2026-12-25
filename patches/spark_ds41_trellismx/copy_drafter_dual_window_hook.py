@@ -1,51 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
-"""v0.6.2 Dual-Window CopyDrafter Hook — Generation-Safe Pinned 2-Stride Head Prefix Index.
+"""Dual-Window CopyDrafter Hook — Pinned 2-Stride Head Prefix & v0.7.0 524K 18-Bit Index.
 
-Why ``> 32K`` contexts lost short tool-schema / DSML / code-signature matches:
-  - In ``spark_ds41.sampling.tilelang_copy``, contexts ``<= 32,768`` tokens
-    (``_DENSE_SCAN_LIMIT``) are scanned densely across the entire prompt.
-  - Once ``total_len > 32,768`` (median production prompt is 59.5K-87.4K),
-    stock ``tilelang_copy`` dense-scans ONLY the trailing ``_RECENT_WINDOW``
-    (``16,384``) tokens and falls back to an **8-stride 8-gram** hash table
-    over ``[0 .. total_len - 16,384)``.
-  - An 8-stride 8-gram index only guarantees hitting exact matches of length
-    ``>= 15..16`` tokens, missing ``8..15``-token tool-schema parameter names,
-    JSON structural headers, DSML tags, and function signatures defined in the
-    pinned system/tool prefix ``[0 .. 16,384)``.
-
-Architecture (100% lossless, zero host sync on GPU, pure-stdlib CPU CI safe):
-  - Opt-in via ``SPARK_COPY_DRAFTER_DUAL_WINDOW=1`` (default ``0`` / ``False``
-    until ``.198`` GPU arm qualification completes).
-  - Allocates a strictly per-slot 2-stride 6-gram head prefix hash table:
-    ``[max_reqs, 32768, 4]`` ``int32`` (+1 discard sink slot) = **512 KiB/slot**
-    (**5.00 MiB** total for ``max_reqs=10``).
-  - Every ``>= 7``-token match (and therefore every ``>= 8``-token
-    ``SPLICE_MIN_MATCH`` / ``min_match`` match) ending at ``e`` contains a
-    2-aligned 6-gram ending at ``a = (e // 2) * 2`` with ``delta = e - a in {0, 1}``.
-  - **Generation-Safe Slot Isolation**:
-    Each 32-bit positive table entry packs ``(gen << 14) | (a >> 1)`` where
-    ``a in [0, 16382]`` (``a >> 1 in [0, 8191]``, 13 bits) and ``gen in [1, 65535]``
-    (16 bits). ``CopyDrafter.apply_staged_writes`` bumps ``gen`` on slot reuse
-    (clearing the 512 KiB row only on 16-bit wraparound) — zero cross-request
-    sharing and zero stale-slot attribution!
-  - **Strict ``[head | gap | tail]`` Boundary Isolation**:
-    For ``total_len > _DENSE_SCAN_LIMIT (32,768)``, ``head_limit = min(head_window,
-    total_len - recent_window)`` (``<= 16,384``).
-    Every indexed 6-gram AND every matched suffix + ``lookahead`` continuation
-    satisfies:
-      ``0 <= e - run < e < e + lookahead <= head_limit <= total_len - recent_window``
-    so **ZERO n-grams and ZERO drafted continuation tokens can EVER cross the
-    ``[0 .. head_limit) | [gap] | [total_len - recent_window .. total_len)``
-    boundary!**
-  - **Zero-Sync GPU Tensor Indexing & Probe**:
-    * Identity-keyed ``id(hash_table)`` weakref registry (never invokes
-      multi-element tensor ``==``).
-    * Reverse ``cummin`` per-bucket run-end propagation + single injective
-      ``scatter_`` into ``[32768 * 4 + 1]`` (zero boolean-mask GPU->CPU syncs,
-      100% exact 4-way bucket population).
-    * Negative ``idx_mapping`` slot ``-1`` (incomplete prefill rows from
-      ``model_runner``) clamped before every gather and masked out through
-      writeback.
+Modes (both 100% lossless, zero host sync on GPU, pure-stdlib CPU CI safe):
+  1. ``v0.6.2`` Head-Window Mode (``SPARK_COPY_DRAFTER_DUAL_WINDOW=1``,
+     ``SPARK_V070_COPY_524K=0``):
+     - Per-slot 2-stride 6-gram head prefix hash table ``[max_reqs, 32768, 4]``
+       ``int32`` (**512 KiB/slot**, **5.00 MiB** @ 10 slots).
+     - Packs ``(gen16 << 14) | (a >> 1)`` for ``a in [0, 16382]`` and
+       ``gen in [1, 65535]``, indexing strictly ``[0, head_limit)`` where
+       ``head_limit = min(16384, total_len - 16384)``.
+  2. ``v0.7.0`` Wave-2 524K 18-Bit Stride-2 Mode (``SPARK_V070_COPY_524K=1``):
+     - Reuses the exact same ``[max_reqs, 32768, 4]`` ``int32`` (**5.00 MiB**
+       @ 10 slots, zero extra table allocation!) repacked as
+       ``(gen13 << 18) | (a >> 1)``:
+       * **18 position bits** with stride 2 cover ``a in [0, 524,286]``
+         (``(a >> 1) in [0, 262,143]``) with explicit ``delta in {0, 1}``
+         odd-position handling covering all even & odd match ends ``<= 524,286``.
+       * **13 positive generation bits** (``gen in [1, 8191]``): clears the slot's
+         512 KiB hash row BEFORE wrapping ``8191 -> 1``.
+       * **Strict Dual-Window Isolation (Zero Cross-Window N-Grams)**:
+         Window 0 indexes ``[0, head_limit)`` (``6 <= a <= head_limit - lookahead``);
+         Window 1 indexes ``[head_window, total_len - recent_window)`` starting
+         strictly at ``a >= aligned_even_ceil(head_window + 6)`` so no 6-gram,
+         matched suffix, or drafted ``lookahead`` continuation ever crosses
+         ``0``, ``head_window``, or ``total_len - recent_window``.
+       * **Invalid ``-1`` Slot Masking & Full Match Verification**:
+         Negative ``idx_mapping`` slots (``-1`` incomplete prefills) are clamped
+         before gathers and masked out through writeback; every hash hit performs
+         full token-by-token suffix verification (including ``e - 1`` at odd
+         ``delta = 1`` positions) before scoring.
+       * Dispatches fused CUDA-graph-safe TileLang ``copy_index_524k`` +
+         ``copy_probe_524k`` kernels when available on CUDA, with a 100%
+         bit-identical PyTorch tensor fallback for CPU differential testing.
 """
 
 from __future__ import annotations
@@ -91,6 +77,15 @@ HEAD_TABLE_FLAT_ENTRIES = HEAD_HASH_BUCKETS * HEAD_HASH_WAYS
 HEAD_POS_SHIFT = 14
 HEAD_POS_MASK = (1 << HEAD_POS_SHIFT) - 1
 HEAD_MAX_GEN = 65535
+
+# v0.7.0 524K 18-bit stride-2 geometry (31 positive int32 bits = 13-bit gen + 18-bit pos)
+COPY_524K_POS_BITS = 18
+COPY_524K_POS_MASK = (1 << COPY_524K_POS_BITS) - 1  # 0x3FFFF = 262,143
+COPY_524K_MAX_ANCHOR = COPY_524K_POS_MASK << 1  # 524,286
+COPY_524K_GEN_BITS = 31 - COPY_524K_POS_BITS  # 13
+COPY_524K_MAX_GEN = (1 << COPY_524K_GEN_BITS) - 1  # 8,191
+COPY_524K_STATE_COLS = 2  # (head_indexed_upto, mid_indexed_upto)
+
 DEFAULT_MAX_VERIFY_LEN = 64
 
 _HASH_PRIMES = (
@@ -103,8 +98,10 @@ _HASH_PRIMES = (
 )
 
 _HOOK_INSTALLED: bool = False
+_INSTALLED_524K: bool = False
 _PATCHED_DRAFTER_ATTR = "_ds41_1214_dual_window_drafter_patched"
 _PATCHED_MATCH_ATTR = "_ds41_1214_dual_window_match_patched"
+_ACTIVE_CFG_ATTR = "_ds41_1214_dual_window_cfg"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -121,15 +118,37 @@ def _env_int(name: str, default: int) -> int:
     return int(raw.strip())
 
 
+def _aligned_mid_first_anchor(head_window_tokens: int) -> int:
+    """Lowest 2-aligned 6-gram anchor whose 6 tokens lie 100% inside ``[head_window_tokens, ...)``."""
+    return ((int(head_window_tokens) + HEAD_GRAM + HEAD_STRIDE - 1) // HEAD_STRIDE) * HEAD_STRIDE
+
+
 @dataclass(frozen=True)
 class DualWindowCopyConfig:
-    """Configuration for the pinned 2-stride ``[0..16,384)`` head prefix index."""
+    """Configuration for the pinned 2-stride head / 524K prefix index."""
 
     enabled: bool = False
+    enable_524k: bool = False
     head_window_tokens: int = HEAD_WINDOW_TOKENS
     recent_window_tokens: int = RECENT_DENSE_WINDOW
     dense_scan_limit: int = DENSE_SCAN_LIMIT
     max_verify_len: int = DEFAULT_MAX_VERIFY_LEN
+
+    @property
+    def pos_bits(self) -> int:
+        return COPY_524K_POS_BITS if self.enable_524k else HEAD_POS_SHIFT
+
+    @property
+    def pos_mask(self) -> int:
+        return COPY_524K_POS_MASK if self.enable_524k else HEAD_POS_MASK
+
+    @property
+    def max_anchor(self) -> int:
+        return COPY_524K_MAX_ANCHOR if self.enable_524k else (self.head_window_tokens - HEAD_STRIDE)
+
+    @property
+    def max_gen(self) -> int:
+        return COPY_524K_MAX_GEN if self.enable_524k else HEAD_MAX_GEN
 
     @classmethod
     def from_env(cls) -> "DualWindowCopyConfig":
@@ -144,8 +163,11 @@ class DualWindowCopyConfig:
             16,
             min(256, _env_int("SPARK_COPY_DRAFTER_HEAD_MAX_VERIFY", DEFAULT_MAX_VERIFY_LEN)),
         )
+        enable_524k = _env_bool("SPARK_V070_COPY_524K", False)
+        dual_win = _env_bool("SPARK_COPY_DRAFTER_DUAL_WINDOW", False)
         return cls(
-            enabled=_env_bool("SPARK_COPY_DRAFTER_DUAL_WINDOW", False),
+            enabled=bool(dual_win or enable_524k),
+            enable_524k=enable_524k,
             head_window_tokens=head_win,
             recent_window_tokens=RECENT_DENSE_WINDOW,
             dense_scan_limit=DENSE_SCAN_LIMIT,
@@ -160,6 +182,7 @@ class DualWindowCopyStats:
     generation_wraps: int = 0
     match_probes: int = 0
     head_hits: int = 0
+    mid_524k_hits: int = 0
 
 
 _STATS = DualWindowCopyStats()
@@ -175,6 +198,7 @@ def reset_copy_drafter_dual_window_stats() -> None:
     _STATS.generation_wraps = 0
     _STATS.match_probes = 0
     _STATS.head_hits = 0
+    _STATS.mid_524k_hits = 0
 
 
 def compute_head_limit(
@@ -191,6 +215,22 @@ def compute_head_limit(
     if non_tail_end <= 0:
         return 0
     return min(int(head_window_tokens), non_tail_end)
+
+
+def compute_mid_window_bounds(
+    total_len: int,
+    *,
+    head_window_tokens: int = HEAD_WINDOW_TOKENS,
+    recent_window_tokens: int = RECENT_DENSE_WINDOW,
+    dense_scan_limit: int = DENSE_SCAN_LIMIT,
+) -> tuple[int, int]:
+    """Return ``(mid_start, mid_end)`` for Window 1 ``[head_window, total_len - recent_window)``."""
+    if int(total_len) <= int(dense_scan_limit):
+        return 0, 0
+    non_tail_end = int(total_len) - int(recent_window_tokens)
+    if non_tail_end <= int(head_window_tokens):
+        return 0, 0
+    return int(head_window_tokens), non_tail_end
 
 
 def hash_6gram_py(tokens_rev6: Sequence[int]) -> int:
@@ -220,7 +260,7 @@ def unpack_copy_score(score: int, lookahead: int) -> tuple[int, int]:
 
 
 class DualWindowHeadIndex:
-    """Pure-Python generation-safe 2-stride ``[0..head_window)`` head prefix index & matcher.
+    """Pure-Python generation-safe 2-stride prefix index & matcher (16K head & v0.7.0 524K dual-window).
 
     Bit-exact reference engine used by offline stdlib-only CPU CI unit tests and
     tensor differential verification. Memory footprint matches the GPU layout:
@@ -242,61 +282,57 @@ class DualWindowHeadIndex:
         ]
         self._slot_gen: list[int] = [1] * self.max_reqs
         self._indexed_upto: list[int] = [0] * self.max_reqs
+        self._mid_indexed_upto: list[int] = [0] * self.max_reqs
 
     @property
     def slot_generations(self) -> tuple[int, ...]:
         return tuple(self._slot_gen)
 
-    def reset_slot(self, slot: int) -> int:
-        """Advance ``slot``'s 16-bit generation tag so prior request entries become invisible."""
+    def reset_slot(self, slot: int, *, force_advance: bool = False) -> int:
+        """Advance ``slot``'s generation tag (clearing table BEFORE 13-bit / 16-bit wrap)."""
         if not (0 <= slot < self.max_reqs):
             raise IndexError(f"slot {slot} out of range [0, {self.max_reqs})")
         _STATS.slot_resets += 1
-        if self._indexed_upto[slot] > 0:
+        has_entries = (
+            force_advance
+            or self._indexed_upto[slot] > 0
+            or self._mid_indexed_upto[slot] > 0
+        )
+        if has_entries:
+            max_gen = self.config.max_gen
             nxt = self._slot_gen[slot] + 1
-            if nxt > HEAD_MAX_GEN:
-                nxt = 1
-                _STATS.generation_wraps += 1
+            if nxt > max_gen:
+                # Clear the slot's entire 512 KiB hash row BEFORE wrapping generation to 1
                 self._table[slot] = [
                     [0] * HEAD_HASH_WAYS for _ in range(HEAD_HASH_BUCKETS)
                 ]
+                nxt = 1
+                _STATS.generation_wraps += 1
             self._slot_gen[slot] = nxt
             self._indexed_upto[slot] = 0
+            self._mid_indexed_upto[slot] = 0
         return self._slot_gen[slot]
 
-    def index_slot(
+    def _insert_anchor_range(
         self,
         slot: int,
         tokens: Sequence[int],
-        total_len: int | None = None,
-        *,
-        lookahead: int = 31,
+        start_a: int,
+        end_a: int,
     ) -> int:
-        """Incrementally index 2-aligned 6-grams strictly inside ``[0, head_limit - lookahead]``."""
-        if not self.config.enabled:
+        pos_bits = self.config.pos_bits
+        pos_mask = self.config.pos_mask
+        max_anchor = self.config.max_anchor
+        capped_end = min(int(end_a), int(max_anchor))
+        if start_a > capped_end:
             return 0
-        eff_len = len(tokens) if total_len is None else min(len(tokens), int(total_len))
-        head_limit = compute_head_limit(
-            eff_len,
-            head_window_tokens=self.config.head_window_tokens,
-            recent_window_tokens=self.config.recent_window_tokens,
-            dense_scan_limit=self.config.dense_scan_limit,
-        )
-        max_anchor_end = head_limit - int(lookahead)
-        if max_anchor_end < HEAD_GRAM:
-            return 0
-        start_a = max(
-            HEAD_GRAM, ((self._indexed_upto[slot] + 1) // HEAD_STRIDE) * HEAD_STRIDE
-        )
-        if start_a % HEAD_STRIDE != 0:
-            start_a += 1
-        if start_a > max_anchor_end:
-            return 0
-
-        gen_tag = self._slot_gen[slot] << HEAD_POS_SHIFT
+        gen_tag = self._slot_gen[slot] << pos_bits
         slot_tbl = self._table[slot]
         inserted = 0
-        for a in range(start_a, max_anchor_end + 1, HEAD_STRIDE):
+        for a in range(start_a, capped_end + 1, HEAD_STRIDE):
+            pos_code = a >> 1
+            if pos_code > pos_mask:
+                break
             rev6 = (
                 tokens[a - 1],
                 tokens[a - 2],
@@ -306,9 +342,8 @@ class DualWindowHeadIndex:
                 tokens[a - 6],
             )
             bkt = hash_6gram_py(rev6)
-            packed = gen_tag | ((a >> 1) & HEAD_POS_MASK)
+            packed = gen_tag | pos_code
             ways = slot_tbl[bkt]
-            # Keep the 4 largest entries (latest positions of highest generation)
             carry = packed
             for w in range(HEAD_HASH_WAYS):
                 cur = ways[w]
@@ -317,7 +352,76 @@ class DualWindowHeadIndex:
                 elif carry == cur:
                     break
             inserted += 1
-        self._indexed_upto[slot] = max_anchor_end
+        return inserted
+
+    def index_slot(
+        self,
+        slot: int,
+        tokens: Sequence[int],
+        total_len: int | None = None,
+        *,
+        lookahead: int = 31,
+    ) -> int:
+        """Incrementally index 2-aligned 6-grams strictly inside isolated windows."""
+        if not self.config.enabled or slot < 0 or slot >= self.max_reqs:
+            return 0
+        eff_len = len(tokens) if total_len is None else min(len(tokens), int(total_len))
+        head_limit = compute_head_limit(
+            eff_len,
+            head_window_tokens=self.config.head_window_tokens,
+            recent_window_tokens=self.config.recent_window_tokens,
+            dense_scan_limit=self.config.dense_scan_limit,
+        )
+        inserted = 0
+
+        # Window 0 (W_head): [0, head_limit), anchors in [6, head_limit - lookahead]
+        head_max_end = head_limit - int(lookahead)
+        if head_max_end >= HEAD_GRAM:
+            head_end_a = min(
+                (head_max_end // HEAD_STRIDE) * HEAD_STRIDE,
+                self.config.max_anchor,
+            )
+            start_head_a = max(
+                HEAD_GRAM,
+                ((self._indexed_upto[slot] // HEAD_STRIDE) + 1) * HEAD_STRIDE
+                if self._indexed_upto[slot] > 0
+                else HEAD_GRAM,
+            )
+            if start_head_a <= head_end_a:
+                inserted += self._insert_anchor_range(
+                    slot, tokens, start_head_a, head_end_a
+                )
+                self._indexed_upto[slot] = head_end_a
+
+        # Window 1 (W_mid, v0.7.0 524K 18-bit mode): [head_window, non_tail_end)
+        # Strictly forbids cross-window 6-grams across head_window!
+        if self.config.enable_524k:
+            mid_start, mid_end = compute_mid_window_bounds(
+                eff_len,
+                head_window_tokens=self.config.head_window_tokens,
+                recent_window_tokens=self.config.recent_window_tokens,
+                dense_scan_limit=self.config.dense_scan_limit,
+            )
+            if mid_end > mid_start:
+                mid_first_valid = _aligned_mid_first_anchor(mid_start)
+                mid_max_end = mid_end - int(lookahead)
+                if mid_max_end >= mid_first_valid:
+                    mid_end_a = min(
+                        (mid_max_end // HEAD_STRIDE) * HEAD_STRIDE,
+                        self.config.max_anchor,
+                    )
+                    start_mid_a = max(
+                        mid_first_valid,
+                        ((self._mid_indexed_upto[slot] // HEAD_STRIDE) + 1) * HEAD_STRIDE
+                        if self._mid_indexed_upto[slot] > 0
+                        else mid_first_valid,
+                    )
+                    if start_mid_a <= mid_end_a:
+                        inserted += self._insert_anchor_range(
+                            slot, tokens, start_mid_a, mid_end_a
+                        )
+                        self._mid_indexed_upto[slot] = mid_end_a
+
         if inserted > 0:
             _STATS.indexed_slots += 1
         return inserted
@@ -331,7 +435,8 @@ class DualWindowHeadIndex:
         min_match: int = 8,
         lookahead: int = 31,
     ) -> tuple[int, int, int]:
-        """Probe ``slot``'s head prefix index and return ``(best_score, best_run, best_source_end)``."""
+        """Probe ``slot``'s 2-stride index (explicit ``delta in {0, 1}`` odd/even positions)
+        and return ``(best_score, best_run, best_source_end)``."""
         if not self.config.enabled or slot < 0 or slot >= self.max_reqs:
             return -1, 0, -1
         eff_len = len(tokens) if total_len is None else min(len(tokens), int(total_len))
@@ -341,19 +446,35 @@ class DualWindowHeadIndex:
             recent_window_tokens=self.config.recent_window_tokens,
             dense_scan_limit=self.config.dense_scan_limit,
         )
-        if head_limit < int(min_match) + int(lookahead):
+        mid_start, mid_end = (
+            compute_mid_window_bounds(
+                eff_len,
+                head_window_tokens=self.config.head_window_tokens,
+                recent_window_tokens=self.config.recent_window_tokens,
+                dense_scan_limit=self.config.dense_scan_limit,
+            )
+            if self.config.enable_524k
+            else (0, 0)
+        )
+        head_usable = head_limit >= int(min_match) + int(lookahead)
+        mid_usable = (mid_end - mid_start) >= int(min_match) + int(lookahead)
+        if not head_usable and not mid_usable:
             return -1, 0, -1
 
-        if self._indexed_upto[slot] < head_limit - int(lookahead):
-            self.index_slot(slot, tokens, eff_len, lookahead=lookahead)
+        self.index_slot(slot, tokens, eff_len, lookahead=lookahead)
 
         _STATS.match_probes += 1
+        pos_bits = self.config.pos_bits
+        pos_mask = self.config.pos_mask
         cur_gen = self._slot_gen[slot]
         slot_tbl = self._table[slot]
         max_ver = min(self.config.max_verify_len, eff_len)
+        head_win = int(self.config.head_window_tokens)
+        mid_first_valid = _aligned_mid_first_anchor(head_win)
         best_score = -1
         best_run = 0
         best_end = -1
+        best_in_mid = False
 
         for delta in (0, 1):
             q_end = eff_len - delta
@@ -369,15 +490,24 @@ class DualWindowHeadIndex:
             )
             bkt = hash_6gram_py(rev6)
             for entry in slot_tbl[bkt]:
-                if (entry >> HEAD_POS_SHIFT) != cur_gen:
+                if (entry >> pos_bits) != cur_gen:
                     continue
-                a = (entry & HEAD_POS_MASK) << 1
+                a = (entry & pos_mask) << 1
+                if a < head_win:
+                    win_start = 0
+                    win_end = head_limit
+                elif self.config.enable_524k and a >= mid_first_valid:
+                    win_start = mid_start
+                    win_end = mid_end
+                else:
+                    continue
                 e = a + delta
-                if e < int(min_match) or (e + int(lookahead)) > head_limit:
+                if e < win_start + int(min_match) or (e + int(lookahead)) > win_end:
                     continue
+                # Full token-by-token verification starting at k=0 (including odd e-1)
                 if tokens[e - 1] != tokens[eff_len - 1] or tokens[e - 2] != tokens[eff_len - 2]:
                     continue
-                limit_run = min(max_ver, e, eff_len - e)
+                limit_run = min(max_ver, e - win_start, eff_len - e)
                 run = 2
                 while run < limit_run and tokens[e - 1 - run] == tokens[eff_len - 1 - run]:
                     run += 1
@@ -387,14 +517,43 @@ class DualWindowHeadIndex:
                         best_score = score
                         best_run = run
                         best_end = e
+                        best_in_mid = a >= mid_first_valid
 
         if best_score >= 0:
-            _STATS.head_hits += 1
+            if best_in_mid:
+                _STATS.mid_524k_hits += 1
+            else:
+                _STATS.head_hits += 1
         return best_score, best_run, best_end
 
 
+class Copy524KStride2Index(DualWindowHeadIndex):
+    """Convenience constructor for the v0.7.0 524K 18-bit stride-2 CopyDrafter index."""
+
+    def __init__(
+        self,
+        max_reqs: int = 10,
+        *,
+        head_window_tokens: int = HEAD_WINDOW_TOKENS,
+        recent_window_tokens: int = RECENT_DENSE_WINDOW,
+        dense_scan_limit: int = DENSE_SCAN_LIMIT,
+        max_verify_len: int = DEFAULT_MAX_VERIFY_LEN,
+    ) -> None:
+        super().__init__(
+            max_reqs=max_reqs,
+            config=DualWindowCopyConfig(
+                enabled=True,
+                enable_524k=True,
+                head_window_tokens=head_window_tokens,
+                recent_window_tokens=recent_window_tokens,
+                dense_scan_limit=dense_scan_limit,
+                max_verify_len=max_verify_len,
+            ),
+        )
+
+
 class _DualWindowGpuTable:
-    """Zero-host-sync GPU tensor head-window hash table ``[max_reqs, 32768, 4]`` ``int32`` (5.0 MiB @ 10 slots)."""
+    """Zero-host-sync GPU tensor hash table ``[max_reqs, 32768, 4]`` ``int32`` (5.0 MiB @ 10 slots)."""
 
     def __init__(
         self,
@@ -408,21 +567,34 @@ class _DualWindowGpuTable:
         self.max_reqs = max(1, int(max_reqs))
         self.device = device
         self.config = config
-        # Trailing +1 int32 slot is the discard sink for way_rank >= 4 during single-scatter indexing
-        self._table_flat = torch_mod.zeros(
-            (self.max_reqs, HEAD_TABLE_FLAT_ENTRIES + 1),
+        # Contiguous 1D backing slab with +1 trailing int32 discard sink at index
+        # max_reqs * HEAD_TABLE_FLAT_ENTRIES so table_2d has exact dense stride (131072, 1).
+        self._storage_1d = torch_mod.zeros(
+            (self.max_reqs * HEAD_TABLE_FLAT_ENTRIES + 1,),
             dtype=torch_mod.int32,
             device=device,
         )
-        self.table = self._table_flat[:, :HEAD_TABLE_FLAT_ENTRIES].view(
+        self.table_2d = self._storage_1d[
+            : self.max_reqs * HEAD_TABLE_FLAT_ENTRIES
+        ].view(self.max_reqs, HEAD_TABLE_FLAT_ENTRIES)
+        assert self.table_2d.is_contiguous(), self.table_2d.stride()
+        self.table = self.table_2d.view(
             self.max_reqs, HEAD_HASH_BUCKETS, HEAD_HASH_WAYS
         )
         self.slot_gen_gpu = torch_mod.ones(
             (self.max_reqs,), dtype=torch_mod.int32, device=device
         )
+        # Per-slot (head_indexed_upto, mid_indexed_upto) for incremental 524K indexing
+        self.state_524k_gpu = torch_mod.zeros(
+            (self.max_reqs, COPY_524K_STATE_COLS),
+            dtype=torch_mod.int32,
+            device=device,
+        )
         self.host_slot_gen: list[int] = [1] * self.max_reqs
-        # Generation-qualified indexed state: slot s is indexed for current request iff host_indexed_gen[s] == host_slot_gen[s]
         self.host_indexed_gen: list[int] = [0] * self.max_reqs
+        self.host_head_upto: list[int] = [0] * self.max_reqs
+        self.host_mid_upto: list[int] = [0] * self.max_reqs
+        self.host_slot_dirty: list[bool] = [False] * self.max_reqs
 
         max_ver = config.max_verify_len
         self._ver_offsets = torch_mod.arange(max_ver, dtype=torch_mod.int64, device=device)
@@ -466,26 +638,128 @@ class _DualWindowGpuTable:
         if not slots:
             return
         torch_mod = self._torch
+        max_gen = self.config.max_gen
         wrap_slots: list[int] = []
+        reset_slots: list[int] = []
+        seen_slots: set[int] = set()
         changed = False
-        for s in slots:
-            if 0 <= s < self.max_reqs:
-                _STATS.slot_resets += 1
-                if self.host_indexed_gen[s] != 0:
-                    nxt = self.host_slot_gen[s] + 1
-                    if nxt > HEAD_MAX_GEN:
-                        nxt = 1
-                        wrap_slots.append(s)
-                        _STATS.generation_wraps += 1
-                    self.host_slot_gen[s] = nxt
-                    self.host_indexed_gen[s] = 0
-                    changed = True
+        for raw_s in slots:
+            s = int(raw_s)
+            if not (0 <= s < self.max_reqs) or s in seen_slots:
+                continue
+            seen_slots.add(s)
+            _STATS.slot_resets += 1
+            # Under CUDA Graph replay, 524K TileLang kernels mutate table_2d/state_524k_gpu
+            # on device without running Python wrappers, so advance recycled 524K slots unconditionally.
+            was_used = (
+                bool(self.config.enable_524k)
+                or self.host_indexed_gen[s] != 0
+                or self.host_slot_dirty[s]
+                or self.host_head_upto[s] > 0
+                or self.host_mid_upto[s] > 0
+            )
+            if was_used:
+                nxt = self.host_slot_gen[s] + 1
+                if nxt > max_gen:
+                    nxt = 1
+                    wrap_slots.append(s)
+                    _STATS.generation_wraps += 1
+                self.host_slot_gen[s] = nxt
+                self.host_indexed_gen[s] = 0
+                self.host_head_upto[s] = 0
+                self.host_mid_upto[s] = 0
+                self.host_slot_dirty[s] = False
+                reset_slots.append(s)
+                changed = True
+        # Clear wrapped hash rows and device cursors BEFORE publishing the new generation.
+        if wrap_slots:
+            idx_t = torch_mod.tensor(wrap_slots, dtype=torch_mod.int64, device=self.device)
+            self.table_2d.index_fill_(0, idx_t, 0)
+        if reset_slots:
+            rst_t = torch_mod.tensor(reset_slots, dtype=torch_mod.int64, device=self.device)
+            self.state_524k_gpu.index_fill_(0, rst_t, 0)
         if changed:
             gen_cpu = torch_mod.tensor(self.host_slot_gen, dtype=torch_mod.int32)
             self.slot_gen_gpu.copy_(gen_cpu, non_blocking=True)
-        if wrap_slots:
-            idx_t = torch_mod.tensor(wrap_slots, dtype=torch_mod.int64, device=self.device)
-            self._table_flat.index_fill_(0, idx_t, 0)
+
+    def _scatter_sorted_anchors_into_slot(
+        self,
+        slot: int,
+        anchors: Any,
+        history: Any,
+        *,
+        preserve_existing_ways: bool = False,
+    ) -> None:
+        torch_mod = self._torch
+        n_new = int(anchors.shape[0])
+        if n_new <= 0:
+            return
+        pos_bits = self.config.pos_bits
+        pos_mask = self.config.pos_mask
+        cur_gen = int(self.host_slot_gen[slot])
+        gram_pos = anchors[:, None] - self._gram_rev[None, :]  # [N, 6]
+        rev6 = history[slot, gram_pos]
+        buckets_new = self._hash6_tensor(rev6)
+        pos_codes = ((anchors >> 1) & pos_mask).to(torch_mod.int32)
+        packed_new = ((cur_gen << pos_bits) | pos_codes).to(torch_mod.int32)
+
+        if preserve_existing_ways:
+            uniq_b = torch_mod.unique(buckets_new)
+            exist_ways = self.table[slot].index_select(0, uniq_b)  # [U, 4]
+            # Existing ways are stored descending (way 0 largest); flip to ascending
+            exist_asc = exist_ways.flip(1).reshape(-1)  # [4*U]
+            exist_b = uniq_b.repeat_interleave(HEAD_HASH_WAYS)  # [4*U]
+            keep = (exist_asc >> pos_bits) == cur_gen
+            if bool(keep.any()):
+                buckets_all = torch_mod.cat((exist_b[keep], buckets_new), dim=0)
+                packed_all = torch_mod.cat((exist_asc[keep], packed_new), dim=0)
+                # Deduplicate identical (bucket, packed) pairs while keeping ascending packed order
+                order_p = torch_mod.argsort(packed_all, stable=True)
+                buckets_all = buckets_all[order_p]
+                packed_all = packed_all[order_p]
+            else:
+                buckets_all = buckets_new
+                packed_all = packed_new
+        else:
+            buckets_all = buckets_new
+            packed_all = packed_new
+
+        n_items = int(packed_all.shape[0])
+        idx_n = torch_mod.arange(n_items, dtype=torch_mod.int64, device=self.device)
+        global_sink_idx = self.max_reqs * HEAD_TABLE_FLAT_ENTRIES
+        slot_base = int(slot) * HEAD_TABLE_FLAT_ENTRIES
+
+        order = torch_mod.argsort(buckets_all, stable=True)
+        b_sorted = buckets_all[order]
+        p_sorted = packed_all[order]
+
+        if n_items > 1:
+            dedup_keep = torch_mod.ones((n_items,), dtype=torch_mod.bool, device=self.device)
+            dedup_keep[1:] = (b_sorted[1:] != b_sorted[:-1]) | (p_sorted[1:] != p_sorted[:-1])
+            if not bool(dedup_keep.all()):
+                b_sorted = b_sorted[dedup_keep]
+                p_sorted = p_sorted[dedup_keep]
+                n_items = int(p_sorted.shape[0])
+                idx_n = torch_mod.arange(n_items, dtype=torch_mod.int64, device=self.device)
+
+        is_run_end = torch_mod.ones((n_items,), dtype=torch_mod.bool, device=self.device)
+        if n_items > 1:
+            is_run_end[:-1] = b_sorted[:-1] != b_sorted[1:]
+        end_markers = torch_mod.where(
+            is_run_end,
+            idx_n,
+            torch_mod.full_like(idx_n, n_items),
+        )
+        run_end_idx = torch_mod.cummin(end_markers.flip(0), dim=0).values.flip(0)
+        way_rank = run_end_idx - idx_n
+
+        valid_way = (way_rank >= 0) & (way_rank < HEAD_HASH_WAYS)
+        flat_dst = torch_mod.where(
+            valid_way,
+            slot_base + b_sorted * HEAD_HASH_WAYS + way_rank,
+            torch_mod.full_like(b_sorted, global_sink_idx),
+        )
+        self._storage_1d.scatter_(0, flat_dst, p_sorted)
 
     def maybe_index_slots_eager(
         self,
@@ -493,59 +767,119 @@ class _DualWindowGpuTable:
         history: Any,
         lookahead: int,
     ) -> None:
-        """Populate 2-stride ``[0 .. head_window - lookahead]`` entries once per confirmed >32K slot.
-
-        Uses reverse ``cummin`` per-bucket run-end propagation and a single injective
-        ``scatter_`` (zero boolean-indexed writes and zero GPU->CPU synchronization).
-        """
-        if not slots_to_index:
+        """Populate 2-stride ``[0 .. head_window - lookahead]`` entries once per confirmed >32K slot."""
+        if not slots_to_index or self.config.enable_524k:
             return
-        torch_mod = self._torch
         max_anchor = self.config.head_window_tokens - int(lookahead)
         if max_anchor < HEAD_GRAM or int(history.shape[1]) < self.config.head_window_tokens:
             return
         num_anchors = (max_anchor - HEAD_GRAM) // HEAD_STRIDE + 1
-        anchors = self._anchor_ends[:num_anchors]  # [N]
-        gram_pos = anchors[:, None] - self._gram_rev[None, :]  # [N, 6]
-        pos_codes = ((anchors >> 1) & HEAD_POS_MASK).to(torch_mod.int32)  # [N]
-        n_items = int(anchors.shape[0])
-        idx_n = torch_mod.arange(n_items, dtype=torch_mod.int64, device=self.device)
-        sink_idx = HEAD_TABLE_FLAT_ENTRIES
+        anchors = self._anchor_ends[:num_anchors]
 
         for slot in slots_to_index:
             if not (0 <= slot < self.max_reqs) or self.is_slot_indexed_for_current_gen(slot):
                 continue
-            rev6 = history[slot, gram_pos]  # [N, 6]
-            buckets = self._hash6_tensor(rev6)  # [N]
-            cur_gen = int(self.host_slot_gen[slot])
-            packed = ((cur_gen << HEAD_POS_SHIFT) | pos_codes).to(torch_mod.int32)
-
-            # Stable sort by bucket preserves ascending anchor order within each bucket
-            order = torch_mod.argsort(buckets, stable=True)
-            b_sorted = buckets[order]
-            p_sorted = packed[order]
-
-            is_run_end = torch_mod.ones((n_items,), dtype=torch_mod.bool, device=self.device)
-            if n_items > 1:
-                is_run_end[:-1] = b_sorted[:-1] != b_sorted[1:]
-            # Non-ends get +inf = n_items; reverse cummin propagates each bucket's OWN end index!
-            end_markers = torch_mod.where(
-                is_run_end,
-                idx_n,
-                torch_mod.full_like(idx_n, n_items),
-            )
-            run_end_idx = torch_mod.cummin(end_markers.flip(0), dim=0).values.flip(0)
-            way_rank = run_end_idx - idx_n  # 0=latest, 1=2nd, 2=3rd, 3=4th within bucket
-
-            valid_way = (way_rank >= 0) & (way_rank < HEAD_HASH_WAYS)
-            flat_dst = torch_mod.where(
-                valid_way,
-                b_sorted * HEAD_HASH_WAYS + way_rank,
-                torch_mod.full_like(b_sorted, sink_idx),
-            )
-            self._table_flat[slot].scatter_(0, flat_dst, p_sorted)
-            self.host_indexed_gen[slot] = cur_gen
+            self._scatter_sorted_anchors_into_slot(slot, anchors, history)
+            self.host_indexed_gen[slot] = int(self.host_slot_gen[slot])
+            self.host_head_upto[slot] = int(anchors[-1].item()) if int(anchors.shape[0]) > 0 else 0
+            self.host_slot_dirty[slot] = True
             _STATS.indexed_slots += 1
+
+    def maybe_index_slots_524k_tensor(
+        self,
+        idx_mapping: Any,
+        history: Any,
+        total_len: Any,
+        lookahead: int,
+    ) -> None:
+        """Tensor fallback for incremental 524K 18-bit dual-window indexing (CPU differential tests)."""
+        torch_mod = self._torch
+        max_hist = int(history.shape[1])
+        raw_slots = [int(x) for x in idx_mapping.detach().cpu().tolist()]
+        seen: set[int] = set()
+        for slot in raw_slots:
+            if slot < 0 or slot >= self.max_reqs or slot in seen:
+                continue
+            seen.add(slot)
+            eff_len = min(int(total_len[slot].item()), max_hist)
+            if eff_len <= int(self.config.dense_scan_limit):
+                continue
+            head_limit = compute_head_limit(
+                eff_len,
+                head_window_tokens=self.config.head_window_tokens,
+                recent_window_tokens=self.config.recent_window_tokens,
+                dense_scan_limit=self.config.dense_scan_limit,
+            )
+            ranges: list[Any] = []
+            had_prior = self.host_head_upto[slot] > 0 or self.host_mid_upto[slot] > 0
+
+            head_max_end = head_limit - int(lookahead)
+            if head_max_end >= HEAD_GRAM:
+                head_end_a = min(
+                    (head_max_end // HEAD_STRIDE) * HEAD_STRIDE,
+                    self.config.max_anchor,
+                )
+                start_head_a = (
+                    ((self.host_head_upto[slot] // HEAD_STRIDE) + 1) * HEAD_STRIDE
+                    if self.host_head_upto[slot] > 0
+                    else HEAD_GRAM
+                )
+                if start_head_a <= head_end_a:
+                    ranges.append(
+                        torch_mod.arange(
+                            start_head_a,
+                            head_end_a + 1,
+                            HEAD_STRIDE,
+                            dtype=torch_mod.int64,
+                            device=self.device,
+                        )
+                    )
+                    self.host_head_upto[slot] = head_end_a
+
+            mid_start, mid_end = compute_mid_window_bounds(
+                eff_len,
+                head_window_tokens=self.config.head_window_tokens,
+                recent_window_tokens=self.config.recent_window_tokens,
+                dense_scan_limit=self.config.dense_scan_limit,
+            )
+            if mid_end > mid_start:
+                mid_first_valid = _aligned_mid_first_anchor(mid_start)
+                mid_max_end = mid_end - int(lookahead)
+                if mid_max_end >= mid_first_valid:
+                    mid_end_a = min(
+                        (mid_max_end // HEAD_STRIDE) * HEAD_STRIDE,
+                        self.config.max_anchor,
+                    )
+                    start_mid_a = (
+                        ((self.host_mid_upto[slot] // HEAD_STRIDE) + 1) * HEAD_STRIDE
+                        if self.host_mid_upto[slot] > 0
+                        else mid_first_valid
+                    )
+                    if start_mid_a <= mid_end_a:
+                        ranges.append(
+                            torch_mod.arange(
+                                start_mid_a,
+                                mid_end_a + 1,
+                                HEAD_STRIDE,
+                                dtype=torch_mod.int64,
+                                device=self.device,
+                            )
+                        )
+                        self.host_mid_upto[slot] = mid_end_a
+
+            if ranges:
+                all_anchors = ranges[0] if len(ranges) == 1 else torch_mod.cat(ranges, dim=0)
+                self._scatter_sorted_anchors_into_slot(
+                    slot,
+                    all_anchors,
+                    history,
+                    preserve_existing_ways=had_prior,
+                )
+                self.state_524k_gpu[slot, 0] = self.host_head_upto[slot]
+                self.state_524k_gpu[slot, 1] = self.host_mid_upto[slot]
+                self.host_indexed_gen[slot] = int(self.host_slot_gen[slot])
+                self.host_slot_dirty[slot] = True
+                _STATS.indexed_slots += 1
 
     def probe_and_merge_gpu(
         self,
@@ -556,32 +890,39 @@ class _DualWindowGpuTable:
         min_match: int,
         lookahead: int,
     ) -> None:
-        """Pure-tensor CUDA-graph-safe head probe & packed int64 score merge (handles negative -1 slots)."""
+        """Pure-tensor head / 524K probe & packed int64 score merge (strictly masks -1 slots)."""
         torch_mod = self._torch
         bsz = int(idx_mapping.shape[0])
         if bsz <= 0:
             return
+        if self.config.enable_524k:
+            self.maybe_index_slots_524k_tensor(
+                idx_mapping, history, total_len, int(lookahead)
+            )
         max_hist = int(history.shape[1])
         max_ver = min(self.config.max_verify_len, max_hist)
         if max_ver < max(HEAD_GRAM + 1, int(min_match)):
             return
 
+        pos_bits = self.config.pos_bits
+        pos_mask = self.config.pos_mask
+        head_win = int(self.config.head_window_tokens)
+        mid_first_valid = _aligned_mid_first_anchor(head_win)
+
         raw_slots = idx_mapping.to(torch_mod.int64)  # [B], may contain -1 for incomplete prefills!
         valid_slot = (raw_slots >= 0) & (raw_slots < self.max_reqs)  # [B]
         slots = raw_slots.clamp(min=0, max=self.max_reqs - 1)  # [B] safe gather indices
+        self.host_slot_dirty = [True] * self.max_reqs
 
         lengths = total_len.index_select(0, slots).to(torch_mod.int32)  # [B]
         lengths = torch_mod.where(valid_slot, lengths, torch_mod.zeros_like(lengths))
-        head_limits = torch_mod.clamp(
-            lengths - int(self.config.recent_window_tokens),
-            min=0,
-            max=int(self.config.head_window_tokens),
-        )
-        head_limits = torch_mod.where(
-            valid_slot & (lengths > int(self.config.dense_scan_limit)),
-            head_limits,
-            torch_mod.zeros_like(head_limits),
+        is_long = valid_slot & (lengths > int(self.config.dense_scan_limit))
+        non_tail_ends = torch_mod.where(
+            is_long,
+            (lengths - int(self.config.recent_window_tokens)).clamp(min=0),
+            torch_mod.zeros_like(lengths),
         )  # [B]
+        head_limits = non_tail_ends.clamp(min=0, max=head_win)  # [B]
 
         ver_off = self._ver_offsets[:max_ver]  # [V]
         q_pos = torch_mod.clamp(
@@ -602,18 +943,40 @@ class _DualWindowGpuTable:
             self._ways_idx[None, None, :],
         ]  # [B, 2, 4]
         cur_gens = self.slot_gen_gpu.index_select(0, slots)[:, None, None]  # [B, 1, 1]
-        gen_ok = (entries >> HEAD_POS_SHIFT) == cur_gens
+        gen_ok = (entries >> pos_bits) == cur_gens
 
-        cand_a = ((entries & HEAD_POS_MASK) << 1).to(torch_mod.int32)  # [B, 2, 4]
+        cand_a = ((entries & pos_mask) << 1).to(torch_mod.int32)  # [B, 2, 4]
         cand_e = cand_a + self._deltas[None, :, None]  # [B, 2, 4]
+
+        in_head = cand_a < head_win
+        if self.config.enable_524k:
+            in_mid = cand_a >= mid_first_valid
+            win_ok = in_head | in_mid
+            win_starts = torch_mod.where(
+                in_head,
+                torch_mod.zeros_like(cand_a),
+                torch_mod.full_like(cand_a, head_win),
+            )
+            win_ends = torch_mod.where(
+                in_head,
+                head_limits[:, None, None],
+                non_tail_ends[:, None, None],
+            )
+        else:
+            win_ok = in_head
+            win_starts = torch_mod.zeros_like(cand_a)
+            win_ends = head_limits[:, None, None]
+
         valid_e = (
-            valid_slot[:, None, None]
+            is_long[:, None, None]
             & gen_ok
-            & (cand_e >= int(min_match))
-            & ((cand_e + int(lookahead)) <= head_limits[:, None, None])
+            & win_ok
+            & (cand_e >= (win_starts + int(min_match)))
+            & ((cand_e + int(lookahead)) <= win_ends)
         )
 
         flat_e = cand_e.reshape(bsz, 2 * HEAD_HASH_WAYS)  # [B, 8]
+        flat_win_starts = win_starts.reshape(bsz, 2 * HEAD_HASH_WAYS)  # [B, 8]
         flat_valid = valid_e.reshape(bsz, 2 * HEAD_HASH_WAYS)  # [B, 8]
 
         cand_pos = torch_mod.clamp(
@@ -625,7 +988,9 @@ class _DualWindowGpuTable:
 
         eq = cand_tokens == q_tokens[:, None, :]  # [B, 8, V]
         ver_pos = self._ver_positions[:max_ver][None, None, :]  # [1, 1, V]
-        max_allowed_run = torch_mod.minimum(flat_e, lengths[:, None] - flat_e).clamp(min=0)
+        max_allowed_run = torch_mod.minimum(
+            flat_e - flat_win_starts, lengths[:, None] - flat_e
+        ).clamp(min=0)
         in_bounds = ver_pos < max_allowed_run[:, :, None]
         contiguous = torch_mod.cumprod((eq & in_bounds).to(torch_mod.int32), dim=-1)
         runs = contiguous.sum(dim=-1)  # [B, 8]
@@ -754,20 +1119,20 @@ def install_copy_drafter_dual_window_hook(
     *,
     config: DualWindowCopyConfig | None = None,
 ) -> bool:
-    """Idempotently attach the generation-safe 2-stride ``[0..16,384)`` head index to ``CopyDrafter``."""
-    global _HOOK_INSTALLED
+    """Idempotently attach the generation-safe 2-stride head / 524K index to ``CopyDrafter``."""
+    global _HOOK_INSTALLED, _INSTALLED_524K
 
     cfg = config or DualWindowCopyConfig.from_env()
     if not cfg.enabled:
         record_hook_status(
             HOOK_NAME,
             "idle",
-            reason="SPARK_COPY_DRAFTER_DUAL_WINDOW=0 (opt-in disabled)",
+            reason="SPARK_COPY_DRAFTER_DUAL_WINDOW=0 and SPARK_V070_COPY_524K=0 (opt-in disabled)",
         )
         return False
 
     is_default = copy_drafter_cls is None and tilelang_copy_mod is None
-    if is_default and _HOOK_INSTALLED:
+    if is_default and _HOOK_INSTALLED and (_INSTALLED_524K or not cfg.enable_524k):
         return True
 
     if copy_drafter_cls is None:
@@ -809,6 +1174,7 @@ def install_copy_drafter_dual_window_hook(
     patched_any = False
 
     if copy_drafter_cls is not None:
+        setattr(copy_drafter_cls, _ACTIVE_CFG_ATTR, cfg)
         if getattr(copy_drafter_cls, _PATCHED_DRAFTER_ATTR, False):
             patched_any = True
         else:
@@ -820,12 +1186,13 @@ def install_copy_drafter_dual_window_hook(
 
                 def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
                     orig_init(self, *args, **kwargs)
+                    active_cfg = getattr(copy_drafter_cls, _ACTIVE_CFG_ATTR, cfg)
                     if hasattr(self, "hash_table") and _get_torch() is not None:
                         max_reqs = int(self.hash_table.shape[0])
                         gpu_tbl = _DualWindowGpuTable(
                             max_reqs=max_reqs,
                             device=self.hash_table.device,
-                            config=cfg,
+                            config=active_cfg,
                         )
                         setattr(self, "_dual_window_head_gpu", gpu_tbl)
                         _register_gpu_table(self.hash_table, gpu_tbl)
@@ -837,7 +1204,7 @@ def install_copy_drafter_dual_window_hook(
                         setattr(
                             self,
                             "_dual_window_head_py",
-                            DualWindowHeadIndex(max_reqs=max_reqs, config=cfg),
+                            DualWindowHeadIndex(max_reqs=max_reqs, config=active_cfg),
                         )
 
                 setattr(copy_drafter_cls, "__init__", _wrapped_init)
@@ -872,9 +1239,13 @@ def install_copy_drafter_dual_window_hook(
                     dead_row_cut: Any,
                 ) -> Any:
                     gpu_tbl = getattr(self, "_dual_window_head_gpu", None)
-                    if gpu_tbl is not None and not _is_stream_capturing():
+                    if (
+                        gpu_tbl is not None
+                        and not gpu_tbl.config.enable_524k
+                        and not _is_stream_capturing()
+                    ):
                         ready_slots = _eligible_slots_for_eager_head_index(
-                            self, gpu_tbl, cfg
+                            self, gpu_tbl, gpu_tbl.config
                         )
                         if ready_slots:
                             gpu_tbl.maybe_index_slots_eager(
@@ -927,14 +1298,51 @@ def install_copy_drafter_dual_window_hook(
                         gpu_tbl = _lookup_gpu_table(hash_table)
                         if gpu_tbl is not None:
                             _STATS.match_probes += 1
-                            gpu_tbl.probe_and_merge_gpu(
-                                idx_mapping,
-                                history,
-                                total_len,
-                                sources,
-                                int(min_match),
-                                int(lookahead),
+                            tl_idx_524k = getattr(
+                                tilelang_copy_mod, "copy_index_524k", None
                             )
+                            tl_prb_524k = getattr(
+                                tilelang_copy_mod, "copy_probe_524k", None
+                            )
+                            if (
+                                gpu_tbl.config.enable_524k
+                                and callable(tl_idx_524k)
+                                and callable(tl_prb_524k)
+                                and bool(getattr(history, "is_cuda", False))
+                            ):
+                                gpu_tbl.host_slot_dirty = [True] * gpu_tbl.max_reqs
+                                tl_idx_524k(
+                                    idx_mapping,
+                                    history,
+                                    total_len,
+                                    gpu_tbl.state_524k_gpu,
+                                    gpu_tbl.slot_gen_gpu,
+                                    gpu_tbl.table_2d,
+                                    head_window=gpu_tbl.config.head_window_tokens,
+                                    lookahead=int(lookahead),
+                                )
+                                tl_prb_524k(
+                                    idx_mapping,
+                                    history,
+                                    total_len,
+                                    gpu_tbl.state_524k_gpu,
+                                    gpu_tbl.slot_gen_gpu,
+                                    gpu_tbl.table_2d,
+                                    sources,
+                                    int(min_match),
+                                    int(lookahead),
+                                    head_window=gpu_tbl.config.head_window_tokens,
+                                    max_verify_len=gpu_tbl.config.max_verify_len,
+                                )
+                            else:
+                                gpu_tbl.probe_and_merge_gpu(
+                                    idx_mapping,
+                                    history,
+                                    total_len,
+                                    sources,
+                                    int(min_match),
+                                    int(lookahead),
+                                )
                     return res
 
                 setattr(_wrapped_copy_match, _PATCHED_MATCH_ATTR, True)
@@ -953,11 +1361,17 @@ def install_copy_drafter_dual_window_hook(
 
     if is_default:
         _HOOK_INSTALLED = True
+        _INSTALLED_524K = bool(cfg.enable_524k)
 
     record_hook_status(
         HOOK_NAME,
         "on",
         detail={
+            "mode": "524k_18bit_stride2" if cfg.enable_524k else "head_16k_14bit_stride2",
+            "enable_524k": cfg.enable_524k,
+            "pos_bits": cfg.pos_bits,
+            "max_anchor": cfg.max_anchor,
+            "max_gen": cfg.max_gen,
             "head_window_tokens": cfg.head_window_tokens,
             "head_stride": HEAD_STRIDE,
             "head_gram": HEAD_GRAM,
@@ -965,8 +1379,10 @@ def install_copy_drafter_dual_window_hook(
         },
     )
     logger.info(
-        "Installed copy_drafter_dual_window_hook (2-stride %d-gram [0..%d) head prefix index, 512 KiB/slot)",
-        HEAD_GRAM,
-        cfg.head_window_tokens,
+        "Installed copy_drafter_dual_window_hook (mode=%s, %d-bit pos <= %d, max_gen=%d, 512 KiB/slot)",
+        "524k_18bit" if cfg.enable_524k else "16k_14bit",
+        cfg.pos_bits,
+        cfg.max_anchor,
+        cfg.max_gen,
     )
     return True

@@ -104,6 +104,7 @@ struct alignas(64) CacheShard {
 
     // 2-hash Bloom doorkeeper for scan-resistant prefill admission
     bool use_doorkeeper = true;
+    bool omit_scales_slab = false;
     uint64_t dk_bits = 0;
     uint64_t dk_mask = 0;
     uint64_t dk_inserts = 0;
@@ -138,7 +139,8 @@ struct alignas(64) CacheShard {
         std::free(doorkeeper);
     }
 
-    bool init(uint32_t shard_cap, float prot_frac, bool prefill_dk) noexcept {
+    bool init(uint32_t shard_cap, float prot_frac, bool prefill_dk,
+              bool omit_scales = false) noexcept {
         if (shard_cap < 4) shard_cap = 4;
         cap = shard_cap;
         uint32_t pc = static_cast<uint32_t>(std::lround(static_cast<double>(cap) * prot_frac));
@@ -153,17 +155,20 @@ struct alignas(64) CacheShard {
         table_size = next_pow2(static_cast<uint64_t>(cap) * 2ULL);
         table_mask = table_size - 1ULL;
         use_doorkeeper = prefill_dk;
+        omit_scales_slab = omit_scales;
 
         size_t w_bytes = static_cast<size_t>(cap) * DS41_ENGRAM_WEIGHT_BYTES;
-        size_t s_bytes = static_cast<size_t>(cap) * DS41_ENGRAM_SCALE_BYTES;
+        size_t s_bytes = omit_scales_slab
+                             ? 0u
+                             : (static_cast<size_t>(cap) * DS41_ENGRAM_SCALE_BYTES);
         size_t slot_bytes = static_cast<size_t>(cap) * sizeof(SlotNode);
         size_t tab_bytes = static_cast<size_t>(table_size) * sizeof(HashBucket);
 
         weights_slab = static_cast<uint8_t*>(aligned_alloc_64(w_bytes));
-        scales_slab = static_cast<uint8_t*>(aligned_alloc_64(s_bytes));
+        scales_slab = omit_scales_slab ? nullptr : static_cast<uint8_t*>(aligned_alloc_64(s_bytes));
         slots = static_cast<SlotNode*>(aligned_alloc_64(slot_bytes));
         table = static_cast<HashBucket*>(aligned_alloc_64(tab_bytes));
-        if (!weights_slab || !scales_slab || !slots || !table) {
+        if (!weights_slab || (!omit_scales_slab && !scales_slab) || !slots || !table) {
             return false;
         }
 
@@ -326,7 +331,7 @@ struct alignas(64) CacheShard {
                         weights_slab + static_cast<size_t>(idx) * DS41_ENGRAM_WEIGHT_BYTES,
                         DS41_ENGRAM_WEIGHT_BYTES);
         }
-        if (dst_s) {
+        if (dst_s && scales_slab) {
             std::memcpy(dst_s,
                         scales_slab + static_cast<size_t>(idx) * DS41_ENGRAM_SCALE_BYTES,
                         DS41_ENGRAM_SCALE_BYTES);
@@ -365,11 +370,13 @@ struct alignas(64) CacheShard {
             // reload/test update without disturbing Protected status on prefill.
             std::memcpy(weights_slab + static_cast<size_t>(existing) * DS41_ENGRAM_WEIGHT_BYTES,
                         src_w, DS41_ENGRAM_WEIGHT_BYTES);
-            uint8_t* dst_s_slot = scales_slab + static_cast<size_t>(existing) * DS41_ENGRAM_SCALE_BYTES;
-            if (src_s) {
-                std::memcpy(dst_s_slot, src_s, DS41_ENGRAM_SCALE_BYTES);
-            } else {
-                std::memset(dst_s_slot, 0, DS41_ENGRAM_SCALE_BYTES);
+            if (scales_slab) {
+                uint8_t* dst_s_slot = scales_slab + static_cast<size_t>(existing) * DS41_ENGRAM_SCALE_BYTES;
+                if (src_s) {
+                    std::memcpy(dst_s_slot, src_s, DS41_ENGRAM_SCALE_BYTES);
+                } else {
+                    std::memset(dst_s_slot, 0, DS41_ENGRAM_SCALE_BYTES);
+                }
             }
             if (!is_prefill) {
                 SlotNode& node = slots[existing];
@@ -423,11 +430,13 @@ struct alignas(64) CacheShard {
         slots[target].key = key;
         std::memcpy(weights_slab + static_cast<size_t>(target) * DS41_ENGRAM_WEIGHT_BYTES,
                     src_w, DS41_ENGRAM_WEIGHT_BYTES);
-        uint8_t* dst_s_slot = scales_slab + static_cast<size_t>(target) * DS41_ENGRAM_SCALE_BYTES;
-        if (src_s) {
-            std::memcpy(dst_s_slot, src_s, DS41_ENGRAM_SCALE_BYTES);
-        } else {
-            std::memset(dst_s_slot, 0, DS41_ENGRAM_SCALE_BYTES);
+        if (scales_slab) {
+            uint8_t* dst_s_slot = scales_slab + static_cast<size_t>(target) * DS41_ENGRAM_SCALE_BYTES;
+            if (src_s) {
+                std::memcpy(dst_s_slot, src_s, DS41_ENGRAM_SCALE_BYTES);
+            } else {
+                std::memset(dst_s_slot, 0, DS41_ENGRAM_SCALE_BYTES);
+            }
         }
         hash_insert(key, h, target);
         list_push_front(target, prob_head, prob_tail, prob_count, kSegProbationary);
@@ -441,6 +450,7 @@ struct alignas(64) CacheShard {
 struct Ds41EngramLruCache {
     uint32_t num_shards = 16;
     uint32_t shard_mask = 15;
+    bool omit_scales_slab = false;
     std::unique_ptr<CacheShard[]> shards;
     std::atomic<uint64_t> skipped_invalid{0};
 
@@ -452,7 +462,16 @@ struct Ds41EngramLruCache {
 
 extern "C" {
 
-Ds41EngramLruCache* ds41_engram_cache_create(const Ds41EngramCacheConfig* cfg) {
+typedef struct Ds41EngramCacheConfigV2 {
+    uint64_t capacity_rows;
+    uint32_t num_shards;
+    float    protected_fraction;
+    uint32_t prefill_doorkeeper;
+    uint32_t omit_scales_slab;
+    uint32_t flags;
+} Ds41EngramCacheConfigV2;
+
+Ds41EngramLruCache* ds41_engram_cache_create_v2(const Ds41EngramCacheConfigV2* cfg) {
     if (!cfg || cfg->capacity_rows < 16ULL) {
         return nullptr;
     }
@@ -473,8 +492,10 @@ Ds41EngramLruCache* ds41_engram_cache_create(const Ds41EngramCacheConfig* cfg) {
     auto* cache = new (std::nothrow) Ds41EngramLruCache();
     if (!cache) return nullptr;
 
+    const bool omit_scales = (cfg->omit_scales_slab != 0u);
     cache->num_shards = n_shards;
     cache->shard_mask = n_shards - 1u;
+    cache->omit_scales_slab = omit_scales;
     cache->shards.reset(new (std::nothrow) CacheShard[n_shards]);
     if (!cache->shards) {
         delete cache;
@@ -488,12 +509,29 @@ Ds41EngramLruCache* ds41_engram_cache_create(const Ds41EngramCacheConfig* cfg) {
     for (uint32_t s = 0; s < n_shards; ++s) {
         const uint64_t cap_s = base_cap + (s < rem ? 1ULL : 0ULL);
         if (cap_s > UINT32_MAX / 2u ||
-            !cache->shards[s].init(static_cast<uint32_t>(cap_s), prot_frac, prefill_dk)) {
+            !cache->shards[s].init(static_cast<uint32_t>(cap_s), prot_frac, prefill_dk, omit_scales)) {
             delete cache;
             return nullptr;
         }
     }
     return cache;
+}
+
+int ds41_engram_cache_omits_scales(const Ds41EngramLruCache* cache) {
+    if (!cache) return -EINVAL;
+    return cache->omit_scales_slab ? 1 : 0;
+}
+
+Ds41EngramLruCache* ds41_engram_cache_create(const Ds41EngramCacheConfig* cfg) {
+    if (!cfg) return nullptr;
+    Ds41EngramCacheConfigV2 v2{};
+    v2.capacity_rows = cfg->capacity_rows;
+    v2.num_shards = cfg->num_shards;
+    v2.protected_fraction = cfg->protected_fraction;
+    v2.prefill_doorkeeper = cfg->prefill_doorkeeper;
+    v2.omit_scales_slab = 0u;
+    v2.flags = 0u;
+    return ds41_engram_cache_create_v2(&v2);
 }
 
 void ds41_engram_cache_destroy(Ds41EngramLruCache* cache) {

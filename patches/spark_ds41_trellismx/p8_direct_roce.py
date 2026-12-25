@@ -268,8 +268,13 @@ static __device__ __forceinline__ void p8_compute_h512_bf16x4(
     int warp,
     int lane,
     uint32_t& out_u01,
-    uint32_t& out_u23) {
-    const int col = out_block_col + warp * 128 + (lane << 2);
+    uint32_t& out_u23,
+    int route_row_stride_elems = HIDDEN,
+    int route_col_offset_elems = -1) {
+    const int in_block_col = warp * 128 + (lane << 2);
+    const int col = out_block_col + in_block_col;
+    const int route_col =
+        (route_col_offset_elems >= 0) ? (route_col_offset_elems + in_block_col) : col;
     const int64_t row0 = (int64_t)token * (int64_t)TOPK;
 
     // Hoist ONLY FC2- and stream-independent loads (topk_ids, weights, down_svh)
@@ -306,9 +311,10 @@ static __device__ __forceinline__ void p8_compute_h512_bf16x4(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     if constexpr (!FP16_ROUTES) {
-        const int64_t r_stride_bytes = (int64_t)HIDDEN * 4LL;
+        const int64_t r_stride_bytes = (int64_t)route_row_stride_elems * 4LL;
         const uint64_t r_ptr0 =
-            (uint64_t)routes_ptr + (row0 * (int64_t)HIDDEN + (int64_t)col) * 4ULL;
+            (uint64_t)routes_ptr
+            + (row0 * (int64_t)route_row_stride_elems + (int64_t)route_col) * 4ULL;
         float r0_arr[TOPK], r1_arr[TOPK], r2_arr[TOPK], r3_arr[TOPK];
         #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
@@ -330,9 +336,10 @@ static __device__ __forceinline__ void p8_compute_h512_bf16x4(
             }
         }
     } else {
-        const int64_t r_stride_bytes = (int64_t)HIDDEN * 2LL;
+        const int64_t r_stride_bytes = (int64_t)route_row_stride_elems * 2LL;
         const uint64_t r_ptr0 =
-            (uint64_t)routes_ptr + (row0 * (int64_t)HIDDEN + (int64_t)col) * 2ULL;
+            (uint64_t)routes_ptr
+            + (row0 * (int64_t)route_row_stride_elems + (int64_t)route_col) * 2ULL;
         uint32_t p0_arr[TOPK], p1_arr[TOPK];
         #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
@@ -486,7 +493,9 @@ __device__ __forceinline__ void p8_banded_combine_impl(
     int32_t num_rows,
     int32_t col_block_start,
     int32_t num_col_blocks,
-    int32_t dst_row_stride_elems) {
+    int32_t dst_row_stride_elems,
+    int32_t route_row_stride_elems,
+    int32_t route_col_offset_elems) {
     __shared__ __align__(16) float smem[512];
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -499,14 +508,85 @@ __device__ __forceinline__ void p8_banded_combine_impl(
     const int token = row_start + local_row;
     const int out_block_col = (col_block_start + local_blk) * 512;
     const int local_col = local_blk * 512 + warp * 128 + (lane << 2);
+    const int r_col_off =
+        (route_col_offset_elems >= 0) ? (route_col_offset_elems + local_blk * 512) : -1;
 
     uint32_t u01, u23;
     p8_compute_h512_bf16x4<TOPK, HIDDEN, EXPERTS, INTERMEDIATE, FP16_ROUTES, SHARED_MODE, false>(
         routes_ptr, weights, topk_ids, scale_component_packed, shared_ptr,
-        smem, token, out_block_col, warp, lane, u01, u23);
+        smem, token, out_block_col, warp, lane, u01, u23,
+        route_row_stride_elems, r_col_off);
     const int64_t dst_elem =
         (int64_t)local_row * (int64_t)dst_row_stride_elems + (int64_t)local_col;
     p8_st_global_v2_u32((uint64_t)dst_ptr + (uint64_t)dst_elem * 2ULL, u01, u23);
+}
+
+template <int TOPK, int HIDDEN, int EXPERTS, int INTERMEDIATE, bool FP16_ROUTES, int SHARED_MODE>
+__device__ __forceinline__ void p8_banded_direct_impl(
+    const void* __restrict__ routes_ptr,
+    const float* __restrict__ weights,
+    const int32_t* __restrict__ topk_ids,
+    const uint16_t* __restrict__ scale_component_packed,
+    const void* __restrict__ shared_ptr,
+    void* __restrict__ send_ptr,
+    void* __restrict__ recv_self_ptr,
+    int32_t num_tokens_m,
+    int32_t self_rank,
+    int32_t world_size,
+    int32_t local_rows,
+    int32_t ab_remap,
+    int32_t col_block_start,
+    int32_t num_col_blocks,
+    int32_t route_row_stride_elems,
+    int32_t route_col_offset_elems) {
+    __shared__ __align__(16) float smem[512];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int unit = (int)blockIdx.x;
+    const int logical_row = unit / num_col_blocks;
+    const int local_blk = unit - logical_row * num_col_blocks;
+    const int total_padded = world_size * local_rows;
+    if (logical_row >= total_padded) return;
+
+    const int owner = logical_row / local_rows;
+    const int in_owner_row = logical_row - owner * local_rows;
+    const int band_width = num_col_blocks * 512;
+    const int local_col = local_blk * 512 + warp * 128 + (lane << 2);
+    uint64_t dst_base = (owner == self_rank)
+        ? (uint64_t)recv_self_ptr
+        : ((uint64_t)send_ptr + (uint64_t)owner * (uint64_t)local_rows * (uint64_t)band_width * 2ULL);
+    const int64_t dst_elem =
+        (int64_t)in_owner_row * (int64_t)band_width + (int64_t)local_col;
+
+    const int orig_pos = owner * local_rows + in_owner_row;
+    if (orig_pos >= num_tokens_m) {
+        p8_st_global_v2_u32(dst_base + (uint64_t)dst_elem * 2ULL, 0u, 0u);
+        return;
+    }
+
+    int token = orig_pos;
+    if (ab_remap != 0) {
+        const int qa = (ab_remap > 1) ? ab_remap : (local_rows >> 1);
+        const int qb = local_rows - qa;
+        const int ma = world_size * qa;
+        if (in_owner_row < qa) {
+            token = owner * qa + in_owner_row;
+        } else {
+            token = ma + owner * qb + (in_owner_row - qa);
+        }
+    }
+
+    const int out_block_col = (col_block_start + local_blk) * 512;
+    const int r_col_off =
+        (route_col_offset_elems >= 0) ? (route_col_offset_elems + local_blk * 512) : -1;
+
+    uint32_t u01, u23;
+    p8_compute_h512_bf16x4<TOPK, HIDDEN, EXPERTS, INTERMEDIATE, FP16_ROUTES, SHARED_MODE, false>(
+        routes_ptr, weights, topk_ids, scale_component_packed, shared_ptr,
+        smem, token, out_block_col, warp, lane, u01, u23,
+        route_row_stride_elems, r_col_off);
+    p8_st_global_v2_u32(dst_base + (uint64_t)dst_elem * 2ULL, u01, u23);
 }
 
 #define DEFINE_P8_BANDED_ENTRY(NAME, FP16_FLAG, SH_MODE) \
@@ -514,10 +594,26 @@ extern "C" __global__ __launch_bounds__(128) void NAME( \
     const void* routes_ptr, const float* weights, const int32_t* topk_ids, \
     const uint16_t* scale_component_packed, const void* shared_ptr, \
     void* dst_ptr, int32_t row_start, int32_t num_rows, \
-    int32_t col_block_start, int32_t num_col_blocks, int32_t dst_row_stride_elems) { \
+    int32_t col_block_start, int32_t num_col_blocks, int32_t dst_row_stride_elems, \
+    int32_t route_row_stride_elems, int32_t route_col_offset_elems) { \
     p8_banded_combine_impl<P8_TOPK, P8_HIDDEN, P8_EXPERTS, P8_INTERMEDIATE, FP16_FLAG, SH_MODE>( \
         routes_ptr, weights, topk_ids, scale_component_packed, shared_ptr, \
-        dst_ptr, row_start, num_rows, col_block_start, num_col_blocks, dst_row_stride_elems); \
+        dst_ptr, row_start, num_rows, col_block_start, num_col_blocks, dst_row_stride_elems, \
+        route_row_stride_elems, route_col_offset_elems); \
+}
+
+#define DEFINE_P8_BANDED_DIRECT_ENTRY(NAME, FP16_FLAG, SH_MODE) \
+extern "C" __global__ __launch_bounds__(128) void NAME( \
+    const void* routes_ptr, const float* weights, const int32_t* topk_ids, \
+    const uint16_t* scale_component_packed, const void* shared_ptr, \
+    void* send_ptr, void* recv_self_ptr, int32_t num_tokens_m, \
+    int32_t self_rank, int32_t world_size, int32_t local_rows, int32_t ab_remap, \
+    int32_t col_block_start, int32_t num_col_blocks, \
+    int32_t route_row_stride_elems, int32_t route_col_offset_elems) { \
+    p8_banded_direct_impl<P8_TOPK, P8_HIDDEN, P8_EXPERTS, P8_INTERMEDIATE, FP16_FLAG, SH_MODE>( \
+        routes_ptr, weights, topk_ids, scale_component_packed, shared_ptr, \
+        send_ptr, recv_self_ptr, num_tokens_m, self_rank, world_size, local_rows, ab_remap, \
+        col_block_start, num_col_blocks, route_row_stride_elems, route_col_offset_elems); \
 }
 
 DEFINE_P8_BANDED_ENTRY(p8_banded_fp32_sh0, false, 0)
@@ -526,6 +622,13 @@ DEFINE_P8_BANDED_ENTRY(p8_banded_fp32_sh2, false, 2)
 DEFINE_P8_BANDED_ENTRY(p8_banded_fp16_sh0, true, 0)
 DEFINE_P8_BANDED_ENTRY(p8_banded_fp16_sh1, true, 1)
 DEFINE_P8_BANDED_ENTRY(p8_banded_fp16_sh2, true, 2)
+
+DEFINE_P8_BANDED_DIRECT_ENTRY(p8_banded_direct_fp32_sh0, false, 0)
+DEFINE_P8_BANDED_DIRECT_ENTRY(p8_banded_direct_fp32_sh1, false, 1)
+DEFINE_P8_BANDED_DIRECT_ENTRY(p8_banded_direct_fp32_sh2, false, 2)
+DEFINE_P8_BANDED_DIRECT_ENTRY(p8_banded_direct_fp16_sh0, true, 0)
+DEFINE_P8_BANDED_DIRECT_ENTRY(p8_banded_direct_fp16_sh1, true, 1)
+DEFINE_P8_BANDED_DIRECT_ENTRY(p8_banded_direct_fp16_sh2, true, 2)
 
 #if ENABLE_DIRECT_ROCE
 #define DEFINE_P8_ROCE_ENTRY(NAME, FP16_FLAG, SH_MODE) \
@@ -650,11 +753,12 @@ def _compile_cubin(source: str, arch: str) -> bytes:
 
 
 class _CompiledP8RoceModule:
-    """Loaded CUDA driver module holding all 6 banded + 6 DirectMesh entries."""
+    """Loaded CUDA driver module holding all 6 banded + 6 banded-direct + 6 DirectMesh entries."""
 
-    def __init__(self, cubin_bytes: bytes, has_roce: bool) -> None:
+    def __init__(self, cubin_bytes: bytes, has_roce: bool, hidden: int = 5120) -> None:
         cuda = _ensure_cuda_driver()
         self._cuda = cuda
+        self._hidden = int(hidden)
         self._module = _check_cu(cuda.cuModuleLoadData(cubin_bytes), "cuModuleLoadData")
         self._funcs: dict[str, Any] = {}
         names = [
@@ -662,6 +766,11 @@ class _CompiledP8RoceModule:
             for dt in ("fp32", "fp16")
             for sh in (0, 1, 2)
         ]
+        names.extend(
+            f"p8_banded_direct_{dt}_sh{sh}"
+            for dt in ("fp32", "fp16")
+            for sh in (0, 1, 2)
+        )
         if has_roce:
             names.extend(
                 f"p8_roce_{dt}_sh{sh}"
@@ -792,6 +901,8 @@ class _CompiledP8RoceModule:
         dst_row_stride_elems: int,
         stream_ptr: int,
         use_pdl: bool = False,
+        route_row_stride_elems: int | None = None,
+        route_col_offset_elems: int | None = None,
     ) -> None:
         if num_rows <= 0 or num_col_blocks <= 0:
             return
@@ -807,6 +918,11 @@ class _CompiledP8RoceModule:
             raise ValueError(
                 f"p8_banded dst tensor must be 8-byte aligned, got 0x{int(dst.data_ptr()):x}"
             )
+        default_hidden = int(getattr(self, "_hidden", 5120))
+        r_stride = int(
+            default_hidden if route_row_stride_elems is None else route_row_stride_elems
+        )
+        r_col_off = int(-1 if route_col_offset_elems is None else route_col_offset_elems)
         dt = "fp16" if fp16_routes else "fp32"
         fn = f"p8_banded_{dt}_sh{int(shared_mode)}"
         grid_x = int(num_rows) * int(num_col_blocks)
@@ -822,9 +938,78 @@ class _CompiledP8RoceModule:
             ctypes.c_int32(int(col_block_start)),
             ctypes.c_int32(int(num_col_blocks)),
             ctypes.c_int32(int(dst_row_stride_elems)),
+            ctypes.c_int32(r_stride),
+            ctypes.c_int32(r_col_off),
         )
         # Banded combine launches non-PDL (USE_PDL_WAIT=false).
         _ = use_pdl
+        self._launch(fn, grid_x, c_args, stream_ptr, use_pdl=False)
+
+    def launch_banded_direct(
+        self,
+        *,
+        route_output: Any,
+        fp16_routes: bool,
+        weights: Any,
+        topk_ids: Any,
+        scale_component_packed: Any,
+        shared: Any | None,
+        shared_mode: int,
+        send_buf: Any,
+        recv_self_buf: Any,
+        num_tokens_m: int,
+        self_rank: int,
+        world_size: int,
+        local_rows: int,
+        ab_remap: int,
+        col_block_start: int,
+        num_col_blocks: int,
+        stream_ptr: int,
+        route_row_stride_elems: int | None = None,
+        route_col_offset_elems: int | None = None,
+    ) -> None:
+        total_padded = int(world_size) * int(local_rows)
+        if total_padded <= 0 or num_col_blocks <= 0:
+            return
+        if (
+            shared is not None
+            and int(shared_mode) in (1, 2)
+            and (int(shared.data_ptr()) & 7) != 0
+        ):
+            raise ValueError(
+                f"p8_banded_direct shared tensor must be 8-byte aligned, got 0x{int(shared.data_ptr()):x}"
+            )
+        if (int(send_buf.data_ptr()) & 7) != 0 or (int(recv_self_buf.data_ptr()) & 7) != 0:
+            raise ValueError(
+                "p8_banded_direct send_buf and recv_self_buf must be 8-byte aligned"
+            )
+        default_hidden = int(getattr(self, "_hidden", 5120))
+        r_stride = int(
+            default_hidden if route_row_stride_elems is None else route_row_stride_elems
+        )
+        r_col_off = int(-1 if route_col_offset_elems is None else route_col_offset_elems)
+        dt = "fp16" if fp16_routes else "fp32"
+        fn = f"p8_banded_direct_{dt}_sh{int(shared_mode)}"
+        grid_x = total_padded * int(num_col_blocks)
+        c_args = (
+            ctypes.c_uint64(int(route_output.data_ptr())),
+            ctypes.c_uint64(int(weights.data_ptr())),
+            ctypes.c_uint64(int(topk_ids.data_ptr())),
+            ctypes.c_uint64(int(scale_component_packed.data_ptr())),
+            ctypes.c_uint64(int(shared.data_ptr()) if shared is not None else 0),
+            ctypes.c_uint64(int(send_buf.data_ptr())),
+            ctypes.c_uint64(int(recv_self_buf.data_ptr())),
+            ctypes.c_int32(int(num_tokens_m)),
+            ctypes.c_int32(int(self_rank)),
+            ctypes.c_int32(int(world_size)),
+            ctypes.c_int32(int(local_rows)),
+            ctypes.c_int32(int(ab_remap)),
+            ctypes.c_int32(int(col_block_start)),
+            ctypes.c_int32(int(num_col_blocks)),
+            ctypes.c_int32(r_stride),
+            ctypes.c_int32(r_col_off),
+        )
+        # Banded direct combine ALWAYS launches non-PDL (USE_PDL_WAIT=false).
         self._launch(fn, grid_x, c_args, stream_ptr, use_pdl=False)
 
 
@@ -867,7 +1052,9 @@ def get_p8_roce_module(
             direct_roce_header=roce_header,
         )
         cubin = _compile_cubin(src, arch)
-        mod = _CompiledP8RoceModule(cubin, has_roce=(roce_header is not None))
+        mod = _CompiledP8RoceModule(
+            cubin, has_roce=(roce_header is not None), hidden=int(hidden)
+        )
         _MODULE_CACHE[key] = mod
         logger.info(
             "Compiled P8 DirectMesh/Banded reducer (topk=%d hidden=%d experts=%d inter=%d roce=%s arch=%s)",

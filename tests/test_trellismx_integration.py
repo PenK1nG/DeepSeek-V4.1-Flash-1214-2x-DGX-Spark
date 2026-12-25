@@ -1867,7 +1867,16 @@ class TestV03EngineUpgradesOffline(unittest.TestCase):
                 return []
 
             def __call__(
-                self, x, w, ids, out, *, scratch=None, config=None, skip_zero_scatter=False
+                self,
+                x,
+                w,
+                ids,
+                out,
+                *,
+                scratch=None,
+                config=None,
+                reserve_sms=0,
+                skip_zero_scatter=False,
             ):
                 events.append(("runtime", skip_zero_scatter))
                 if skip_zero_scatter:
@@ -3079,6 +3088,10 @@ class TestV03EngineUpgradesOffline(unittest.TestCase):
 
         # Verify hybrid_moe flushes pending control command even on eager prefill (M > max_m)
         hm_apply_src = inspect.getsource(hm_mod.TrellisMXTileLangHybridExperts.apply)
+        if hasattr(hm_mod.TrellisMXTileLangHybridExperts, "_apply_impl"):
+            hm_apply_src += "\n" + inspect.getsource(
+                hm_mod.TrellisMXTileLangHybridExperts._apply_impl
+            )
         self.assertIn("flush_pending_for_device", hm_apply_src)
         self.assertLess(
             hm_apply_src.index("flush_pending_for_device"),

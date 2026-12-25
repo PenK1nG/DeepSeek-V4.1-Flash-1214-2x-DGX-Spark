@@ -39,9 +39,12 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #if defined(__linux__)
@@ -2352,6 +2355,536 @@ int64_t ds41_kv_ro_index_read_block(
     std::memcpy(dst_buf, scratch, rec->payload_bytes);
     std::free(scratch);
     return static_cast<int64_t>(rec->payload_bytes);
+}
+
+}  // extern "C"
+
+// ---------------------------------------------------------------------------
+// Wave-2 `SPARK_V070_KVPEER_STREAM=1`: Zero-Alloc Bounded-4MiB `SKVB` Streamer
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kMaxStreamBatchKeys = 256u;
+constexpr size_t   kStreamChunkBytes   = 512u * 1024u;  // 512 KiB
+constexpr uint32_t kStreamNumChunks    = 8u;            // 8 * 512 KiB = 4.00 MiB hard cap
+constexpr size_t   kStreamSlabBytes    = kStreamChunkBytes * kStreamNumChunks;
+constexpr size_t   kSkvbHeaderBytes    = 8u;            // "SKVB" + uint32_le count
+constexpr size_t   kSkvbItemHdrBytes   = 41u;           // key[32] + u8 found + u32 crc32 + u32 len
+
+struct IeeeCrc32Tables {
+    uint32_t t[8][256];
+    IeeeCrc32Tables() {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[0][i] = c;
+        }
+        for (int s = 1; s < 8; ++s) {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t prev = t[s - 1][i];
+                t[s][i] = (prev >> 8) ^ t[0][prev & 0xFFu];
+            }
+        }
+    }
+};
+
+inline uint32_t ieee_crc32_compute(const void* data, size_t len) noexcept {
+    static const IeeeCrc32Tables kTbl;
+    uint32_t crc = 0xFFFFFFFFu;
+    const auto* p = static_cast<const uint8_t*>(data);
+    while (len >= 8) {
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + 4, 4);
+        lo ^= crc;
+        crc = kTbl.t[7][lo & 0xFFu] ^
+              kTbl.t[6][(lo >> 8) & 0xFFu] ^
+              kTbl.t[5][(lo >> 16) & 0xFFu] ^
+              kTbl.t[4][(lo >> 24) & 0xFFu] ^
+              kTbl.t[3][hi & 0xFFu] ^
+              kTbl.t[2][(hi >> 8) & 0xFFu] ^
+              kTbl.t[1][(hi >> 16) & 0xFFu] ^
+              kTbl.t[0][(hi >> 24) & 0xFFu];
+        p += 8;
+        len -= 8;
+    }
+    while (len > 0) {
+        crc = (crc >> 8) ^ kTbl.t[0][(crc ^ *p++) & 0xFFu];
+        len--;
+    }
+    return ~crc;
+}
+
+inline void store_u32_le(uint8_t* dst, uint32_t v) noexcept {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+struct GlobalStreamStagingPool {
+    std::mutex              mu;
+    std::condition_variable cv;
+    uint8_t*                base = nullptr;
+    uint32_t                busy_mask = 0u;
+
+    bool ensure_allocated_locked() noexcept {
+        if (base != nullptr) return true;
+        void* ptr = nullptr;
+        if (posix_memalign(&ptr, kUmaAlignBytes, kStreamSlabBytes) != 0 || !ptr) {
+            return false;
+        }
+        base = static_cast<uint8_t*>(ptr);
+        return true;
+    }
+
+    int acquire_contiguous(
+        size_t nbytes,
+        std::chrono::steady_clock::time_point deadline,
+        uint8_t** out_ptr,
+        uint32_t* out_mask) noexcept {
+        if (nbytes == 0 || nbytes > kStreamSlabBytes || !out_ptr || !out_mask) {
+            return -ENOSPC;
+        }
+        const uint32_t needed = static_cast<uint32_t>(
+            (nbytes + kStreamChunkBytes - 1u) / kStreamChunkBytes);
+        const uint32_t run_bits = (needed >= 32u) ? 0xFFFFFFFFu : ((1u << needed) - 1u);
+
+        std::unique_lock<std::mutex> lk(mu);
+        if (!ensure_allocated_locked()) {
+            return -ENOMEM;
+        }
+        for (;;) {
+            for (uint32_t start = 0; start + needed <= kStreamNumChunks; ++start) {
+                const uint32_t cand = run_bits << start;
+                if ((busy_mask & cand) == 0u) {
+                    busy_mask |= cand;
+                    *out_ptr = base + static_cast<size_t>(start) * kStreamChunkBytes;
+                    *out_mask = cand;
+                    return 0;
+                }
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return -ETIMEDOUT;
+            }
+            if (cv.wait_until(lk, deadline) == std::cv_status::timeout) {
+                for (uint32_t start = 0; start + needed <= kStreamNumChunks; ++start) {
+                    const uint32_t cand = run_bits << start;
+                    if ((busy_mask & cand) == 0u) {
+                        busy_mask |= cand;
+                        *out_ptr = base + static_cast<size_t>(start) * kStreamChunkBytes;
+                        *out_mask = cand;
+                        return 0;
+                    }
+                }
+                return -ETIMEDOUT;
+            }
+        }
+    }
+
+    void release_mask(uint32_t mask) noexcept {
+        if (mask == 0u) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            busy_mask &= ~mask;
+        }
+        cv.notify_all();
+    }
+};
+
+inline GlobalStreamStagingPool& stream_staging_pool() noexcept {
+    static GlobalStreamStagingPool kPool;
+    return kPool;
+}
+
+struct ScopedSlabLease {
+    uint8_t* ptr  = nullptr;
+    uint32_t mask = 0u;
+    ~ScopedSlabLease() {
+        if (mask != 0u) {
+            stream_staging_pool().release_mask(mask);
+        }
+    }
+};
+
+struct ScopedPrivateFd {
+    int fd = -1;
+    ~ScopedPrivateFd() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+};
+
+static int wait_fd_writable_deadline(
+    int fd,
+    std::chrono::steady_clock::time_point deadline) noexcept {
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return -ETIMEDOUT;
+        }
+        auto rem_ms_64 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             deadline - now)
+                             .count();
+        int wait_ms = (rem_ms_64 <= 0)
+                          ? 1
+                          : (rem_ms_64 > 60000 ? 60000 : static_cast<int>(rem_ms_64));
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = ::poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (pr == 0) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return -ETIMEDOUT;
+            }
+            continue;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+            return -EPIPE;
+        }
+        if ((pfd.revents & (POLLOUT | POLLHUP)) != 0) {
+            return 0;
+        }
+    }
+}
+
+static int writev_all_deadline(
+    int fd,
+    struct iovec* iov,
+    int iovcnt,
+    std::chrono::steady_clock::time_point deadline,
+    uint64_t* wire_sent) noexcept {
+    int cur = 0;
+    while (cur < iovcnt) {
+        while (cur < iovcnt && iov[cur].iov_len == 0) {
+            cur++;
+        }
+        if (cur >= iovcnt) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return -ETIMEDOUT;
+        }
+
+        ssize_t n = -1;
+#if defined(MSG_NOSIGNAL)
+        struct msghdr msg{};
+        msg.msg_iov = iov + cur;
+        msg.msg_iovlen = static_cast<size_t>(iovcnt - cur);
+        n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (n < 0 && errno == ENOTSOCK) {
+            n = ::writev(fd, iov + cur, iovcnt - cur);
+        }
+#else
+        n = ::writev(fd, iov + cur, iovcnt - cur);
+#endif
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                int wrc = wait_fd_writable_deadline(fd, deadline);
+                if (wrc != 0) return wrc;
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            return -EPIPE;
+        }
+        size_t advanced = static_cast<size_t>(n);
+        if (wire_sent) {
+            *wire_sent += static_cast<uint64_t>(advanced);
+        }
+        while (advanced > 0 && cur < iovcnt) {
+            if (advanced >= iov[cur].iov_len) {
+                advanced -= iov[cur].iov_len;
+                iov[cur].iov_len = 0;
+                cur++;
+            } else {
+                iov[cur].iov_base = static_cast<uint8_t*>(iov[cur].iov_base) + advanced;
+                iov[cur].iov_len -= advanced;
+                advanced = 0;
+            }
+        }
+    }
+    return 0;
+}
+
+static int emit_skvb_frame_deadline(
+    int fd,
+    const struct iovec* parts,
+    int part_cnt,
+    bool http_chunked,
+    std::chrono::steady_clock::time_point deadline,
+    uint64_t* wire_sent) noexcept {
+    size_t total_len = 0;
+    for (int i = 0; i < part_cnt; ++i) {
+        total_len += parts[i].iov_len;
+    }
+    if (total_len == 0) return 0;
+    if (!http_chunked) {
+        struct iovec local_iov[4];
+        for (int i = 0; i < part_cnt; ++i) local_iov[i] = parts[i];
+        return writev_all_deadline(fd, local_iov, part_cnt, deadline, wire_sent);
+    }
+    char chunk_hdr[24];
+    int hdr_len = std::snprintf(chunk_hdr, sizeof(chunk_hdr), "%zx\r\n", total_len);
+    if (hdr_len <= 0 || static_cast<size_t>(hdr_len) >= sizeof(chunk_hdr)) {
+        return -EINVAL;
+    }
+    static const char kCrLf[2] = {'\r', '\n'};
+    struct iovec chunk_iov[6];
+    chunk_iov[0].iov_base = chunk_hdr;
+    chunk_iov[0].iov_len  = static_cast<size_t>(hdr_len);
+    for (int i = 0; i < part_cnt; ++i) {
+        chunk_iov[1 + i] = parts[i];
+    }
+    chunk_iov[1 + part_cnt].iov_base = const_cast<char*>(kCrLf);
+    chunk_iov[1 + part_cnt].iov_len  = 2u;
+    return writev_all_deadline(fd, chunk_iov, part_cnt + 2, deadline, wire_sent);
+}
+
+static int pread_exact_eintr(
+    int fd,
+    uint8_t* dst,
+    size_t len,
+    uint64_t offset) noexcept {
+    size_t rem = len;
+    uint8_t* p = dst;
+    uint64_t off = offset;
+    while (rem > 0) {
+        ssize_t got = ::pread(fd, p, rem, static_cast<off_t>(off));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (got == 0) {
+            return -EIO;
+        }
+        p += got;
+        off += static_cast<uint64_t>(got);
+        rem -= static_cast<size_t>(got);
+    }
+    return 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+typedef struct DS41KvStreamStats {
+    uint32_t requested_keys;
+    uint32_t emitted_keys;
+    uint32_t found_blocks;
+    uint32_t missing_blocks;
+    uint32_t crc_failures;
+    uint32_t truncated_by_budget;
+    uint64_t payload_bytes_sent;
+    uint64_t wire_bytes_sent;
+} DS41KvStreamStats;
+
+int ds41_kv_ro_index_stream_skvb_to_fd(
+    DS41KvRoIndex* ro,
+    int out_fd,
+    const uint8_t* keys_flat,
+    uint32_t count,
+    uint32_t max_response_bytes,
+    uint32_t timeout_ms,
+    uint32_t http_chunked,
+    DS41KvStreamStats* out_stats) {
+    // CRITICAL SINGLE-OWNER FD INVARIANT (#416):
+    // `out_fd` is borrowed for writes only and is NEVER closed by this function
+    // on any success or error path.
+    DS41KvStreamStats st{};
+    if (out_stats) {
+        *out_stats = st;
+    }
+    if (!ro || out_fd < 0 || (count > 0u && !keys_flat)) {
+        return -EINVAL;
+    }
+    if (count > kMaxStreamBatchKeys) {
+        return -E2BIG;
+    }
+    if (max_response_bytes < kSkvbHeaderBytes) {
+        return -ENOSPC;
+    }
+
+#if defined(SO_NOSIGPIPE)
+    {
+        int one = 1;
+        (void)::setsockopt(out_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+
+    const uint32_t eff_timeout_ms = (timeout_ms == 0u) ? 10000u : timeout_ms;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(eff_timeout_ms);
+
+    // Hold mmap snapshot refcount + private dup of ring_fd through completion
+    // so concurrent index refresh() can never unmap or close under our stream.
+    std::shared_ptr<RoIdxSnapshot> s;
+    ScopedPrivateFd ring_dup;
+    int direct = 0;
+    {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        ro->ensure_ring_open_locked();
+        s = ro->snap;
+        direct = ro->direct_active;
+        if (ro->ring_fd >= 0) {
+            ring_dup.fd = ::dup(ro->ring_fd);
+        }
+    }
+
+    st.requested_keys = count;
+    const uint32_t max_items_by_hdr = static_cast<uint32_t>(
+        (max_response_bytes - kSkvbHeaderBytes) / kSkvbItemHdrBytes);
+    const uint32_t emit_count = std::min<uint32_t>(count, max_items_by_hdr);
+    st.emitted_keys = emit_count;
+    if (emit_count < count) {
+        st.truncated_by_budget = 1u;
+        st.missing_blocks += (count - emit_count);
+    }
+
+    const bool chunked = (http_chunked != 0u);
+    uint8_t skvb_hdr[kSkvbHeaderBytes];
+    std::memcpy(skvb_hdr, "SKVB", 4u);
+    store_u32_le(skvb_hdr + 4u, emit_count);
+    {
+        struct iovec hdr_iov{};
+        hdr_iov.iov_base = skvb_hdr;
+        hdr_iov.iov_len  = kSkvbHeaderBytes;
+        int rc = emit_skvb_frame_deadline(
+            out_fd, &hdr_iov, 1, chunked, deadline, &st.wire_bytes_sent);
+        if (rc != 0) {
+            if (out_stats) *out_stats = st;
+            return rc;
+        }
+    }
+
+    uint64_t used_budget = kSkvbHeaderBytes;
+    for (uint32_t i = 0; i < emit_count; ++i) {
+        const uint8_t* key32 = keys_flat + static_cast<size_t>(i) * DS41_KV_KEY_BYTES;
+        const uint64_t reserved_tail =
+            static_cast<uint64_t>(emit_count - 1u - i) * kSkvbItemHdrBytes;
+
+        const PersistedIdxRecord* rec =
+            (s && s->num_entries > 0u && ring_dup.fd >= 0) ? s->find_key(key32) : nullptr;
+        bool sent_hit = false;
+
+        if (rec != nullptr &&
+            rec->payload_bytes > 0u &&
+            rec->aligned_bytes >= rec->payload_bytes &&
+            rec->aligned_bytes <= kStreamSlabBytes &&
+            (rec->offset % s->block_align) == 0u &&
+            (rec->aligned_bytes % s->block_align) == 0u &&
+            rec->offset + rec->aligned_bytes <= s->capacity_bytes) {
+            const uint64_t needed_budget =
+                kSkvbItemHdrBytes + static_cast<uint64_t>(rec->payload_bytes);
+            if (used_budget + needed_budget + reserved_tail <= max_response_bytes) {
+                ScopedSlabLease lease;
+                int lrc = stream_staging_pool().acquire_contiguous(
+                    static_cast<size_t>(rec->aligned_bytes),
+                    deadline,
+                    &lease.ptr,
+                    &lease.mask);
+                if (lrc != 0) {
+                    if (out_stats) *out_stats = st;
+                    return lrc;
+                }
+
+                int prc = pread_exact_eintr(
+                    ring_dup.fd,
+                    lease.ptr,
+                    static_cast<size_t>(rec->aligned_bytes),
+                    rec->offset);
+#if defined(__linux__)
+                if (prc == 0 && !direct) {
+                    (void)::posix_fadvise(
+                        ring_dup.fd,
+                        static_cast<off_t>(rec->offset),
+                        static_cast<off_t>(rec->aligned_bytes),
+                        POSIX_FADV_DONTNEED);
+                }
+#else
+                (void)direct;
+#endif
+                // Verify Castagnoli CRC32C BEFORE publishing a single byte of this item!
+                if (prc == 0 &&
+                    crc32c_compute(lease.ptr, rec->payload_bytes) == rec->crc32c) {
+                    const uint32_t wire_crc =
+                        ieee_crc32_compute(lease.ptr, rec->payload_bytes);
+                    uint8_t item_hdr[kSkvbItemHdrBytes];
+                    std::memcpy(item_hdr, key32, DS41_KV_KEY_BYTES);
+                    item_hdr[32] = 1u;
+                    store_u32_le(item_hdr + 33u, wire_crc);
+                    store_u32_le(item_hdr + 37u, rec->payload_bytes);
+
+                    struct iovec item_iov[2];
+                    item_iov[0].iov_base = item_hdr;
+                    item_iov[0].iov_len  = kSkvbItemHdrBytes;
+                    item_iov[1].iov_base = lease.ptr;
+                    item_iov[1].iov_len  = static_cast<size_t>(rec->payload_bytes);
+
+                    int wrc = emit_skvb_frame_deadline(
+                        out_fd, item_iov, 2, chunked, deadline, &st.wire_bytes_sent);
+                    if (wrc != 0) {
+                        if (out_stats) *out_stats = st;
+                        return wrc;
+                    }
+                    used_budget += needed_budget;
+                    st.found_blocks++;
+                    st.payload_bytes_sent += rec->payload_bytes;
+                    sent_hit = true;
+                } else if (prc == 0) {
+                    // Concurrent ring wrap / disk corruption: fail closed BEFORE publish!
+                    st.crc_failures++;
+                }
+            } else {
+                st.truncated_by_budget = 1u;
+            }
+        }
+
+        if (!sent_hit) {
+            uint8_t miss_hdr[kSkvbItemHdrBytes];
+            std::memset(miss_hdr, 0, sizeof(miss_hdr));
+            std::memcpy(miss_hdr, key32, DS41_KV_KEY_BYTES);
+            struct iovec miss_iov{};
+            miss_iov.iov_base = miss_hdr;
+            miss_iov.iov_len  = kSkvbItemHdrBytes;
+            int wrc = emit_skvb_frame_deadline(
+                out_fd, &miss_iov, 1, chunked, deadline, &st.wire_bytes_sent);
+            if (wrc != 0) {
+                if (out_stats) *out_stats = st;
+                return wrc;
+            }
+            used_budget += kSkvbItemHdrBytes;
+            st.missing_blocks++;
+        }
+    }
+
+    if (chunked) {
+        static const char kEndChunk[5] = {'0', '\r', '\n', '\r', '\n'};
+        struct iovec end_iov{};
+        end_iov.iov_base = const_cast<char*>(kEndChunk);
+        end_iov.iov_len  = sizeof(kEndChunk);
+        int wrc = writev_all_deadline(out_fd, &end_iov, 1, deadline, &st.wire_bytes_sent);
+        if (wrc != 0) {
+            if (out_stats) *out_stats = st;
+            return wrc;
+        }
+    }
+
+    if (out_stats) {
+        *out_stats = st;
+    }
+    return 0;
 }
 
 }  // extern "C"

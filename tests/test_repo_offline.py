@@ -391,7 +391,7 @@ class EnvTemplateTests(unittest.TestCase):
             "DOCKER_LOG_MAX_SIZE=100m",
             "DOCKER_LOG_MAX_FILE=3",
             "MEMGUARD_ENABLE=1",
-            "MEMGUARD_MIN_AVAIL_MIB=1280",
+            "MEMGUARD_MIN_AVAIL_MIB=1536",
             "MEMGUARD_POLL_SEC=0.25",
             "TRANSPORT_MODE=roce",
             "NCCL_SOCKET_NTHREADS=1",
@@ -472,6 +472,26 @@ class EnvTemplateTests(unittest.TestCase):
             "SPARK_PRIORITY_AGING_S=30",
             "SPARK_UMA_ADMISSION_FLOOR_MIB=1536",
             "SPARK_KV_PEER_PROBE_DEADLINE_MS=150",
+            "SPARK_V070_L2_ONCE=0",
+            "SPARK_V070_L2_PERSIST_MB=12",
+            "SPARK_V070_PREFILL_POOL=0",
+            "SPARK_V070_COPY_ELISION=0",
+            "SPARK_V070_RP2_HIST=0",
+            "SPARK_V070_RESERVE_SMS=0",
+            "SPARK_V070_OUTPUT_SLICE=0",
+            "SPARK_V070_ADAPTIVE_TAU=0",
+            "SPARK_V070_C1_DINKELBACH_RC_SCALE=2.75",
+            "SPARK_V070_ROW_PRICE=0",
+            "SPARK_V070_ROW_PRICE_BONUS=0.24",
+            "SPARK_V070_MTP_FRM=0",
+            "SPARK_V070_MTP_FRM_CACHEABLE=0",
+            "SPARK_V070_ENGRAM_RIGHTSIZE=0",
+            "SPARK_V070_ENGRAM_PAR_QD=0",
+            "SPARK_V070_INDEX_STRIP=0",
+            "SPARK_V070_FC2_STRIP=0",
+            "SPARK_V070_WQA_MESH=0",
+            "SPARK_V070_COPY_524K=0",
+            "SPARK_V070_KVPEER_STREAM=0",
             "KV_NVME_ENABLE=",
             "KV_NVME_CAPACITY_GIB=64",
             "KV_NVME_QUEUE_DEPTH=16",
@@ -523,21 +543,49 @@ class EngineeringToolingF4Tests(unittest.TestCase):
         self.assertIn("expert_budget_kernel", names)
         self.assertIn("scheduler_priority_hook", names)
         self.assertIn("copy_drafter_dual_window_hook", names)
+        self.assertIn("mtp_carveout", names)
+        self.assertIn("v070_spec_hooks", names)
         self.assertEqual(by_name["scheduler_priority_hook"]["status"], "ready")
         self.assertEqual(by_name["copy_drafter_dual_window_hook"]["status"], "ready")
+        self.assertEqual(by_name["mtp_carveout"]["status"], "ready")
+        self.assertEqual(by_name["v070_spec_hooks"]["status"], "ready")
 
-    def test_v062_gateways_and_stack_version(self) -> None:
+    def test_v062_v070_gateways_manifests_and_stack_version(self) -> None:
+        import json as _json
         import api_gateway_v062
         import kvpeer_v062
+        import kvpeer_v070
 
         if str(ROOT / "patches") not in sys.path:
             sys.path.insert(0, str(ROOT / "patches"))
         from spark_ds41_trellismx import attach_ledger
 
-        self.assertEqual(attach_ledger.STACK_VERSION, "v0.6.2")
+        self.assertEqual(attach_ledger.STACK_VERSION, "v0.7.0")
         self.assertEqual(api_gateway_v062.run_offline_self_test(), 0)
         kvpeer_res = kvpeer_v062.run_offline_self_test()
         self.assertEqual(kvpeer_res["status"], "ok")
+        kvpeer070_res = kvpeer_v070.run_offline_self_test()
+        self.assertEqual(kvpeer070_res["status"], "ok")
+
+        m061 = _json.loads((ROOT / "patches/v061_upstream/MANIFEST.json").read_text(encoding="utf-8"))
+        m070 = _json.loads((ROOT / "patches/v070_upstream/MANIFEST.json").read_text(encoding="utf-8"))
+        self.assertEqual(m070["version"], "v0.7.0")
+        files_070 = m070["files"]
+        self.assertEqual(len(files_070), 10)
+        dests_061 = {e["container_dest"] for e in m061["files"]}
+        dests_070 = {e["container_dest"] for e in files_070}
+        self.assertEqual(len(dests_070), 10)
+        self.assertTrue(dests_061.isdisjoint(dests_070))
+        track_union: list[dict] = []
+        for track_name in ("architect", "kernels", "spec"):
+            tm = _json.loads(
+                (ROOT / f"patches/v070_upstream/MANIFEST.{track_name}.json").read_text(encoding="utf-8")
+            )
+            track_union.extend(tm["files"])
+        self.assertEqual(files_070, track_union)
+        for entry in files_070:
+            self.assertTrue((ROOT / entry["source"]).is_file(), entry["source"])
+            self.assertEqual(len(entry["base_v062_sha256"]), 64)
 
     def test_step_breakdown_interval_math_and_offline_self_test(self) -> None:
         self.assertEqual(step_breakdown.run_offline_self_test(), 0)

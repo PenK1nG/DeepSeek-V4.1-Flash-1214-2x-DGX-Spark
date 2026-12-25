@@ -10,12 +10,12 @@
     {
       "source": "patches/v061_upstream/mixin.py",
       "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/scheduler/mixin.py",
-      "description": "v0.6.1 scheduler mixin segment-carry alignment"
+      "description": "v0.6.1 scheduler mixin segment-carry alignment + v0.7.0 priority-safe preemption victim selection"
     },
     {
       "source": "patches/v061_upstream/scheduler.py",
       "container_dest": "/opt/spark-ds41f/candidate/vllm/vllm/v1/core/sched/scheduler.py",
-      "description": "v0.6.1 vLLM V1 scheduler upstream patch"
+      "description": "v0.6.1 vLLM V1 scheduler upstream patch + v0.7.0 PRIORITY multimodal encoder eviction UnboundLocalError & defer/fallback fixes"
     },
     {
       "source": "patches/v061_upstream/model_runner.py",

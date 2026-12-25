@@ -1,0 +1,34 @@
+{
+  "version": "v0.7.0",
+  "track": "spec",
+  "base_image": "deepseek-v41-1214-spark:v0.6.2",
+  "base_image_digest": "sha256:aea4bb00cd08eca00e0963ad482a0ad5edfdb6cf381c375c25c505101c25c3da",
+  "files": [
+    {
+      "source": "patches/v070_upstream/adaptive_verification.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/spec_decode/adaptive_verification.py",
+      "base_v062_sha256": "ef1333c8d0b851c4d02ac9d381a02e9b3dcabd1950ab98b87f077e61d0327e80",
+      "feature_flags": [
+        "SPARK_V070_ADAPTIVE_TAU",
+        "SPARK_V070_C1_DINKELBACH_RC_SCALE",
+        "SPARK_V070_ROW_PRICE",
+        "SPARK_V070_ROW_PRICE_BONUS"
+      ],
+      "description": "v0.7.0 Wave-1 S2a/S2b: wire _c1_dinkelbach_tau (default RC_SCALE=2.75, clamp [0.22, 0.38]) into get_num_tokens, c=2..4 early-knee (2*c, 0.65x waves 2..5, bonus=0.24, c>=6 invariant) row pricing, and strict TP confidence broadcast retention"
+    },
+    {
+      "source": "patches/v070_upstream/async_utils.py",
+      "container_dest": "/opt/spark-ds41f/candidate/vllm/vllm/v1/worker/gpu/async_utils.py",
+      "base_v062_sha256": "6fb282862e387d42b42f4bc3d34ffcd530710e3b98419db64b77a23108a28ebd",
+      "feature_flags": ["SPARK_V070_OUTPUT_SLICE"],
+      "description": "v0.7.0 Wave-1 S1: AsyncOutput valid-row/column slicing sampled_token_ids[:num_reqs, :max_ns] before .tolist() and fast-zero bool(sink_events.any()) guard preserving event sync and NaN checks"
+    },
+    {
+      "source": "patches/v070_upstream/tilelang_copy.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/sampling/tilelang_copy.py",
+      "base_v062_sha256": "5771f3a5b78f1225dd070e60d6cc7f8e9b9f999d550fe7a33e8d295b81879b05",
+      "feature_flags": ["SPARK_V070_COPY_524K"],
+      "description": "v0.7.0 Wave-2 S4: CUDA-graph-safe TileLang copy_index_524k & copy_probe_524k kernels (18-bit stride-2 pos <= 524,286, explicit delta in {0,1} odd-pos handling, 13-bit gen, -1 slot mask, cross-window n-gram prohibition, full match verification)"
+    }
+  ]
+}

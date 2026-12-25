@@ -1,0 +1,29 @@
+{
+  "version": "v0.7.0",
+  "track": "architect",
+  "base_image": "deepseek-v41-1214-spark:v0.6.2",
+  "base_image_digest": "sha256:aea4bb00cd08eca00e0963ad482a0ad5edfdb6cf381c375c25c505101c25c3da",
+  "files": [
+    {
+      "source": "patches/v070_upstream/mhc.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/mhc.py",
+      "base_v062_sha256": "d4e3eaa2291b8e2bdcc3f6eae73debad3bfe3d977c2f0c606575e546926d33f2",
+      "feature_flags": ["SPARK_V070_L2_ONCE"],
+      "description": "v0.7.0 P0-Bubble SPARK_V070_L2_ONCE=1: hold 12 MiB persisting L2 carve-out without per-chunk cudaDeviceSetLimit(6, 0) device-sync drains while preserving cudaCtxResetPersistingL2Cache() and stream policy resets in finally"
+    },
+    {
+      "source": "patches/v070_upstream/l2_prefetch.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/l2_prefetch.py",
+      "base_v062_sha256": "a6ecf0b298b3259a686902e9b1f38c557a9815773cdbddc96d4c442638e37eba",
+      "feature_flags": ["SPARK_V070_L2_ONCE", "SPARK_V070_L2_PERSIST_MB"],
+      "description": "v0.7.0 P0-Bubble configure_persisting_l2_once(): size primary CUDA context persisting L2 once per device before CUDA graph capture"
+    },
+    {
+      "source": "patches/v070_upstream/tilelang_moe.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/moe.py",
+      "base_v062_sha256": "b446d0c743f63b23eaf5115d7ba056fc0083f43dec77e1889962aa3a1ec10cea",
+      "feature_flags": ["SPARK_V070_L2_ONCE"],
+      "description": "v0.7.0 P0-Bubble SPARK_V070_L2_ONCE=1: prevent standalone TileLang MoE calls from resetting cudaLimitPersistingL2CacheSize to 0 while keeping stream accessPolicyWindow + cudaCtxResetPersistingL2Cache cleanup"
+    }
+  ]
+}

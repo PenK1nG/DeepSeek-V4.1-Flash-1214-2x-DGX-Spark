@@ -1,0 +1,104 @@
+{
+  "version": "v0.7.0",
+  "image_digest": "sha256:4e013212ea15191dfc09c7dcebf8935500572fd71c9338c0e07ddc85b28eb4a2",
+  "pre_replay_image_digest": "sha256:65e9c4826e890e858aa16f5de5e0feaba1f57b052711a0befda39cc95306ffd4",
+  "base_image_digest": "sha256:aea4bb00cd08eca00e0963ad482a0ad5edfdb6cf381c375c25c505101c25c3da",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "gpu_clock_nominal_mhz": 2418,
+  "gates": {
+    "greedy_parity_100_prompts": {
+      "pass": true,
+      "n_prompts": 100,
+      "with_concurrent_bg_decode_stress": true,
+      "bg_dec_ok": 161,
+      "bg_dec_err": 0,
+      "passkey_hits": 100,
+      "mismatch_count": 0,
+      "max_lp0_diff": 0.0,
+      "max_lp0_tol": 1e-05,
+      "doom_loops": 0,
+      "sink_flagged_delta": 0,
+      "wall_s": 116.85
+    },
+    "layer20_interleaved_pause_resume": {
+      "pass": true,
+      "interleaved_short_prefills": 219,
+      "long_requests_tested": 6,
+      "exact_matches_vs_solo": 6,
+      "sink_flagged_delta": 0,
+      "tok0_lp_max_diff": 0.0
+    },
+    "long_copy": {
+      "pass": true,
+      "completion_tokens": 946,
+      "ttft_s": 0.4438,
+      "wall_s": 3.8919,
+      "e2e_tps": 243.07,
+      "decode_tps": 274.07,
+      "has_doom_loop": false
+    },
+    "parallel_dsml_tools": {
+      "pass": true,
+      "num_tool_calls": 2,
+      "turn1_s": 0.9842,
+      "turn2_s": 0.5128
+    },
+    "vision_3img": {
+      "pass": true,
+      "wall_s": 0.5493,
+      "ordered_colors": ["red", "green", "blue"]
+    },
+    "vision_pyav_mp4": {
+      "pass": true,
+      "transport": "pyav_decoded_mp4_frames",
+      "codec": "libx264",
+      "mp4_bytes": 1851,
+      "frames": 3,
+      "wall_s": 0.491,
+      "ordered_colors": ["red", "green", "blue"]
+    },
+    "niah_374k_cold_and_hot_apc": {
+      "pass": true,
+      "prompt_tokens": 373960,
+      "needle": "FALCON-200815",
+      "cold_ttft_s": 52.2169,
+      "cold_tps": 7161.7,
+      "hot_apc_ttft_s": 0.9633,
+      "hot_apc_tps": 388207.2,
+      "hot_cached_tokens": 373760,
+      "hot_cache_hit_pct": 99.95
+    },
+    "spark_status": {
+      "pass": true,
+      "version": "v0.7.0",
+      "registered_hooks": 27,
+      "summary": {
+        "on": 21,
+        "idle": 7,
+        "off": 0,
+        "total_fallbacks": 0
+      },
+      "nodes": ["pair-a-api", "pair-a-r0"]
+    },
+    "real_production_6phase_replay": {
+      "pass": true,
+      "multiturn_sessions": "118/118",
+      "max_prompt_tokens": 238898,
+      "multimodal_images": 44,
+      "priority_mm_encoder_eviction_unbound_errors": 0,
+      "soak_600s_c10_completed": 257,
+      "chaos_tcp_rst_aborts_clean": "28/28",
+      "post_chaos_kv_usage_pct": 0.0,
+      "total_completed_requests": 1931,
+      "nan_or_log_errors": 0,
+      "head_rank0_min_uma_mib": 1606.4,
+      "worker_rank1_min_uma_mib": 3253.6
+    }
+  },
+  "post_gate_free_uma_mib": {
+    "head_rank0_min_during_gates_mib": 2128.4,
+    "head_rank0_steady_mib": 3050.3,
+    "worker_rank1_min_during_gates_mib": 3756.1,
+    "worker_rank1_steady_mib": 4640.5
+  }
+}

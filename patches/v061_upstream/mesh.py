@@ -62,7 +62,7 @@ def _compute_exchange_carve(
 
 
 class ExchangeLease:
-    """Generation-tracked lifetime lease over a ``BandedExchange`` slab view."""
+    """Generation-tracked lifetime lease over a ``DirectMesh`` slab view."""
 
     def __init__(
         self,
@@ -74,6 +74,8 @@ class ExchangeLease:
         ready_bands: int = 0,
         byte_span: tuple[int, int] = (0, 0),
         device: torch.device | None = None,
+        arena_kind: str = "banded",
+        views: tuple[torch.Tensor, ...] | None = None,
     ) -> None:
         self.lease_id = int(lease_id)
         self.mesh = mesh
@@ -84,10 +86,18 @@ class ExchangeLease:
         self.device = (
             device if device is not None else getattr(packed_view, "device", None)
         )
+        self.arena_kind = str(arena_kind)
+        self._views = tuple(views) if views is not None else None
         self._tail_finished = False
         self._released = False
+        self._claimed = False
         self._detached_tensor: torch.Tensor | None = None
+        self._detached_views: tuple[torch.Tensor, ...] | None = None
         self._consumer_stream: object | None = None
+        self._extra_consumer_streams: list[object] = []
+        self._release_stream: object | None = None
+        self._release_event: object | None = None
+        self._release_fences: list[tuple[object | None, object | None]] = []
 
     @property
     def tail_finished(self) -> bool:
@@ -98,8 +108,32 @@ class ExchangeLease:
         return self._released
 
     @property
+    def claimed(self) -> bool:
+        return self._claimed
+
+    def mark_claimed(self) -> None:
+        """Record that a lease-aware container (e.g. ``RankOrderParts``) owns this lease."""
+        self._claimed = True
+
+    def record_consumer(
+        self, stream: torch.cuda.Stream | None = None
+    ) -> None:
+        """Register an additional consumer stream that reads ``views`` before ``release``."""
+        st = self._resolve_stream(stream)
+        if st is not None and st not in self._extra_consumer_streams:
+            self._extra_consumer_streams.append(st)
+
+    @property
     def detached_tensor(self) -> torch.Tensor | None:
         return self._detached_tensor
+
+    @property
+    def views(self) -> tuple[torch.Tensor, ...]:
+        if self._detached_views is not None:
+            return self._detached_views
+        if self._views is not None:
+            return self._views
+        return (self.packed_view,)
 
     def _resolve_stream(
         self, stream: torch.cuda.Stream | None = None
@@ -135,38 +169,81 @@ class ExchangeLease:
     def detach_copy(
         self, stream: torch.cuda.Stream | None = None
     ) -> torch.Tensor:
-        """Finish any in-flight RDMA tail, snapshot ``packed_view`` into private
-        memory, and release this lease on ``DirectMesh``."""
+        """Finish any in-flight RDMA tail, snapshot ``packed_view`` (and any
+        multi-tensor ``views``) into private memory, and release this lease."""
         st = self._resolve_stream(stream)
         self.finish_tail(st)
         if self._detached_tensor is None:
             if st is not None and hasattr(torch.cuda, "stream"):
                 with torch.cuda.stream(st):
-                    self._detached_tensor = self.packed_view.clone()
+                    if self._views is not None:
+                        self._detached_views = tuple(v.clone() for v in self._views)
+                        self._detached_tensor = self._detached_views[-1]
+                    else:
+                        self._detached_tensor = self.packed_view.clone()
             else:
-                self._detached_tensor = self.packed_view.clone()
+                if self._views is not None:
+                    self._detached_views = tuple(v.clone() for v in self._views)
+                    self._detached_tensor = self._detached_views[-1]
+                else:
+                    self._detached_tensor = self.packed_view.clone()
         self.release(st)
         return self._detached_tensor
 
     def release(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Await any remaining RDMA tail, break session/mesh references so no
-        ``session <-> lease`` cycle can pin detached snapshots for cyclic GC,
-        and retire this lease on ``DirectMesh``."""
+        """Await any remaining RDMA tail, record a non-blocking stream fence,
+        break session/mesh references for cyclic GC, and retire on ``DirectMesh``."""
         st = self._resolve_stream(stream)
         self.finish_tail(st)
         if not self._released:
             mesh_ref = self.mesh
             sess_ref = self.session
+            streams_to_fence: list[object] = []
+            if st is not None:
+                streams_to_fence.append(st)
+            for extra_st in self._extra_consumer_streams:
+                if extra_st is not None and extra_st not in streams_to_fence:
+                    streams_to_fence.append(extra_st)
+            can_rec_ev = (
+                hasattr(torch, "cuda")
+                and torch.cuda.is_available()
+                and hasattr(torch.cuda, "Event")
+            )
+            fences: list[tuple[object | None, object | None]] = []
+            rec_ev = None
+            for cand_st in streams_to_fence:
+                cand_ev = None
+                if can_rec_ev and hasattr(cand_st, "cuda_stream"):
+                    try:
+                        ev = torch.cuda.Event(enable_timing=False)
+                        ev.record(cand_st)
+                        cand_ev = ev
+                    except Exception:
+                        cand_ev = None
+                if cand_st is st:
+                    rec_ev = cand_ev
+                fences.append((cand_st, cand_ev))
+            if not fences and (st is not None or rec_ev is not None):
+                fences.append((st, rec_ev))
+            self._release_stream = st
+            self._release_event = rec_ev
+            self._release_fences = fences
             self._released = True
             self.session = None
             self.mesh = None
             self._consumer_stream = None
+            self._extra_consumer_streams.clear()
             if self._detached_tensor is not None:
                 self.packed_view = self._detached_tensor
+            if self._detached_views is not None:
+                self._views = self._detached_views
             if sess_ref is not None and getattr(sess_ref, "lease", None) is self:
                 sess_ref.lease = None
             if mesh_ref is not None:
-                mesh_ref._retire_banded_lease(self)
+                if hasattr(mesh_ref, "_retire_lease"):
+                    mesh_ref._retire_lease(self)
+                elif hasattr(mesh_ref, "_retire_banded_lease"):
+                    mesh_ref._retire_banded_lease(self)
 
 
 class _RoceMeshSeg(ctypes.Structure):
@@ -545,8 +622,20 @@ class DirectMesh:
         # Partition usable_bytes into:
         #   [0, _ag_end): cyclic bump arena for AllGather outputs (zero-copy views)
         #   [_ex_base, _ex_base + _banded_carve_bytes): BandedExchange sub-arena
-        #   [_ex_base + _banded_carve_bytes, usable_bytes): general ping-pong exchange sub-arena
-        self._ag_end = (self.usable_bytes // 2) & ~4095
+        #   [_ex_base + _banded_carve_bytes, usable_bytes): general ping-pong / leased exchange sub-arena
+        copy_elision_on = os.environ.get("SPARK_V070_COPY_ELISION", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if copy_elision_on and self.usable_bytes >= (300 << 20):
+            # Preserve >=92 MiB for cyclic AllGather (>2.1x max 42.3 MiB M=8320 MXFP8 gather)
+            # and >=104 MiB for BandedExchange while expanding general_exchange_arena to ~124 MiB
+            # so full M=8320 _project_exchange slices and WO o_lora pairs fit zero-copy.
+            self._ag_end = (92 << 20) & ~4095
+        else:
+            self._ag_end = (self.usable_bytes // 2) & ~4095
         self._ag_cursor = 0
         self._ex_base = self._ag_end
         self._ex_bytes = self.usable_bytes - self._ex_base
@@ -555,6 +644,12 @@ class DirectMesh:
         )
         self._banded_lease_seq = 0
         self._active_banded_lease: ExchangeLease | None = None
+        self._active_general_lease: ExchangeLease | None = None
+        self._last_general_release_stream: object | None = None
+        self._last_general_release_event: object | None = None
+        self._active_ag_leases: list[ExchangeLease] = []
+        self._retired_ag_fences: list[tuple[int, int, object | None, object | None]] = []
+        self._waited_ag_event_streams: dict[int, set[object]] = {}
         self._ex_parity = 0
         self._closed = False
 
@@ -701,6 +796,241 @@ class DirectMesh:
         ):
             self._active_banded_lease = None
 
+    def _retire_general_lease(self, lease: ExchangeLease) -> None:
+        if self._active_general_lease is lease or (
+            self._active_general_lease is not None
+            and self._active_general_lease.lease_id == lease.lease_id
+        ):
+            self._last_general_release_stream = lease._release_stream
+            self._last_general_release_event = lease._release_event
+            self._active_general_lease = None
+
+    @staticmethod
+    def _is_fence_event_completed(fev: object | None) -> bool:
+        if fev is None:
+            return False
+        query_fn = getattr(fev, "query", None)
+        if not callable(query_fn):
+            return False
+        try:
+            return bool(query_fn())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _coalesce_ag_fences(
+        entries: list[tuple[int, int, object | None, object | None]],
+    ) -> list[tuple[int, int, object | None, object | None]]:
+        out: list[tuple[int, int, object | None, object | None]] = []
+        for flo, fhi, fst, fev in entries:
+            if fhi <= flo:
+                continue
+            if (
+                out
+                and out[-1][1] == flo
+                and out[-1][2] is fst
+                and out[-1][3] is fev
+            ):
+                out[-1] = (out[-1][0], fhi, fst, fev)
+            else:
+                out.append((flo, fhi, fst, fev))
+        return out
+
+    def _prune_completed_ag_fences(self) -> None:
+        waited_map: dict[int, set[object]] | None = getattr(
+            self, "_waited_ag_event_streams", None
+        )
+        kept: list[tuple[int, int, object | None, object | None]] = []
+        live_ev_ids: set[int] = set()
+        for flo, fhi, fst, fev in self._retired_ag_fences:
+            if fhi <= flo or self._is_fence_event_completed(fev):
+                continue
+            kept.append((int(flo), int(fhi), fst, fev))
+            if fev is not None:
+                live_ev_ids.add(id(fev))
+        self._retired_ag_fences = self._coalesce_ag_fences(kept)
+        if waited_map:
+            for ev_id in list(waited_map.keys()):
+                if ev_id not in live_ev_ids:
+                    waited_map.pop(ev_id, None)
+
+    def _retire_ag_lease(self, lease: ExchangeLease) -> None:
+        self._active_ag_leases = [
+            item
+            for item in self._active_ag_leases
+            if item is not lease and item.lease_id != lease.lease_id and not item.released
+        ]
+        self._prune_completed_ag_fences()
+        lo, hi = int(lease.byte_span[0]), int(lease.byte_span[1])
+        if hi > lo:
+            fences = getattr(lease, "_release_fences", None) or []
+            if fences:
+                for fst, fev in fences:
+                    if (fev is not None or fst is not None) and not self._is_fence_event_completed(fev):
+                        self._retired_ag_fences.append((lo, hi, fst, fev))
+            elif (
+                lease._release_event is not None or lease._release_stream is not None
+            ) and not self._is_fence_event_completed(lease._release_event):
+                self._retired_ag_fences.append(
+                    (lo, hi, lease._release_stream, lease._release_event)
+                )
+
+    def _retire_lease(self, lease: ExchangeLease) -> None:
+        kind = getattr(lease, "arena_kind", "banded")
+        if kind == "general_exchange":
+            self._retire_general_lease(lease)
+        elif kind == "allgather":
+            self._retire_ag_lease(lease)
+        else:
+            self._retire_banded_lease(lease)
+
+    @staticmethod
+    def _fence_stream_against(
+        st: torch.cuda.Stream | None,
+        other_stream: object | None,
+        other_event: object | None,
+    ) -> None:
+        if st is None:
+            return
+        if other_event is not None:
+            query_fn = getattr(other_event, "query", None)
+            if callable(query_fn):
+                try:
+                    if bool(query_fn()):
+                        return
+                except Exception:
+                    pass
+            if other_stream is not st and hasattr(st, "wait_event"):
+                st.wait_event(other_event)
+                return
+        if (
+            other_stream is not None
+            and other_stream is not st
+            and hasattr(st, "wait_stream")
+        ):
+            st.wait_stream(other_stream)
+
+    def _prepare_general_exchange_arena(
+        self, stream: torch.cuda.Stream | None = None
+    ) -> None:
+        st = (
+            stream
+            if stream is not None
+            else (
+                torch.cuda.current_stream(self.device)
+                if getattr(self.device, "type", None) == "cuda"
+                and torch.cuda.is_available()
+                else None
+            )
+        )
+        active = self._active_general_lease
+        if active is not None and not active.released:
+            if not getattr(active, "claimed", False):
+                raise RuntimeError(
+                    "Refusing to overwrite unclaimed DirectMesh general_exchange lease"
+                )
+            active.detach_copy(st)
+        self._fence_stream_against(
+            st,
+            self._last_general_release_stream,
+            self._last_general_release_event,
+        )
+        self._last_general_release_stream = st
+        self._last_general_release_event = None
+
+    def can_lease_general_exchange(
+        self, specs: Sequence[tuple[tuple[int, ...], torch.dtype]]
+    ) -> bool:
+        """Whether ``specs`` fit inside the ``BandedExchange``-disjoint general
+        exchange sub-arena ``[general_exchange_arena_base, usable_bytes)`` without
+        overwriting an unclaimed live raw-tensor lease."""
+        if (
+            self._closed
+            or self._mesh is None
+            or not specs
+            or self._lib.roce_mesh_worker_active(self._mesh) == 0
+            or (
+                torch.cuda.is_available()
+                and torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            return False
+        active = self._active_general_lease
+        if (
+            active is not None
+            and not active.released
+            and not getattr(active, "claimed", False)
+        ):
+            return False
+        total = 0
+        for shape, dtype in specs:
+            numel = 1
+            for d in shape:
+                if int(d) < 0:
+                    return False
+                numel *= int(d)
+            nbytes = numel * int(dtype.itemsize)
+            if nbytes <= 0:
+                return False
+            total += (nbytes + 4095) & ~4095
+        return total <= self.general_exchange_arena_bytes
+
+    def lease_general_exchange(
+        self,
+        specs: Sequence[tuple[tuple[int, ...], torch.dtype]],
+        *,
+        stream: torch.cuda.Stream | None = None,
+    ) -> tuple[tuple[torch.Tensor, ...], ExchangeLease] | None:
+        """Allocate generation-tracked zero-copy views ``(v_0, v_1, ...)`` inside
+        the ``BandedExchange``-disjoint general exchange sub-arena.
+
+        Views returned here lie strictly within ``[general_exchange_arena_base,
+        usable_bytes)``, so passing them to ``DirectMesh.exchange_into`` takes the
+        zero-copy hardware RDMA fast path with zero DtoH/HtoD staging bounces.
+        Returns ``None`` when ``specs`` exceed ``general_exchange_arena_bytes`` or
+        during CUDA graph capture.
+        """
+        if not self.can_lease_general_exchange(specs):
+            return None
+        st = (
+            stream
+            if stream is not None
+            else (
+                torch.cuda.current_stream(self.device)
+                if getattr(self.device, "type", None) == "cuda"
+                and torch.cuda.is_available()
+                else None
+            )
+        )
+        self._prepare_general_exchange_arena(st)
+        base = self.general_exchange_arena_base
+        cur = base
+        views: list[torch.Tensor] = []
+        for shape, dtype in specs:
+            dims = tuple(int(d) for d in shape)
+            numel = 1
+            for d in dims:
+                numel *= d
+            nbytes = numel * int(dtype.itemsize)
+            views.append(self.view(cur, dims, dtype))
+            cur += (nbytes + 4095) & ~4095
+        views_tuple = tuple(views)
+        self._banded_lease_seq += 1
+        lease = ExchangeLease(
+            lease_id=self._banded_lease_seq,
+            mesh=self,
+            session=None,
+            packed_view=views_tuple[-1],
+            ready_bands=0,
+            byte_span=(base, cur),
+            device=self.device,
+            arena_kind="general_exchange",
+            views=views_tuple,
+        )
+        lease._mark_tail_finished(st)
+        self._active_general_lease = lease
+        return views_tuple, lease
+
     def _prepare_new_banded_session(
         self,
         total_need: int,
@@ -739,6 +1069,13 @@ class DirectMesh:
                 f"carveable banded arena {max_banded} B (total ex={self._ex_bytes} B)"
             )
         if new_carve > self._banded_carve_bytes:
+            active_gen = self._active_general_lease
+            if active_gen is not None and not active_gen.released:
+                if not getattr(active_gen, "claimed", False):
+                    raise RuntimeError(
+                        "Cannot expand DirectMesh banded arena over unclaimed general_exchange lease"
+                    )
+                active_gen.detach_copy(stream)
             if (
                 getattr(self.device, "type", None) == "cuda"
                 and torch.cuda.is_available()
@@ -762,21 +1099,169 @@ class DirectMesh:
             ready_bands=ready_bands,
             byte_span=session.byte_span,
             device=device if device is not None else self.device,
+            arena_kind="banded",
         )
         session.lease = lease
         self._active_banded_lease = lease
         return lease
 
-    def _alloc_ag_block(self, nbytes: int) -> int:
+    def _prune_released_ag_leases(self) -> list[ExchangeLease]:
+        live = [item for item in self._active_ag_leases if not item.released]
+        self._active_ag_leases = live
+        return live
+
+    def _find_free_ag_offset(self, nbytes: int) -> int | None:
+        """Find a 4 KiB-aligned interval ``[off, off + aligned)`` in ``[0, _ag_end)``
+        strictly disjoint from all unretired ``_active_ag_leases`` spans, or ``None``."""
+        aligned = (int(nbytes) + 4095) & ~4095
+        if aligned <= 0 or aligned > self._ag_end:
+            return None
+        live = self._prune_released_ag_leases()
+        if not live:
+            if self._ag_cursor + aligned <= self._ag_end:
+                return self._ag_cursor
+            return 0
+        spans = sorted(
+            (int(item.byte_span[0]), int(item.byte_span[1]))
+            for item in live
+            if item.byte_span[1] > item.byte_span[0]
+        )
+
+        def _scan_from(start_off: int, limit_hi: int) -> int | None:
+            cand = (int(start_off) + 4095) & ~4095
+            while cand + aligned <= limit_hi:
+                bumped = False
+                for alo, ahi in spans:
+                    if cand < ahi and alo < cand + aligned:
+                        cand = (ahi + 4095) & ~4095
+                        bumped = True
+                        break
+                if not bumped:
+                    return cand
+            return None
+
+        hit = _scan_from(self._ag_cursor, self._ag_end)
+        if hit is not None:
+            return hit
+        if self._ag_cursor > 0:
+            return _scan_from(0, self._ag_end)
+        return None
+
+    def has_free_ag_span(self, nbytes: int) -> bool:
+        """Return True iff ``nbytes`` can be allocated without overlapping any unretired AG lease."""
+        return self._find_free_ag_offset(nbytes) is not None
+
+    def _largest_free_ag_span(self) -> int:
+        """Return the largest 4 KiB-aligned contiguous byte gap in ``[0, _ag_end)``
+        disjoint from all unretired ``_active_ag_leases``."""
+        live = self._prune_released_ag_leases()
+        if not live:
+            return self._ag_end
+        spans = sorted(
+            (max(0, int(item.byte_span[0])), min(self._ag_end, int(item.byte_span[1])))
+            for item in live
+            if item.byte_span[1] > item.byte_span[0]
+        )
+        best = 0
+        cursor = 0
+        for alo, ahi in spans:
+            alo_aligned = alo & ~4095
+            if alo_aligned > cursor:
+                best = max(best, alo_aligned - cursor)
+            cursor = max(cursor, (ahi + 4095) & ~4095)
+        if self._ag_end > cursor:
+            best = max(best, (self._ag_end - cursor) & ~4095)
+        return best
+
+    def _fence_ag_span(
+        self,
+        lo: int,
+        hi: int,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        if hi <= lo:
+            return
+        st = (
+            stream
+            if stream is not None
+            else (
+                torch.cuda.current_stream(self.device)
+                if getattr(self.device, "type", None) == "cuda"
+                and torch.cuda.is_available()
+                else None
+            )
+        )
+        for active in self._prune_released_ag_leases():
+            alo, ahi = active.byte_span
+            if lo < ahi and alo < hi:
+                raise RuntimeError(
+                    f"Refusing to overwrite active unretired DirectMesh AG lease "
+                    f"[{alo}, {ahi}) with [{lo}, {hi})"
+                )
+        self._prune_completed_ag_fences()
+        waited_map: dict[int, set[object]] | None = getattr(
+            self, "_waited_ag_event_streams", None
+        )
+        if waited_map is None:
+            waited_map = {}
+            self._waited_ag_event_streams = waited_map
+        st_key = getattr(st, "cuda_stream", id(st)) if st is not None else None
+        remaining: list[tuple[int, int, object | None, object | None]] = []
+        for flo, fhi, fst, fev in self._retired_ag_fences:
+            if hi <= flo or lo >= fhi:
+                remaining.append((flo, fhi, fst, fev))
+                continue
+            ov_lo = max(flo, lo)
+            ov_hi = min(fhi, hi)
+            if fev is not None:
+                seen_streams = waited_map.setdefault(id(fev), set())
+                fst_key = getattr(fst, "cuda_stream", id(fst)) if fst is not None else None
+                if (
+                    st is not None
+                    and st is not fst
+                    and st_key != fst_key
+                    and st_key not in seen_streams
+                ):
+                    self._fence_stream_against(st, fst, fev)
+                    seen_streams.add(st_key)
+                if flo < lo:
+                    remaining.append((flo, lo, fst, fev))
+                # Retain incomplete event fence across [ov_lo, ov_hi) until fev.query() == True
+                # so other producer streams touching [ov_lo, ov_hi) also wait on fev.
+                remaining.append((ov_lo, ov_hi, fst, fev))
+                if hi < fhi:
+                    remaining.append((hi, fhi, fst, fev))
+            else:
+                self._fence_stream_against(st, fst, None)
+                if flo < lo:
+                    remaining.append((flo, lo, fst, None))
+                if st is not None:
+                    remaining.append((ov_lo, ov_hi, st, None))
+                elif fst is not None:
+                    remaining.append((ov_lo, ov_hi, fst, None))
+                if hi < fhi:
+                    remaining.append((hi, fhi, fst, None))
+        self._retired_ag_fences = self._coalesce_ag_fences(remaining)
+
+    def _alloc_ag_block(
+        self,
+        nbytes: int,
+        stream: torch.cuda.Stream | None = None,
+    ) -> int:
         aligned = (int(nbytes) + 4095) & ~4095
         if aligned > self._ag_end:
             raise ValueError(
                 f"DirectMesh allgather request {aligned} B exceeds arena {self._ag_end} B"
             )
-        if self._ag_cursor + aligned > self._ag_end:
-            self._ag_cursor = 0
-        off = self._ag_cursor
-        self._ag_cursor += aligned
+        off = self._find_free_ag_offset(aligned)
+        if off is None:
+            raise RuntimeError(
+                f"DirectMesh allgather arena ({self._ag_end} B) has no free {aligned} B "
+                f"span disjoint from {len(self._active_ag_leases)} unretired lease(s)"
+            )
+        self._ag_cursor = 0 if (off + aligned >= self._ag_end) else (off + aligned)
+        if self._retired_ag_fences or self._active_ag_leases:
+            self._fence_ag_span(off, off + aligned, stream)
         return off
 
     def can_allgather_many(
@@ -800,8 +1285,8 @@ class DirectMesh:
                 int(padded_rows[idx]) if idx < len(padded_rows) else 0,
             )
             total += (alloc_rows * row_bytes + 4095) & ~4095
-        # Keep total <= half the cyclic arena so back-to-back live tensors never alias.
-        return total <= self._ag_end // 2
+        # Keep total <= half the cyclic arena and strictly disjoint from any unretired AG lease.
+        return total <= self._ag_end // 2 and self._find_free_ag_offset(total) is not None
 
     def allgather_many_async(
         self,
@@ -833,7 +1318,17 @@ class DirectMesh:
             alloc_bytes = (alloc_rows * row_elems * elem_bytes + 4095) & ~4095
             specs.append((inp, local_rows, tail, local_bytes, want_rows, alloc_rows, alloc_bytes))
             total_alloc += alloc_bytes
-        base_off = self._alloc_ag_block(total_alloc)
+        min_reserve = min(4 * 1024 * 1024, max(4096, (self._ag_end // 8) & ~4095))
+        active_bytes = sum(
+            max(0, int(item.byte_span[1]) - int(item.byte_span[0]))
+            for item in self._prune_released_ag_leases()
+        )
+        if (
+            active_bytes + total_alloc + min_reserve > self._ag_end
+            or self._find_free_ag_offset(total_alloc) is None
+        ):
+            return None
+        base_off = self._alloc_ag_block(total_alloc, stream=st)
         cur = base_off
         with torch.cuda.stream(st):
             for inp, local_rows, tail, local_bytes, want_rows, alloc_rows, alloc_bytes in specs:
@@ -849,6 +1344,85 @@ class DirectMesh:
         wait = self.allgather_async(segs, stream=st)
         return tuple(outs), wait
 
+    def allgather_many_leased(
+        self,
+        tensors: Sequence[torch.Tensor],
+        *,
+        out_rows: Sequence[int] = (),
+        stream: torch.cuda.Stream | None = None,
+    ) -> tuple[tuple[torch.Tensor, ...], ExchangeLease] | None:
+        """AllGather ``tensors`` on ``stream``, await RDMA completion in hardware,
+        and return ``(zero_copy_out_views, ExchangeLease)`` without ``o.clone()``.
+
+        Any wrap-around reuse of ``[base_off, cur)`` in ``_alloc_ag_block``
+        automatically detaches unretired leases or hardware-waits retired lease
+        events, guaranteeing zero aliasing across streams or segment pauses.
+        """
+        if (
+            torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        ) or not self.can_allgather_many(tensors, padded_rows=out_rows):
+            return None
+        st = stream if stream is not None else torch.cuda.current_stream(self.device)
+        segs: list[tuple[int, int, int, int]] = []
+        outs: list[torch.Tensor] = []
+        total_alloc = 0
+        specs = []
+        for idx, t in enumerate(tensors):
+            inp = t.contiguous()
+            local_rows = int(inp.shape[0])
+            tail = inp.shape[1:]
+            elem_bytes = inp.element_size()
+            row_elems = inp.numel() // max(local_rows, 1)
+            local_bytes = local_rows * row_elems * elem_bytes
+            world_rows = self.world_size * local_rows
+            want_rows = int(out_rows[idx]) if idx < len(out_rows) else world_rows
+            alloc_rows = max(world_rows, want_rows)
+            alloc_bytes = (alloc_rows * row_elems * elem_bytes + 4095) & ~4095
+            specs.append((inp, local_rows, tail, local_bytes, want_rows, alloc_rows, alloc_bytes))
+            total_alloc += alloc_bytes
+        min_reserve = min(4 * 1024 * 1024, max(4096, (self._ag_end // 8) & ~4095))
+        active_bytes = sum(
+            max(0, int(item.byte_span[1]) - int(item.byte_span[0]))
+            for item in self._prune_released_ag_leases()
+        )
+        if (
+            active_bytes + total_alloc + min_reserve > self._ag_end
+            or self._find_free_ag_offset(total_alloc) is None
+        ):
+            return None
+        base_off = self._alloc_ag_block(total_alloc, stream=st)
+        cur = base_off
+        with torch.cuda.stream(st):
+            for inp, local_rows, tail, local_bytes, want_rows, alloc_rows, alloc_bytes in specs:
+                full = self.view(cur, (alloc_rows, *tail), inp.dtype)
+                if local_rows > 0:
+                    r0 = self.rank * local_rows
+                    dst_local = full[r0 : r0 + local_rows]
+                    if dst_local.data_ptr() != inp.data_ptr():
+                        dst_local.copy_(inp, non_blocking=True)
+                segs.append((cur, cur, local_bytes, local_bytes))
+                outs.append(full[:want_rows])
+                cur += alloc_bytes
+        wait = self.allgather_async(segs, stream=st)
+        wait(st)
+        outs_tuple = tuple(outs)
+        self._banded_lease_seq += 1
+        lease = ExchangeLease(
+            lease_id=self._banded_lease_seq,
+            mesh=self,
+            session=None,
+            packed_view=outs_tuple[-1],
+            ready_bands=0,
+            byte_span=(base_off, cur),
+            device=self.device,
+            arena_kind="allgather",
+            views=outs_tuple,
+        )
+        lease._mark_tail_finished(st)
+        self._active_ag_leases.append(lease)
+        return outs_tuple, lease
+
     def all_gather_into(
         self,
         dst: torch.Tensor,
@@ -861,7 +1435,13 @@ class DirectMesh:
         local_bytes = src_c.numel() * src_c.element_size()
         if local_bytes == 0:
             return
-        max_chunk = (self._ag_end // (2 * self.world_size)) & ~4095
+        free_span = self._largest_free_ag_span()
+        max_chunk = min(self._ag_end // 2, free_span) // self.world_size
+        max_chunk &= ~4095
+        if max_chunk <= 0:
+            raise RuntimeError(
+                "DirectMesh all_gather_into has no free staging page disjoint from unretired AG leases"
+            )
         src_u8 = src_c.view(torch.uint8).reshape(-1)
         dst_is_contig = dst.is_contiguous()
         dst_buf = dst if dst_is_contig else torch.empty_like(dst, memory_format=torch.contiguous_format)
@@ -869,7 +1449,7 @@ class DirectMesh:
         off = 0
         while off < local_bytes:
             cbytes = min(max_chunk, local_bytes - off)
-            slab_off = self._alloc_ag_block(self.world_size * cbytes)
+            slab_off = self._alloc_ag_block(self.world_size * cbytes, stream=st)
             slab_u8 = self.view(slab_off, (self.world_size, cbytes), torch.uint8)
             with torch.cuda.stream(st):
                 slab_u8[self.rank].copy_(src_u8[off : off + cbytes], non_blocking=True)
@@ -925,6 +1505,7 @@ class DirectMesh:
             )
         per_rank_elems = total_elems // self.world_size
         elem_size = src_c.element_size()
+        self._prepare_general_exchange_arena(st)
         gen_base = self.general_exchange_arena_base
         gen_bytes = self.general_exchange_arena_bytes
         half_bytes = (gen_bytes // 2) & ~4095
@@ -1018,14 +1599,20 @@ class DirectMesh:
         nbytes = tensor.numel() * tensor.element_size()
         if nbytes == 0:
             return
-        max_chunk = (self._ag_end // (2 * self.world_size)) & ~4095
+        free_span = self._largest_free_ag_span()
+        max_chunk = min(self._ag_end // 2, free_span) // self.world_size
+        max_chunk &= ~4095
+        if max_chunk <= 0:
+            raise RuntimeError(
+                "DirectMesh all_gather_into has no free staging page disjoint from unretired AG leases"
+            )
         t_is_contig = tensor.is_contiguous()
         t_buf = tensor if t_is_contig else tensor.contiguous()
         t_u8 = t_buf.view(torch.uint8).reshape(-1)
         off = 0
         while off < nbytes:
             cbytes = min(max_chunk, nbytes - off)
-            slab_off = self._alloc_ag_block(self.world_size * cbytes)
+            slab_off = self._alloc_ag_block(self.world_size * cbytes, stream=st)
             slab_u8 = self.view(slab_off, (self.world_size, cbytes), torch.uint8)
             if self.rank == src:
                 with torch.cuda.stream(st):
@@ -1093,6 +1680,7 @@ class DirectMesh:
         # Chunked path for arbitrary device tensors; uses the dedicated general
         # exchange sub-arena [general_exchange_arena_base, usable_bytes), strictly
         # disjoint from BandedExchange [banded_arena_base, general_exchange_arena_base).
+        self._prepare_general_exchange_arena(st)
         gen_base = self.general_exchange_arena_base
         gen_bytes = self.general_exchange_arena_bytes
         half_bytes = (gen_bytes // 2) & ~4095

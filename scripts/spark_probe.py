@@ -273,10 +273,34 @@ HOOK_SPECS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], str], ...] =
         (
             "DualWindowCopyConfig",
             "DualWindowHeadIndex",
+            "Copy524KStride2Index",
             "install_copy_drafter_dual_window_hook",
         ),
         (),
-        "Restore patches/spark_ds41_trellismx/copy_drafter_dual_window_hook.py (v0.6.2 generation-safe pinned 2-stride [0..16,384) head prefix index).",
+        "Restore patches/spark_ds41_trellismx/copy_drafter_dual_window_hook.py (v0.6.2/v0.7.0 generation-safe pinned 2-stride head & 524K 18-bit prefix index).",
+    ),
+    (
+        "mtp_carveout",
+        "patches/spark_ds41_trellismx/mtp_carveout.py",
+        (
+            "maybe_allocate_mtp_w2",
+            "register_mtp_w2_ownership",
+            "verify_registered_mtp_checksums",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/mtp_carveout.py (v0.7.0 direct-stream MTP w2_trellis DISPLAY_FRM carveout helper).",
+    ),
+    (
+        "v070_spec_hooks",
+        "patches/spark_ds41_trellismx/v070_spec_hooks.py",
+        (
+            "V070SpecConfig",
+            "install_v070_spec_hooks",
+            "should_broadcast_tp_confidences",
+            "slice_async_output_tokens",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/v070_spec_hooks.py (v0.7.0 Dinkelbach adaptive tau, c=2..4 row pricing, AsyncOutput slicing & 524K copy hooks).",
     ),
 )
 

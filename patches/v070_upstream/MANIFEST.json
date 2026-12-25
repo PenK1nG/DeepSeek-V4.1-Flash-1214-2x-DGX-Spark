@@ -1,0 +1,82 @@
+{
+  "version": "v0.7.0",
+  "base_image": "deepseek-v41-1214-spark:v0.6.2",
+  "base_image_digest": "sha256:aea4bb00cd08eca00e0963ad482a0ad5edfdb6cf381c375c25c505101c25c3da",
+  "files": [
+    {
+      "source": "patches/v070_upstream/mhc.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/mhc.py",
+      "base_v062_sha256": "d4e3eaa2291b8e2bdcc3f6eae73debad3bfe3d977c2f0c606575e546926d33f2",
+      "feature_flags": ["SPARK_V070_L2_ONCE"],
+      "description": "v0.7.0 P0-Bubble SPARK_V070_L2_ONCE=1: hold 12 MiB persisting L2 carve-out without per-chunk cudaDeviceSetLimit(6, 0) device-sync drains while preserving cudaCtxResetPersistingL2Cache() and stream policy resets in finally"
+    },
+    {
+      "source": "patches/v070_upstream/l2_prefetch.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/l2_prefetch.py",
+      "base_v062_sha256": "a6ecf0b298b3259a686902e9b1f38c557a9815773cdbddc96d4c442638e37eba",
+      "feature_flags": ["SPARK_V070_L2_ONCE", "SPARK_V070_L2_PERSIST_MB"],
+      "description": "v0.7.0 P0-Bubble configure_persisting_l2_once(): size primary CUDA context persisting L2 once per device before CUDA graph capture"
+    },
+    {
+      "source": "patches/v070_upstream/tilelang_moe.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/moe.py",
+      "base_v062_sha256": "b446d0c743f63b23eaf5115d7ba056fc0083f43dec77e1889962aa3a1ec10cea",
+      "feature_flags": ["SPARK_V070_L2_ONCE"],
+      "description": "v0.7.0 P0-Bubble SPARK_V070_L2_ONCE=1: prevent standalone TileLang MoE calls from resetting cudaLimitPersistingL2CacheSize to 0 while keeping stream accessPolicyWindow + cudaCtxResetPersistingL2Cache cleanup"
+    },
+    {
+      "source": "patches/v070_upstream/grouped_fc2_grid376.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/_shared/p8/kernels/grouped_fc2_grid376.py",
+      "base_v062_sha256": "9218b23da71af72c78db9279a15bf9f07c786413ff4a200983bd83a03871564b",
+      "feature_flags": ["SPARK_V070_FC2_STRIP"],
+      "description": "v0.7.0 Wave-2 SPARK_V070_FC2_STRIP=1: generalize P8CoupledPrefillFC2Kernel.launch_strip to tiles_per_strip in {4, 8} (512-col for M<=2560, 1024-col for M=2561..8320) and add _P8ColdM16FromM64FC2Kernel.launch_strip with per-strip zeroed work-stealing counter slots"
+    },
+    {
+      "source": "patches/v070_upstream/p8_decode_prologue.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/_shared/p8/kernels/route_hoist_dynamic.py",
+      "base_v062_sha256": "2d7b60c1f0bfad5096ac95efb08efa351df383a6e40fdb40dba12e166a693784",
+      "feature_flags": ["SPARK_V070_RP2_HIST", "SPARK_V070_RESERVE_SMS", "SPARK_V070_FC2_STRIP"],
+      "description": "v0.7.0 Wave-1/2 SPARK_V070_RP2_HIST=1 O(1) 4-warp match.any.sync.b32 + SMEM histogram decode prologue (exact (bucket, leader_j) order), SPARK_V070_RESERVE_SMS plumbing, 32-slot prologue counter tail zeroing, and MODE_FC1_ONLY/MODE_FC2_STRIP dispatch"
+    },
+    {
+      "source": "patches/v070_upstream/indexer.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/indexer.py",
+      "base_v062_sha256": "9efb62e69b8109c5d3d6cc56b06eefcdea5ee6cd9c9ee68ea1306399456775eb",
+      "feature_flags": ["SPARK_V070_INDEX_STRIP"],
+      "description": "v0.7.0 Wave-2 SPARK_V070_INDEX_STRIP=1: 24 MiB L2-resident 32K-position strip BlockMax + TopK selector/merger (-248 MiB/rank scratch, 0-ULP global last-block 0xFF80 boost and L20 16384-candidate re-score)"
+    },
+    {
+      "source": "patches/v070_upstream/fused_wqa_wkv.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/attention.py",
+      "base_v062_sha256": "a1712841aa00ba99502765d40792b0d0a540cac760223e7557d64605a7bc611e",
+      "feature_flags": ["SPARK_V070_WQA_MESH"],
+      "description": "v0.7.0 Wave-2 SPARK_V070_WQA_MESH=1: DirectMesh Stage-A mxfp8_gemm_decode_roce + Stage-B attention_front_roce_ag_kernel decode AllGather fusion overlapped with aux_stream indexer.weights_proj / compressor._project_local"
+    },
+    {
+      "source": "patches/v070_upstream/adaptive_verification.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/spec_decode/adaptive_verification.py",
+      "base_v062_sha256": "ef1333c8d0b851c4d02ac9d381a02e9b3dcabd1950ab98b87f077e61d0327e80",
+      "feature_flags": [
+        "SPARK_V070_ADAPTIVE_TAU",
+        "SPARK_V070_C1_DINKELBACH_RC_SCALE",
+        "SPARK_V070_ROW_PRICE",
+        "SPARK_V070_ROW_PRICE_BONUS"
+      ],
+      "description": "v0.7.0 Wave-1 S2a/S2b: wire _c1_dinkelbach_tau (default RC_SCALE=2.75, clamp [0.22, 0.38]) into get_num_tokens, c=2..4 early-knee (2*c, 0.65x waves 2..5, bonus=0.24, c>=6 invariant) row pricing, and strict TP confidence broadcast retention"
+    },
+    {
+      "source": "patches/v070_upstream/async_utils.py",
+      "container_dest": "/opt/spark-ds41f/candidate/vllm/vllm/v1/worker/gpu/async_utils.py",
+      "base_v062_sha256": "6fb282862e387d42b42f4bc3d34ffcd530710e3b98419db64b77a23108a28ebd",
+      "feature_flags": ["SPARK_V070_OUTPUT_SLICE"],
+      "description": "v0.7.0 Wave-1 S1: AsyncOutput valid-row/column slicing sampled_token_ids[:num_reqs, :max_ns] before .tolist() and fast-zero bool(sink_events.any()) guard preserving event sync and NaN checks"
+    },
+    {
+      "source": "patches/v070_upstream/tilelang_copy.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/sampling/tilelang_copy.py",
+      "base_v062_sha256": "5771f3a5b78f1225dd070e60d6cc7f8e9b9f999d550fe7a33e8d295b81879b05",
+      "feature_flags": ["SPARK_V070_COPY_524K"],
+      "description": "v0.7.0 Wave-2 S4: CUDA-graph-safe TileLang copy_index_524k & copy_probe_524k kernels (18-bit stride-2 pos <= 524,286, explicit delta in {0,1} odd-pos handling, 13-bit gen, -1 slot mask, cross-window n-gram prohibition, full match verification)"
+    }
+  ]
+}

@@ -170,8 +170,81 @@ MAX_KV_PEER_FETCH_KEYS: int = 256
 MAX_KV_PEER_HAS_KEYS: int = 256
 MAX_KV_PEER_HAS_SERVER_KEYS: int = 1024
 DEFAULT_KV_PEER_FETCH_BATCH_KEYS: int = 64
+DEFAULT_V070_KV_PEER_STREAM_BATCH_KEYS: int = 256
+DEFAULT_V070_KV_PEER_RING_MIB: int = 32
+DEFAULT_V070_KV_PEER_RING_SLOT_BYTES: int = 256 * 1024
 DEFAULT_KV_PEER_FETCH_TARGET_BYTES: int = 16 * 1024 * 1024
+DEFAULT_V070_KV_PEER_STREAM_TARGET_BYTES: int = 64 * 1024 * 1024
 MAX_KV_PEER_RESPONSE_BYTES: int = 128 * 1024 * 1024
+
+
+def is_v070_kvpeer_stream_enabled() -> bool:
+    """Return True iff Wave-2 ``SPARK_V070_KVPEER_STREAM=1`` is enabled (default ``0``)."""
+    raw = os.environ.get("SPARK_V070_KVPEER_STREAM", "0").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+_RING_EPOCH_MAGIC: bytes = b"DSEP"
+_RING_EPOCH_LEGACY_STRUCT = struct.Struct("<4sIQ")
+_RING_EPOCH_STRUCT = struct.Struct("<4sIQI")
+
+
+def _write_ring_reset_epoch(ring_path: str, generation: int) -> None:
+    """Atomically publish cross-process ``reset_cache()`` epoch ``<ring_path>.epoch``.
+
+    Maintains monotonic epochs across restarts and propagates any ``OSError`` to
+    the caller so ``reset_cache()`` never acknowledges an unpersisted epoch (#441 P1-10).
+    """
+    rp = str(ring_path or "").strip()
+    if not rp:
+        return
+    target = Path(f"{rp}.epoch")
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    gen_u64 = max(0, int(generation))
+    prefix = _RING_EPOCH_LEGACY_STRUCT.pack(_RING_EPOCH_MAGIC, 1, gen_u64)
+    crc = zlib.crc32(prefix) & 0xFFFFFFFF
+    payload = _RING_EPOCH_STRUCT.pack(_RING_EPOCH_MAGIC, 1, gen_u64, crc)
+    tmp = parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_bytes(payload)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_ring_reset_epoch(ring_path: str) -> int:
+    """Read authoritative persistent ``reset_cache()`` epoch from ``<ring_path>.epoch``.
+
+    Returns ``0`` only when ``<ring_path>.epoch`` does not exist yet; raises
+    ``OSError`` if an existing ``.epoch`` file is unreadable or corrupt (#441 P1-10).
+    """
+    rp = str(ring_path or "").strip()
+    if not rp:
+        return 0
+    target = Path(f"{rp}.epoch")
+    try:
+        raw = target.read_bytes()
+    except FileNotFoundError:
+        return 0
+    if len(raw) >= _RING_EPOCH_STRUCT.size:
+        magic, ver, gen, exp_crc = _RING_EPOCH_STRUCT.unpack_from(raw, 0)
+        if magic != _RING_EPOCH_MAGIC or ver != 1:
+            raise OSError(f"Corrupt NVMe KV reset epoch header in {target}")
+        got_crc = zlib.crc32(raw[: _RING_EPOCH_LEGACY_STRUCT.size]) & 0xFFFFFFFF
+        if got_crc != exp_crc:
+            raise OSError(f"Corrupt NVMe KV reset epoch CRC32 in {target}")
+        return int(gen)
+    if len(raw) == _RING_EPOCH_LEGACY_STRUCT.size:
+        magic, ver, gen = _RING_EPOCH_LEGACY_STRUCT.unpack_from(raw, 0)
+        if magic != _RING_EPOCH_MAGIC or ver != 1:
+            raise OSError(f"Corrupt legacy NVMe KV reset epoch header in {target}")
+        return int(gen)
+    raise OSError(f"Truncated NVMe KV reset epoch file {target} ({len(raw)} B)")
 _DS41_IDX_MAGIC: bytes = b"DS41KVI1"
 _DS41_IDX_VERSION: int = 1
 _DS41_IDX_HDR_STRUCT = struct.Struct("<8sIIQQQQII8s")
@@ -957,6 +1030,510 @@ def _copy_segments_to_bytes(
     return b"".join(ctypes.string_at(int(ptr), int(sz)) for ptr, sz in segments if int(sz) > 0)
 
 
+def _copy_ptr_to_segments(
+    src_addr: int,
+    total_bytes: int,
+    segments: list[tuple[int, int]],
+    *,
+    allow_host_fallback: bool = True,
+) -> bool:
+    """Scatter ``total_bytes`` directly from C pointer ``src_addr`` into multi-segment KV pointers."""
+    expected = sum(int(sz) for _, sz in segments)
+    if int(total_bytes) != expected or src_addr <= 0:
+        return total_bytes == 0 and expected == 0
+    if expected == 0:
+        return True
+    cudart = _get_cudart()
+    if cudart is not None:
+        pos = 0
+        for ptr, sz in segments:
+            sz_i = int(sz)
+            if sz_i <= 0:
+                continue
+            rc = cudart.cudaMemcpy(
+                ctypes.c_void_p(int(ptr)),
+                ctypes.c_void_p(int(src_addr) + pos),
+                ctypes.c_size_t(sz_i),
+                ctypes.c_int(_CUDA_MEMCPY_DEFAULT),
+            )
+            if rc != 0:
+                logger.error(
+                    "cudaMemcpy ring->KV failed (rc=%d, ptr=0x%x, bytes=%d); refusing host memmove fallback",
+                    int(rc),
+                    int(ptr),
+                    sz_i,
+                )
+                return False
+            pos += sz_i
+        return True
+    if _CUDART_ERROR or _is_torch_cuda_active() or not allow_host_fallback:
+        logger.error("CUDA runtime active/broken without usable cudaMemcpy; refusing host memmove fallback")
+        return False
+    pos = 0
+    for ptr, sz in segments:
+        sz_i = int(sz)
+        if sz_i > 0:
+            ctypes.memmove(int(ptr), int(src_addr) + pos, sz_i)
+            pos += sz_i
+    return True
+
+
+class _PeerRingLease:
+    """Pinned, generation- & GPU-event-fenced view into ``_BoundedPeerStagingRing``.
+
+    A leased span CANNOT be published until ``mark_crc_verified()`` is called,
+    is invalidated across ``reset_cache()`` (``store_generation`` mismatch),
+    and its physical slots CANNOT be reused by the ring until ALL pins are
+    released AND any attached ``gpu_event.query()`` reports completion.
+    """
+
+    __slots__ = (
+        "ring",
+        "start_slot",
+        "num_slots",
+        "offset_bytes",
+        "payload_len",
+        "c_addr",
+        "req_generation",
+        "store_generation",
+        "sha",
+        "_crc_verified",
+        "_released",
+    )
+
+    def __init__(
+        self,
+        *,
+        ring: "_BoundedPeerStagingRing",
+        start_slot: int,
+        num_slots: int,
+        offset_bytes: int,
+        payload_len: int,
+        c_addr: int,
+        req_generation: int,
+        store_generation: int,
+        sha: bytes = b"",
+    ) -> None:
+        self.ring = ring
+        self.start_slot = int(start_slot)
+        self.num_slots = int(num_slots)
+        self.offset_bytes = int(offset_bytes)
+        self.payload_len = int(payload_len)
+        self.c_addr = int(c_addr)
+        self.req_generation = int(req_generation)
+        self.store_generation = int(store_generation)
+        self.sha = sha
+        self._crc_verified = False
+        self._released = False
+
+    def writable_view(self) -> memoryview:
+        return self.ring._slice_view(self.offset_bytes, self.payload_len)
+
+    def mark_crc_verified(self, sha: bytes) -> None:
+        self.sha = sha
+        self._crc_verified = True
+        self.ring._mark_span_verified(
+            self.start_slot,
+            self.num_slots,
+            sha=sha,
+            req_generation=self.req_generation,
+            store_generation=self.store_generation,
+        )
+
+    def is_publishable(
+        self,
+        *,
+        expected_req_generation: int | None = None,
+        expected_store_generation: int | None = None,
+    ) -> bool:
+        if not self._crc_verified:
+            return False
+        if expected_req_generation is not None and self.req_generation != int(expected_req_generation):
+            return False
+        if expected_store_generation is not None and self.store_generation != int(expected_store_generation):
+            return False
+        return self.ring._is_span_valid(
+            self.start_slot,
+            self.num_slots,
+            req_generation=self.req_generation,
+            store_generation=self.store_generation,
+        )
+
+    def attach_gpu_event(self, gpu_event: Any) -> None:
+        if gpu_event is not None:
+            self.ring._attach_gpu_event(self.start_slot, self.num_slots, gpu_event)
+
+    def acquire_pin(self) -> "_PeerRingLease":
+        self.ring._adjust_pin(self.start_slot, self.num_slots, +1)
+        dup = _PeerRingLease(
+            ring=self.ring,
+            start_slot=self.start_slot,
+            num_slots=self.num_slots,
+            offset_bytes=self.offset_bytes,
+            payload_len=self.payload_len,
+            c_addr=self.c_addr,
+            req_generation=self.req_generation,
+            store_generation=self.store_generation,
+            sha=self.sha,
+        )
+        dup._crc_verified = self._crc_verified
+        return dup
+
+    def abort_unverified(self) -> None:
+        self._crc_verified = False
+        self.ring._invalidate_span(self.start_slot, self.num_slots)
+        self.release()
+
+    def quarantine(self) -> None:
+        """Permanently fence this span from reuse when a CUDA completion fence fails (#433 P1-10)."""
+        self._crc_verified = False
+        self.ring._quarantine_span(self.start_slot, self.num_slots)
+        self.release()
+
+    def release(self) -> None:
+        if not self._released:
+            self._released = True
+            self.ring._adjust_pin(self.start_slot, self.num_slots, -1)
+
+
+class _BoundedPeerStagingRing:
+    """Fixed ``32 MiB`` 4 KiB-aligned worker staging ring for Wave-2 ``SPARK_V070_KVPEER_STREAM=1``.
+
+    Fences slot reclamation strictly by:
+      1. ``pin_counts[slot] == 0`` (neither H2D scatter nor async NVMe promotion active),
+      2. ``gpu_events[slot] is None or gpu_events[slot].query() == True`` (GPU DMA retired),
+      3. ``store_generations[slot]`` invalidation on ``SparkNVMeOffloadingManager.reset_cache()``,
+      4. ``req_generations[slot]`` + ``crc_verified[slot]`` before any consumer reads bytes.
+    """
+
+    def __init__(
+        self,
+        *,
+        total_bytes: int | None = None,
+        slot_bytes: int = DEFAULT_V070_KV_PEER_RING_SLOT_BYTES,
+    ) -> None:
+        if total_bytes is None:
+            raw_mib = os.environ.get(
+                "SPARK_V070_KVPEER_RING_MIB", str(DEFAULT_V070_KV_PEER_RING_MIB)
+            ).strip()
+            try:
+                mib = max(4, min(256, int(raw_mib)))
+            except ValueError:
+                mib = DEFAULT_V070_KV_PEER_RING_MIB
+            total_bytes = mib * 1024 * 1024
+        self.slot_bytes = max(DS41_KV_ODIRECT_ALIGN, int(slot_bytes))
+        self.num_slots = max(4, int(total_bytes) // self.slot_bytes)
+        self.total_bytes = self.num_slots * self.slot_bytes
+
+        self._mm = mmap.mmap(-1, self.total_bytes, access=mmap.ACCESS_WRITE)
+        self._c_array = (ctypes.c_ubyte * self.total_bytes).from_buffer(self._mm)
+        self._base_addr = int(ctypes.addressof(self._c_array))
+
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._cursor: int = 0
+        self._closed: bool = False
+        self._min_valid_store_gen: int = 0
+        self._pin_counts: list[int] = [0] * self.num_slots
+        self._req_gens: list[int] = [0] * self.num_slots
+        self._store_gens: list[int] = [0] * self.num_slots
+        self._crc_verified: list[bool] = [False] * self.num_slots
+        self._invalidated: list[bool] = [False] * self.num_slots
+        self._quarantined: list[bool] = [False] * self.num_slots
+        self._gpu_events: list[Any] = [None] * self.num_slots
+        self._shas: list[bytes] = [b""] * self.num_slots
+
+        # Telemetry
+        self.leases_total: int = 0
+        self.gpu_fence_blocks: int = 0
+        self.gpu_fence_syncs: int = 0
+        self.generation_invalidations: int = 0
+        self.crc_abort_drops: int = 0
+        self.quarantined_slots_total: int = 0
+
+    def _quarantine_slot_locked(self, idx: int) -> None:
+        if not self._quarantined[idx]:
+            self._quarantined[idx] = True
+            self.quarantined_slots_total += 1
+        self._invalidated[idx] = True
+        self._crc_verified[idx] = False
+        self._gpu_events[idx] = None
+        self._shas[idx] = b""
+
+    def _slot_reclaimable_locked(self, idx: int) -> tuple[bool, Any]:
+        if self._quarantined[idx] or self._pin_counts[idx] > 0:
+            return False, None
+        ev = self._gpu_events[idx]
+        if ev is not None:
+            q_fn = getattr(ev, "query", None)
+            if not callable(q_fn):
+                self._quarantine_slot_locked(idx)
+                return False, None
+            try:
+                done = bool(q_fn())
+            except Exception:
+                self._quarantine_slot_locked(idx)
+                return False, None
+            if not done:
+                self.gpu_fence_blocks += 1
+                return False, ev
+            self._gpu_events[idx] = None
+        return True, None
+
+    def acquire_lease(
+        self,
+        payload_len: int,
+        *,
+        req_generation: int,
+        store_generation: int,
+        timeout_s: float = 2.0,
+        wait_gpu: bool = True,
+    ) -> _PeerRingLease | None:
+        nb = int(payload_len)
+        if nb <= 0 or nb > self.total_bytes:
+            return None
+        needed = (nb + self.slot_bytes - 1) // self.slot_bytes
+        deadline = time.monotonic() + max(0.01, float(timeout_s))
+
+        with self._cv:
+            while not self._closed:
+                pending_ev: Any = None
+                for step in range(self.num_slots):
+                    start = (self._cursor + step) % self.num_slots
+                    if start + needed > self.num_slots:
+                        continue
+                    ok = True
+                    for s_idx in range(start, start + needed):
+                        reclaimable, blocking_ev = self._slot_reclaimable_locked(s_idx)
+                        if not reclaimable:
+                            ok = False
+                            if blocking_ev is not None and pending_ev is None:
+                                pending_ev = blocking_ev
+                            break
+                    if ok:
+                        is_stale = int(store_generation) < self._min_valid_store_gen
+                        for s_idx in range(start, start + needed):
+                            self._pin_counts[s_idx] = 1
+                            self._req_gens[s_idx] = int(req_generation)
+                            self._store_gens[s_idx] = int(store_generation)
+                            self._crc_verified[s_idx] = False
+                            self._invalidated[s_idx] = is_stale
+                            self._gpu_events[s_idx] = None
+                            self._shas[s_idx] = b""
+                        self._cursor = (start + needed) % self.num_slots
+                        self.leases_total += 1
+                        off = start * self.slot_bytes
+                        return _PeerRingLease(
+                            ring=self,
+                            start_slot=start,
+                            num_slots=needed,
+                            offset_bytes=off,
+                            payload_len=nb,
+                            c_addr=self._base_addr + off,
+                            req_generation=int(req_generation),
+                            store_generation=int(store_generation),
+                        )
+
+                if pending_ev is not None and wait_gpu:
+                    sync_fn = getattr(pending_ev, "synchronize", None)
+                    if callable(sync_fn):
+                        self.gpu_fence_syncs += 1
+                        sync_failed = False
+                        self._cv.release()
+                        try:
+                            sync_fn()
+                        except Exception:
+                            sync_failed = True
+                        finally:
+                            self._cv.acquire()
+                        if sync_failed:
+                            for s_idx in range(self.num_slots):
+                                if self._gpu_events[s_idx] is pending_ev:
+                                    self._quarantine_slot_locked(s_idx)
+                        continue
+                    for s_idx in range(self.num_slots):
+                        if self._gpu_events[s_idx] is pending_ev:
+                            self._quarantine_slot_locked(s_idx)
+                    continue
+
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return None
+                self._cv.wait(timeout=min(rem, 0.05))
+        return None
+
+    def _slice_view(self, offset_bytes: int, payload_len: int) -> memoryview:
+        return memoryview(self._mm)[offset_bytes : offset_bytes + payload_len]
+
+    def _mark_span_verified(
+        self,
+        start_slot: int,
+        num_slots: int,
+        *,
+        sha: bytes,
+        req_generation: int,
+        store_generation: int,
+    ) -> None:
+        with self._lock:
+            if store_generation < self._min_valid_store_gen:
+                return
+            for s_idx in range(start_slot, start_slot + num_slots):
+                if (
+                    self._req_gens[s_idx] == req_generation
+                    and self._store_gens[s_idx] == store_generation
+                    and not self._invalidated[s_idx]
+                ):
+                    self._crc_verified[s_idx] = True
+                    self._shas[s_idx] = sha
+
+    def _is_span_valid(
+        self,
+        start_slot: int,
+        num_slots: int,
+        *,
+        req_generation: int,
+        store_generation: int,
+    ) -> bool:
+        with self._lock:
+            if self._closed or store_generation < self._min_valid_store_gen:
+                return False
+            for s_idx in range(start_slot, start_slot + num_slots):
+                if (
+                    self._quarantined[s_idx]
+                    or self._invalidated[s_idx]
+                    or not self._crc_verified[s_idx]
+                    or self._req_gens[s_idx] != req_generation
+                    or self._store_gens[s_idx] != store_generation
+                ):
+                    return False
+            return True
+
+    def _attach_gpu_event(self, start_slot: int, num_slots: int, gpu_event: Any) -> None:
+        with self._lock:
+            for s_idx in range(start_slot, start_slot + num_slots):
+                self._gpu_events[s_idx] = gpu_event
+
+    def _invalidate_span(self, start_slot: int, num_slots: int) -> None:
+        with self._lock:
+            self.crc_abort_drops += 1
+            for s_idx in range(start_slot, start_slot + num_slots):
+                self._crc_verified[s_idx] = False
+                self._invalidated[s_idx] = True
+                self._shas[s_idx] = b""
+
+    def _quarantine_span(self, start_slot: int, num_slots: int) -> None:
+        with self._lock:
+            for s_idx in range(start_slot, start_slot + num_slots):
+                self._quarantine_slot_locked(s_idx)
+
+    def usable_slot_count(self) -> int:
+        with self._lock:
+            return sum(1 for q in self._quarantined if not q)
+
+    def pinned_slot_count(self) -> int:
+        with self._lock:
+            return sum(1 for c in self._pin_counts if c > 0)
+
+    def invalidate_store_generation(self, min_valid_store_generation: int) -> int:
+        """Invalidate all ring slots from older ``store_generation`` epochs on ``reset_cache()``."""
+        invalidated_slots = 0
+        target_gen = int(min_valid_store_generation)
+        with self._lock:
+            if target_gen > self._min_valid_store_gen:
+                self._min_valid_store_gen = target_gen
+            for s_idx in range(self.num_slots):
+                if self._store_gens[s_idx] < target_gen and not self._invalidated[s_idx]:
+                    self._invalidated[s_idx] = True
+                    self._crc_verified[s_idx] = False
+                    self._shas[s_idx] = b""
+                    invalidated_slots += 1
+            if invalidated_slots:
+                self.generation_invalidations += invalidated_slots
+        return invalidated_slots
+
+    def _adjust_pin(self, start_slot: int, num_slots: int, delta: int) -> None:
+        freed_any = False
+        with self._cv:
+            for s_idx in range(start_slot, start_slot + num_slots):
+                nxt = max(0, self._pin_counts[s_idx] + int(delta))
+                self._pin_counts[s_idx] = nxt
+                if nxt == 0:
+                    freed_any = True
+            if freed_any:
+                self._cv.notify_all()
+
+    def snapshot_stats(self) -> dict[str, int]:
+        with self._lock:
+            pinned = sum(1 for c in self._pin_counts if c > 0)
+            quarantined = sum(1 for q in self._quarantined if q)
+            return {
+                "total_bytes": self.total_bytes,
+                "slot_bytes": self.slot_bytes,
+                "num_slots": self.num_slots,
+                "pinned_slots": pinned,
+                "quarantined_slots": quarantined,
+                "min_valid_store_gen": self._min_valid_store_gen,
+                "leases_total": self.leases_total,
+                "gpu_fence_blocks": self.gpu_fence_blocks,
+                "gpu_fence_syncs": self.gpu_fence_syncs,
+                "generation_invalidations": self.generation_invalidations,
+                "crc_abort_drops": self.crc_abort_drops,
+                "quarantined_slots_total": self.quarantined_slots_total,
+            }
+
+    def close(self) -> None:
+        with self._cv:
+            if self._closed:
+                return
+            self._closed = True
+            for ev in self._gpu_events:
+                if ev is not None:
+                    sync_fn = getattr(ev, "synchronize", None)
+                    if callable(sync_fn):
+                        try:
+                            sync_fn()
+                        except Exception:
+                            pass
+            self._gpu_events = [None] * self.num_slots
+            if all(c == 0 for c in self._pin_counts):
+                del self._c_array
+                try:
+                    self._mm.close()
+                except Exception:
+                    pass
+            self._cv.notify_all()
+
+
+def _read_exact_into_deadline(
+    resp: Any, dst: bytearray | memoryview, deadline_mono: float
+) -> bool:
+    mv = dst if isinstance(dst, memoryview) else memoryview(dst)
+    total = len(mv)
+    pos = 0
+    try:
+        while pos < total:
+            if time.monotonic() >= deadline_mono:
+                return False
+            sub = mv[pos : min(total, pos + 65536)]
+            try:
+                if hasattr(resp, "readinto"):
+                    got = resp.readinto(sub)
+                else:
+                    chunk = resp.read(len(sub))
+                    got = len(chunk)
+                    if got > 0:
+                        sub[:got] = chunk
+            finally:
+                sub.release()
+            if not got or got <= 0:
+                return False
+            pos += int(got)
+        return True
+    finally:
+        if not isinstance(dst, memoryview):
+            mv.release()
+
+
 def _copy_bytes_to_segments(
     blob: bytes, segments: list[tuple[int, int]], *, allow_host_fallback: bool = True
 ) -> bool:
@@ -1152,6 +1729,167 @@ class _PeerHttpPool:
                     released = True
                 raise
         raise OSError(f"Failed POST {full_path} to {self.host}:{self.port}")
+
+    def post_stream_skvb_into_ring(
+        self,
+        path: str,
+        body: bytes,
+        headers: dict[str, str],
+        *,
+        ring: _BoundedPeerStagingRing,
+        req_generation: int,
+        store_generation: int,
+        verify_crc: bool = True,
+        max_response_bytes: int = MAX_KV_PEER_RESPONSE_BYTES,
+        timeout_s: float | None = None,
+    ) -> tuple[int, dict[bytes, _PeerRingLease], int]:
+        """Stream an ``SKVB`` response incrementally directly into ``ring`` leases.
+
+        Verifies IEEE CRC32 **before** ``lease.mark_crc_verified()`` so corrupt or
+        truncated blocks are aborted immediately and NEVER published!
+        Returns ``(http_status, {sha: verified_lease}, crc_errors)``.
+        """
+        full_path = f"{self.base_path}{path}"
+        eff_timeout = max(0.2, float(timeout_s if timeout_s is not None else self.timeout_s))
+        deadline_mono = time.monotonic() + eff_timeout
+        req_headers = dict(headers)
+        req_headers["Content-Length"] = str(len(body))
+        req_headers["X-Spark-Deadline-Ms"] = str(max(50, int(eff_timeout * 1000.0)))
+        req_headers.setdefault("Connection", "keep-alive")
+
+        for attempt in range(2):
+            conn, from_pool = self._acquire()
+            reusable = False
+            released = False
+            leases: dict[bytes, _PeerRingLease] = {}
+            crc_errors = 0
+            try:
+                if conn.sock is None:
+                    conn.connect()
+                    self._enable_nodelay(conn)
+                if conn.sock is not None:
+                    conn.sock.settimeout(max(0.1, deadline_mono - time.monotonic()))
+                conn.request("POST", full_path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                if status in (404, 501):
+                    _ = resp.read(MAX_KV_PEER_RESPONSE_BYTES)
+                    conn_hdr = (resp.getheader("Connection") or "").lower()
+                    reusable = (
+                        not getattr(resp, "will_close", True)
+                        and resp.version == 11
+                        and "close" not in conn_hdr
+                    )
+                    self._release(conn, reusable)
+                    released = True
+                    return status, {}, 0
+                if not (200 <= status < 300):
+                    _ = resp.read(65536)
+                    self._release(conn, False)
+                    released = True
+                    raise OSError(f"HTTP {status} from {self.host}:{self.port}{full_path}")
+
+                hdr_buf = bytearray(SKVB_HEADER_STRUCT.size)
+                if not _read_exact_into_deadline(resp, hdr_buf, deadline_mono):
+                    raise OSError("Truncated SKVB stream header")
+                magic, count = SKVB_HEADER_STRUCT.unpack_from(hdr_buf, 0)
+                if magic != SKVB_MAGIC or count > MAX_KV_PEER_FETCH_KEYS:
+                    raise OSError(f"Invalid SKVB stream header magic={magic!r} count={count}")
+
+                item_buf = bytearray(SKVB_ITEM_STRUCT.size)
+                bytes_seen = SKVB_HEADER_STRUCT.size
+                stream_clean = True
+                for _ in range(count):
+                    if not _read_exact_into_deadline(resp, item_buf, deadline_mono):
+                        crc_errors += 1
+                        stream_clean = False
+                        break
+                    bytes_seen += SKVB_ITEM_STRUCT.size
+                    sha_raw, found, expected_crc, plen = SKVB_ITEM_STRUCT.unpack_from(item_buf, 0)
+                    if found == 0:
+                        continue
+                    if plen <= 0 or bytes_seen + plen > max_response_bytes:
+                        crc_errors += 1
+                        stream_clean = False
+                        break
+                    rem_s = max(0.05, deadline_mono - time.monotonic())
+                    lease = ring.acquire_lease(
+                        plen,
+                        req_generation=req_generation,
+                        store_generation=store_generation,
+                        timeout_s=rem_s,
+                    )
+                    if lease is None:
+                        stream_clean = False
+                        break
+                    # P1-8 per-item `finally:` ownership guard: guarantees `lease` is
+                    # unconditionally aborted & unpinned on timeout/exception/CRC failure
+                    # unless ownership explicitly transfers into `leases[sha_raw]`!
+                    lease_transferred = False
+                    try:
+                        w_mv = lease.writable_view()
+                        try:
+                            read_ok = _read_exact_into_deadline(resp, w_mv, deadline_mono)
+                            if not read_ok:
+                                crc_errors += 1
+                                stream_clean = False
+                                break
+                            bytes_seen += plen
+                            got_crc = zlib.crc32(w_mv) & 0xFFFFFFFF
+                        finally:
+                            w_mv.release()
+                        # P0-6 unconditional CRC verification on streaming paths (never
+                        # bypassed by `verify_crc=False` so corrupt blocks NEVER enter ring)!
+                        if got_crc != expected_crc:
+                            crc_errors += 1
+                            continue
+                        lease.mark_crc_verified(sha_raw)
+                        prev = leases.pop(sha_raw, None)
+                        if prev is not None:
+                            prev.release()
+                        leases[sha_raw] = lease
+                        lease_transferred = True
+                    finally:
+                        if not lease_transferred:
+                            lease.abort_unverified()
+
+                if stream_clean:
+                    trailing = resp.read(16)
+                    conn_hdr = (resp.getheader("Connection") or "").lower()
+                    reusable = (
+                        trailing == b""
+                        and not getattr(resp, "will_close", True)
+                        and resp.version == 11
+                        and "close" not in conn_hdr
+                    )
+                self._release(conn, reusable)
+                released = True
+                return status, leases, crc_errors
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                BrokenPipeError,
+                ConnectionResetError,
+            ):
+                for l_item in leases.values():
+                    l_item.abort_unverified()
+                leases.clear()
+                if not released:
+                    self._release(conn, False)
+                    released = True
+                if from_pool and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                for l_item in leases.values():
+                    l_item.abort_unverified()
+                leases.clear()
+                if not released:
+                    self._release(conn, False)
+                    released = True
+                raise
+        raise OSError(f"Failed streaming POST {full_path} to {self.host}:{self.port}")
 
     def close(self) -> None:
         while True:
@@ -1577,14 +2315,27 @@ class SharedTierKVClient:
         return bool(entry and entry[0])
 
     def _chunk_fetch_keys(
-        self, keys: list[bytes], expected_sizes: Mapping[bytes, int] | None
+        self,
+        keys: list[bytes],
+        expected_sizes: Mapping[bytes, int] | None,
+        *,
+        max_keys_override: int | None = None,
+        max_bytes_override: int | None = None,
     ) -> list[list[bytes]]:
-        """Partition fetch keys by BOTH count (<=64) AND estimated byte budget (<=16 MiB)."""
+        """Partition fetch keys by BOTH count (<=64 or <=256 stream) AND byte budget."""
         chunks: list[list[bytes]] = []
         cur: list[bytes] = []
         cur_bytes = 0
-        max_k = self.fetch_batch_keys
-        max_b = self.fetch_target_bytes
+        max_k = (
+            max(1, min(MAX_KV_PEER_FETCH_KEYS, int(max_keys_override)))
+            if max_keys_override is not None
+            else self.fetch_batch_keys
+        )
+        max_b = (
+            max(1024 * 1024, min(MAX_KV_PEER_RESPONSE_BYTES, int(max_bytes_override)))
+            if max_bytes_override is not None
+            else self.fetch_target_bytes
+        )
         for k in keys:
             est = int(expected_sizes.get(k, DS41_FULL_ATTN_BYTES_PER_BLOCK)) if expected_sizes else DS41_FULL_ATTN_BYTES_PER_BLOCK
             if cur and (len(cur) >= max_k or (cur_bytes + est > max_b)):
@@ -1596,6 +2347,323 @@ class SharedTierKVClient:
         if cur:
             chunks.append(cur)
         return chunks
+
+    def _fetch_stream_chunk_into_ring(
+        self,
+        peer_idx: int,
+        peer_url: str,
+        chunk: list[bytes],
+        *,
+        ring: _BoundedPeerStagingRing,
+        req_generation: int,
+        store_generation: int,
+    ) -> tuple[int, dict[bytes, _PeerRingLease], bool]:
+        payload_json = json.dumps(
+            {"keys": [k.hex() for k in chunk[:MAX_KV_PEER_FETCH_KEYS]]},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        pool = self._http_pools[peer_url]
+        with self._lock:
+            self.peer_fetch_batches += 1
+        try:
+            status, leases, n_crc_err = pool.post_stream_skvb_into_ring(
+                "/v1/kv/blocks/fetch-batch",
+                payload_json,
+                self._headers(),
+                ring=ring,
+                req_generation=req_generation,
+                store_generation=store_generation,
+                verify_crc=self.verify_crc,
+                max_response_bytes=MAX_KV_PEER_RESPONSE_BYTES,
+            )
+            if status in (404, 501):
+                # Rolling upgrade compatibility with v0.6.2 peers exposing `/fetch`
+                status, leases, n_crc_err = pool.post_stream_skvb_into_ring(
+                    "/v1/kv/blocks/fetch",
+                    payload_json,
+                    self._headers(),
+                    ring=ring,
+                    req_generation=req_generation,
+                    store_generation=store_generation,
+                    verify_crc=self.verify_crc,
+                    max_response_bytes=MAX_KV_PEER_RESPONSE_BYTES,
+                )
+            self._record_peer_ok(peer_url)
+            if n_crc_err:
+                with self._lock:
+                    self.crc_errors += n_crc_err
+            return peer_idx, leases, True
+        except Exception:
+            self._record_peer_err(peer_url)
+            return peer_idx, {}, False
+
+    def fetch_blocks_into_ring(
+        self,
+        sha_keys: list[bytes],
+        *,
+        ring: _BoundedPeerStagingRing,
+        req_generation: int,
+        store_generation: int,
+        peer_routes: Mapping[bytes, tuple[int, ...]] | None = None,
+        expected_sizes: Mapping[bytes, int] | None = None,
+        on_lease_ready: Any = None,
+    ) -> tuple[dict[bytes, _PeerRingLease], dict[bytes, bytes]]:
+        """Wave-2 ``SPARK_V070_KVPEER_STREAM=1`` bounded-wave fetch into ``ring``.
+
+        When ``on_lease_ready(sha, lease)`` is provided (#433 P1-9), partitions
+        ``sha_keys`` into bounded waves (``<= usable_slots // 2`` slots per wave)
+        and retires each wave's leases via ``on_lease_ready`` before acquiring
+        slots for the next wave, allowing arbitrarily large batches (e.g. ``129+``
+        or ``2,048`` blocks) to stream through a fixed ``32 MiB`` (``128``-slot)
+        ring with zero slot exhaustion.
+        """
+        l3_found: dict[bytes, bytes] = {}
+        leased_found: dict[bytes, _PeerRingLease] = {}
+        remaining_all: list[bytes] = []
+        seen: set[bytes] = set()
+        for sha in sha_keys:
+            if sha in seen:
+                continue
+            seen.add(sha)
+            blob = self.read_block_l3(sha)
+            if blob is not None:
+                l3_found[sha] = blob
+            else:
+                remaining_all.append(sha)
+
+        if not remaining_all or not self.peer_urls:
+            return leased_found, l3_found
+
+        active_list = self._active_peer_entries()
+        if not active_list:
+            return leased_found, l3_found
+        active_by_idx = dict(active_list)
+        active_indices = [idx for idx, _ in active_list]
+
+        raw_batch_k = os.environ.get(
+            "SPARK_V070_KVPEER_BATCH_KEYS",
+            str(DEFAULT_V070_KV_PEER_STREAM_BATCH_KEYS),
+        ).strip()
+        try:
+            stream_batch_k = max(1, min(MAX_KV_PEER_FETCH_KEYS, int(raw_batch_k)))
+        except ValueError:
+            stream_batch_k = DEFAULT_V070_KV_PEER_STREAM_BATCH_KEYS
+
+        usable_slots = max(1, ring.usable_slot_count())
+        wave_slot_cap = max(1, usable_slots // 2)
+        wave_byte_cap = max(ring.slot_bytes, wave_slot_cap * ring.slot_bytes)
+
+        # Partition into ring-bounded waves whenever on_lease_ready is supplied
+        waves: list[list[bytes]] = []
+        if callable(on_lease_ready):
+            cur_wave: list[bytes] = []
+            cur_slots = 0
+            for sha in remaining_all:
+                est_b = (
+                    int(expected_sizes.get(sha, DS41_FULL_ATTN_BYTES_PER_BLOCK))
+                    if expected_sizes
+                    else DS41_FULL_ATTN_BYTES_PER_BLOCK
+                )
+                need_slots = max(1, (max(1, est_b) + ring.slot_bytes - 1) // ring.slot_bytes)
+                if cur_wave and (cur_slots + need_slots > wave_slot_cap):
+                    waves.append(cur_wave)
+                    cur_wave = []
+                    cur_slots = 0
+                cur_wave.append(sha)
+                cur_slots += need_slots
+            if cur_wave:
+                waves.append(cur_wave)
+            stream_target_b = min(DEFAULT_V070_KV_PEER_STREAM_TARGET_BYTES, wave_byte_cap)
+        else:
+            waves = [remaining_all]
+            stream_target_b = min(
+                DEFAULT_V070_KV_PEER_STREAM_TARGET_BYTES,
+                max(ring.slot_bytes, usable_slots * ring.slot_bytes),
+            )
+
+        resolved_shas: set[bytes] = set()
+
+        for remaining in waves:
+            wave_leases: dict[bytes, _PeerRingLease] = {}
+            tried: dict[bytes, set[int]] = {k: set() for k in remaining}
+            routed_by_peer: dict[int, list[bytes]] = {}
+            unhinted: list[bytes] = []
+            for k in remaining:
+                hints = peer_routes.get(k) if peer_routes else None
+                chosen: int | None = None
+                if hints:
+                    for p_idx in hints:
+                        if p_idx in active_by_idx:
+                            chosen = p_idx
+                            break
+                if chosen is not None:
+                    routed_by_peer.setdefault(chosen, []).append(k)
+                else:
+                    unhinted.append(k)
+
+            def _apply_leases(
+                req_keys: list[bytes],
+                got_leases: dict[bytes, _PeerRingLease],
+                p_idx: int,
+                *,
+                is_routed: bool,
+            ) -> list[bytes]:
+                missing_here: list[bytes] = []
+                for k in req_keys:
+                    tried[k].add(p_idx)
+                    lease = got_leases.pop(k, None)
+                    if lease is not None and lease.is_publishable(
+                        expected_req_generation=req_generation,
+                        expected_store_generation=store_generation,
+                    ):
+                        prev = wave_leases.pop(k, None)
+                        if prev is not None:
+                            prev.release()
+                        wave_leases[k] = lease
+                        resolved_shas.add(k)
+                        with self._lock:
+                            self.peer_hits += 1
+                            self.peer_bytes_fetched += lease.payload_len
+                            if is_routed:
+                                self.peer_fetch_routed_hits += 1
+                            else:
+                                self.peer_fetch_fallback_hits += 1
+                        if self.shared_dir is not None:
+                            mv = lease.writable_view()
+                            try:
+                                self.write_block_l3(k, bytes(mv))
+                            finally:
+                                mv.release()
+                    else:
+                        if lease is not None:
+                            lease.release()
+                        missing_here.append(k)
+                for extra_lease in got_leases.values():
+                    extra_lease.release()
+                got_leases.clear()
+                return missing_here
+
+            retry_routed: list[bytes] = []
+            if routed_by_peer:
+                tasks: list[tuple[int, str, list[bytes]]] = []
+                for p_idx, p_keys in routed_by_peer.items():
+                    p_url = active_by_idx[p_idx]
+                    for chunk in self._chunk_fetch_keys(
+                        p_keys,
+                        expected_sizes,
+                        max_keys_override=min(stream_batch_k, wave_slot_cap if callable(on_lease_ready) else stream_batch_k),
+                        max_bytes_override=stream_target_b,
+                    ):
+                        tasks.append((p_idx, p_url, chunk))
+
+                if len(tasks) == 1 or self._probe_pool is None:
+                    for p_idx, p_url, chunk in tasks:
+                        _, leases, _ = self._fetch_stream_chunk_into_ring(
+                            p_idx,
+                            p_url,
+                            chunk,
+                            ring=ring,
+                            req_generation=req_generation,
+                            store_generation=store_generation,
+                        )
+                        retry_routed.extend(_apply_leases(chunk, leases, p_idx, is_routed=True))
+                else:
+                    futs = [
+                        (
+                            chunk,
+                            self._probe_pool.submit(
+                                self._fetch_stream_chunk_into_ring,
+                                p_idx,
+                                p_url,
+                                chunk,
+                                ring=ring,
+                                req_generation=req_generation,
+                                store_generation=store_generation,
+                            ),
+                        )
+                        for p_idx, p_url, chunk in tasks
+                    ]
+                    for chunk, fut in futs:
+                        p_idx, leases, _ = fut.result()
+                        retry_routed.extend(_apply_leases(chunk, leases, p_idx, is_routed=True))
+
+            if retry_routed:
+                fallback_by_peer: dict[int, list[bytes]] = {}
+                for k in retry_routed:
+                    if k in wave_leases:
+                        continue
+                    hints = peer_routes.get(k) if peer_routes else ()
+                    alt_idx: int | None = None
+                    for p_idx in hints or ():
+                        if p_idx in active_by_idx and p_idx not in tried[k]:
+                            alt_idx = p_idx
+                            break
+                    if alt_idx is None:
+                        for p_idx in active_indices:
+                            if p_idx not in tried[k]:
+                                alt_idx = p_idx
+                                break
+                    if alt_idx is not None:
+                        fallback_by_peer.setdefault(alt_idx, []).append(k)
+                for p_idx, p_keys in fallback_by_peer.items():
+                    p_url = active_by_idx[p_idx]
+                    for chunk in self._chunk_fetch_keys(
+                        p_keys,
+                        expected_sizes,
+                        max_keys_override=min(stream_batch_k, wave_slot_cap if callable(on_lease_ready) else stream_batch_k),
+                        max_bytes_override=stream_target_b,
+                    ):
+                        _, leases, _ = self._fetch_stream_chunk_into_ring(
+                            p_idx,
+                            p_url,
+                            chunk,
+                            ring=ring,
+                            req_generation=req_generation,
+                            store_generation=store_generation,
+                        )
+                        _apply_leases(chunk, leases, p_idx, is_routed=False)
+
+            if unhinted:
+                rem = [k for k in unhinted if k not in wave_leases]
+                for p_idx, p_url in active_list:
+                    if not rem:
+                        break
+                    still_missing: list[bytes] = []
+                    for chunk in self._chunk_fetch_keys(
+                        rem,
+                        expected_sizes,
+                        max_keys_override=min(stream_batch_k, wave_slot_cap if callable(on_lease_ready) else stream_batch_k),
+                        max_bytes_override=stream_target_b,
+                    ):
+                        _, leases, _ = self._fetch_stream_chunk_into_ring(
+                            p_idx,
+                            p_url,
+                            chunk,
+                            ring=ring,
+                            req_generation=req_generation,
+                            store_generation=store_generation,
+                        )
+                        still_missing.extend(_apply_leases(chunk, leases, p_idx, is_routed=False))
+                    rem = still_missing
+
+            if callable(on_lease_ready):
+                try:
+                    for k_hit in remaining:
+                        w_lease = wave_leases.pop(k_hit, None)
+                        if w_lease is not None:
+                            on_lease_ready(k_hit, w_lease)
+                finally:
+                    for unconsumed in wave_leases.values():
+                        unconsumed.release()
+                    wave_leases.clear()
+            else:
+                leased_found.update(wave_leases)
+
+        missed_final = sum(1 for k in remaining_all if k not in resolved_shas)
+        if missed_final:
+            with self._lock:
+                self.peer_fetch_missing += missed_final
+        return leased_found, l3_found
 
     def _fetch_chunk_from_peer(
         self, peer_idx: int, peer_url: str, chunk: list[bytes]
@@ -2620,6 +3688,7 @@ class _PendingNVMeJob:
     job_id: int
     future: Future[tuple[bool, int, float]]
     start_time: float
+    store_generation: int = 0
 
 
 class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
@@ -2693,7 +3762,9 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         ] = OrderedDict()
         self._staged_step_job_ids: list[int] = []
         # Async peer lookup state (guarded by _lock; probe I/O runs on _probe_executor)
-        self._cache_generation: int = 0
+        # Bootstrap scheduler generation from persistent `<ring_path>.epoch` so
+        # scheduler and worker agree monotonically across restarts (#441 P1-10)!
+        self._cache_generation: int = _read_ring_reset_epoch(self.ring_path)
         self._peer_cache: dict[bytes, _PeerLocationEntry] = {}
         self._pending_probe_shas: OrderedDict[bytes, None] = OrderedDict()
         self._inflight_probe_shas: set[bytes] = set()
@@ -3616,14 +4687,27 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         return stats
 
     def reset_cache(self) -> None:
+        persisted_gen = _read_ring_reset_epoch(self.ring_path)
         with self._lock:
-            self._cache_generation += 1
+            new_gen = max(self._cache_generation, persisted_gen) + 1
+            # Persist monotonic `.epoch` BEFORE acknowledging reset_cache() so
+            # publication errors propagate cleanly to the caller (#441 P1-10)!
+            _write_ring_reset_epoch(self.ring_path, new_gen)
+            self._cache_generation = new_gen
             self._present.clear()
             self._storing.clear()
             self._peer_cache.clear()
             self._pending_probe_shas.clear()
             self._req_probe_deadlines.clear()
         self.shared_tier.clear_peer_cache()
+        for wk in list(_ACTIVE_WORKERS):
+            obs_fn = getattr(wk, "_observe_authoritative_epoch", None)
+            if callable(obs_fn):
+                obs_fn(new_gen, drain_older_jobs=False)
+            else:
+                ring = getattr(wk, "_peer_staging_ring", None)
+                if ring is not None:
+                    ring.invalidate_store_generation(new_gen)
 
     def shutdown(self) -> None:
         try:
@@ -3763,7 +4847,14 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         self._promote_sem = threading.Semaphore(max(1, int(max_pending_promotions)))
         self._promote_lock = threading.Lock()
         self._promote_inflight_bytes: int = 0
+        self._promote_pinned_ring_slots: int = 0
         self._promote_futs: set[Future[Any]] = set()
+        self._peer_ring_lock = threading.Lock()
+        self._peer_staging_ring: _BoundedPeerStagingRing | None = None
+        self._next_stream_req_gen: int = 1
+        self._authoritative_store_gen: int = _read_ring_reset_epoch(
+            str(getattr(self.store, "ring_path", "") or "")
+        )
         # Stage-level timing & promotion telemetry
         self._metrics_lock = threading.Lock()
         self._store_jobs_total = 0
@@ -3869,59 +4960,176 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         ok, nbytes = self.store.wait(native_id)
         return bool(ok), int(nbytes), None
 
+    def _current_authoritative_store_generation(
+        self,
+        mgr_generations: list[tuple[Any, int]] | None = None,
+    ) -> int:
+        """Resolve authoritative store generation across in-process managers and cross-process ``.epoch`` file."""
+        rpath = str(getattr(self.store, "ring_path", "") or "")
+        disk_gen = _read_ring_reset_epoch(rpath) if rpath else 0
+        mgr_max = 0
+        for mgr, _g in mgr_generations or ():
+            mgr_max = max(mgr_max, int(getattr(mgr, "_cache_generation", 0)))
+        for mgr in list(_ACTIVE_MANAGERS):
+            mgr_max = max(mgr_max, int(getattr(mgr, "_cache_generation", 0)))
+        with self._peer_ring_lock:
+            cur = max(self._authoritative_store_gen, disk_gen, mgr_max)
+            if cur > self._authoritative_store_gen:
+                self._authoritative_store_gen = cur
+            ring = self._peer_staging_ring
+        if ring is not None and cur > 0:
+            ring.invalidate_store_generation(cur)
+        return cur
+
+    def _observe_authoritative_epoch(
+        self,
+        incoming_generation: int | None,
+        *,
+        drain_older_jobs: bool = False,
+    ) -> int:
+        """Advance worker store-generation fence on reset / newer ``spec.generation`` and drain older jobs."""
+        cur = self._current_authoritative_store_generation()
+        inc = int(incoming_generation) if incoming_generation is not None else cur
+        advanced = False
+        with self._peer_ring_lock:
+            if inc > self._authoritative_store_gen:
+                self._authoritative_store_gen = inc
+                advanced = True
+            target = max(cur, self._authoritative_store_gen)
+            ring = self._peer_staging_ring
+        if ring is not None and target > 0:
+            ring.invalidate_store_generation(target)
+        if drain_older_jobs and (advanced or target > 0):
+            stale_futs = [
+                p.future
+                for p in list(self._jobs.values())
+                if p.store_generation < target and not p.future.done()
+            ]
+            for sf in stale_futs:
+                try:
+                    sf.result(timeout=2.0)
+                except Exception:
+                    pass
+            if advanced:
+                self.flush_promotions(timeout_s=2.0)
+        return target
+
+    def _try_reserve_promotion_budget(
+        self,
+        nbytes: int,
+        *,
+        ring_slots: int = 0,
+        max_ring_slots: int = 0,
+    ) -> bool:
+        """Atomically reserve promotion byte (& optional ring-slot) budget BEFORE copying (#441 P1-9)."""
+        nb = int(nbytes)
+        rs = int(ring_slots)
+        if nb <= 0 or self._closed or self._promote_pool is None:
+            return False
+        with self._promote_lock:
+            if self._promote_inflight_bytes + nb > self._max_pending_promotion_bytes:
+                return False
+            if rs > 0 and (self._promote_pinned_ring_slots + rs > int(max_ring_slots)):
+                return False
+            self._promote_inflight_bytes += nb
+            if rs > 0:
+                self._promote_pinned_ring_slots += rs
+            return True
+
+    def _refund_promotion_budget(self, nbytes: int, *, ring_slots: int = 0) -> None:
+        nb = max(0, int(nbytes))
+        rs = max(0, int(ring_slots))
+        if nb == 0 and rs == 0:
+            return
+        with self._promote_lock:
+            self._promote_inflight_bytes = max(0, self._promote_inflight_bytes - nb)
+            if rs > 0:
+                self._promote_pinned_ring_slots = max(
+                    0, self._promote_pinned_ring_slots - rs
+                )
+
+    def _record_promotion_drop(self, count: int, nbytes: int) -> None:
+        if count <= 0 and nbytes <= 0:
+            return
+        with self._metrics_lock:
+            self._promote_dropped_total += max(0, int(count))
+            self._promote_dropped_bytes_total += max(0, int(nbytes))
+
     def _submit_async_host_promotion(
         self,
         items: list[tuple[bytes, bytes]],
         *,
         mgr_generations: list[tuple[Any, int]] | None = None,
+        dispatch_store_generation: int | None = None,
+        pre_reserved_bytes: int = 0,
     ) -> None:
-        """Promote fetched peer/L3 blocks to local NVMe asynchronously without duplicate buffer bloat.
-
-        Retains admitted immutable ``bytes`` (or ``bytearray``) payloads directly
-        with **zero allocation and zero copy** (no intermediate ``bytearray(blob)``
-        conversion) and passes their direct C buffer addresses to the underlying
-        store, keeping peak memory strictly bounded by ``_max_pending_promotion_bytes``.
-        """
+        """Promote fetched peer/L3 blocks to local NVMe asynchronously without duplicate buffer bloat."""
+        reserved_upfront = max(0, int(pre_reserved_bytes))
         if not items or self._closed or self._promote_pool is None:
+            if reserved_upfront:
+                self._refund_promotion_budget(reserved_upfront)
+            items.clear()
+            return
+        cur_auth_gen = self._current_authoritative_store_generation(mgr_generations)
+        if dispatch_store_generation is not None and int(dispatch_store_generation) < cur_auth_gen:
+            if reserved_upfront:
+                self._refund_promotion_budget(reserved_upfront)
+            items.clear()
             return
         if not self._promote_sem.acquire(blocking=False):
+            dropped_n = len(items)
             dropped_b = sum(len(b) for _, b in items if b)
-            with self._metrics_lock:
-                self._promote_dropped_total += len(items)
-                self._promote_dropped_bytes_total += dropped_b
+            if reserved_upfront:
+                self._refund_promotion_budget(reserved_upfront)
+            items.clear()
+            self._record_promotion_drop(dropped_n, dropped_b)
             return
 
         accepted: list[tuple[bytes, bytes | bytearray]] = []
         accepted_bytes = 0
         dropped_count = 0
         dropped_bytes = 0
-        with self._promote_lock:
-            avail_bytes = self._max_pending_promotion_bytes - self._promote_inflight_bytes
+        if reserved_upfront > 0:
             for idx in range(len(items)):
                 sha, blob = items[idx]
-                items[idx] = (b"", b"")  # Release caller list's reference immediately
+                items[idx] = (b"", b"")
                 if not blob:
                     continue
                 if not isinstance(blob, (bytes, bytearray)):
                     blob = bytes(blob)
-                blen = len(blob)
-                if blen <= avail_bytes:
-                    accepted.append((sha, blob))
-                    accepted_bytes += blen
-                    avail_bytes -= blen
-                else:
-                    dropped_count += 1
-                    dropped_bytes += blen
-                del blob
-            if accepted_bytes > 0:
-                self._promote_inflight_bytes += accepted_bytes
+                accepted.append((sha, blob))
+                accepted_bytes += len(blob)
+            if reserved_upfront > accepted_bytes:
+                self._refund_promotion_budget(reserved_upfront - accepted_bytes)
+            elif accepted_bytes > reserved_upfront:
+                with self._promote_lock:
+                    self._promote_inflight_bytes += (accepted_bytes - reserved_upfront)
+        else:
+            with self._promote_lock:
+                avail_bytes = self._max_pending_promotion_bytes - self._promote_inflight_bytes
+                for idx in range(len(items)):
+                    sha, blob = items[idx]
+                    items[idx] = (b"", b"")
+                    if not blob:
+                        continue
+                    if not isinstance(blob, (bytes, bytearray)):
+                        blob = bytes(blob)
+                    blen = len(blob)
+                    if blen <= avail_bytes:
+                        accepted.append((sha, blob))
+                        accepted_bytes += blen
+                        avail_bytes -= blen
+                    else:
+                        dropped_count += 1
+                        dropped_bytes += blen
+                    del blob
+                if accepted_bytes > 0:
+                    self._promote_inflight_bytes += accepted_bytes
 
         if not accepted:
             self._promote_sem.release()
             if dropped_count:
-                with self._metrics_lock:
-                    self._promote_dropped_total += dropped_count
-                    self._promote_dropped_bytes_total += dropped_bytes
+                self._record_promotion_drop(dropped_count, dropped_bytes)
             return
 
         with self._metrics_lock:
@@ -3930,8 +5138,6 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 self._promote_dropped_total += dropped_count
                 self._promote_dropped_bytes_total += dropped_bytes
 
-        # Use pre-dispatch manager cache_generations when provided so reset_cache()
-        # during peer fetch OR promotion write fences stale promotions cleanly.
         eff_mgr_generations: list[tuple[Any, int]] = (
             list(mgr_generations)
             if mgr_generations is not None
@@ -3940,16 +5146,23 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 for mgr in list(_ACTIVE_MANAGERS)
             ]
         )
+        expected_epoch = (
+            int(dispatch_store_generation)
+            if dispatch_store_generation is not None
+            else cur_auth_gen
+        )
 
         def _promote(
             batch: list[tuple[bytes, bytes | bytearray]] = accepted,
             reserved_bytes: int = accepted_bytes,
             mgr_gens: list[tuple[Any, int]] = eff_mgr_generations,
+            exp_epoch: int = expected_epoch,
         ) -> None:
             try:
                 if self._closed:
                     return
-                # Zero-copy read-only C pointer over `bytes` (or `from_buffer` over `bytearray`)!
+                if self._current_authoritative_store_generation(mgr_gens) > exp_epoch:
+                    return
                 p_keys: list[bytes] = []
                 p_pin_refs: list[Any] = []
                 p_ops: list[tuple[int, int]] = []
@@ -3973,30 +5186,25 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 p_id = self.store.submit_write_batch(p_keys, p_ops)
                 p_ok, _p_bytes, _ = self._wait_store_job(p_id)
                 p_pin_refs.clear()
-                if p_ok:
+                if p_ok and self._current_authoritative_store_generation(mgr_gens) == exp_epoch:
                     self._schedule_debounced_index_sync()
                     with self.shared_tier._lock:
                         self.shared_tier.promoted_to_local_nvme += len(p_keys)
                     for mgr, expected_gen in mgr_gens:
-                        for pk in p_keys:
-                            mgr._remember_sha(pk, expected_generation=expected_gen)
+                        if expected_gen == exp_epoch:
+                            for pk in p_keys:
+                                mgr._remember_sha(pk, expected_generation=expected_gen)
                 batch.clear()
             except Exception:
                 logger.debug("Async host-buffer peer -> local NVMe promotion skipped", exc_info=True)
             finally:
-                with self._promote_lock:
-                    self._promote_inflight_bytes = max(
-                        0, self._promote_inflight_bytes - reserved_bytes
-                    )
+                self._refund_promotion_budget(reserved_bytes)
                 self._promote_sem.release()
 
         try:
             fut = self._promote_pool.submit(_promote)
         except RuntimeError:
-            with self._promote_lock:
-                self._promote_inflight_bytes = max(
-                    0, self._promote_inflight_bytes - accepted_bytes
-                )
+            self._refund_promotion_budget(accepted_bytes)
             self._promote_sem.release()
             return
         with self._promote_lock:
@@ -4019,9 +5227,202 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
             except Exception:
                 pass
 
+    def _get_or_create_peer_staging_ring(self) -> _BoundedPeerStagingRing:
+        ring = self._peer_staging_ring
+        if ring is not None:
+            return ring
+        with self._peer_ring_lock:
+            if self._peer_staging_ring is None:
+                self._peer_staging_ring = _BoundedPeerStagingRing()
+            return self._peer_staging_ring
+
+    def _submit_async_ring_promotion(
+        self,
+        pinned_leases: list[tuple[bytes, _PeerRingLease]],
+        *,
+        expected_req_generation: int | None = None,
+        expected_store_generation: int | None = None,
+        mgr_generations: list[tuple[Any, int]] | None = None,
+        pre_reserved_bytes: int = 0,
+        pre_reserved_slots: int = 0,
+    ) -> None:
+        """Zero-copy local NVMe promotion directly from pinned ``32 MiB`` ring slots.
+
+        Fences against authoritative current store generation (#433/#441 P1-10),
+        honors pre-reserved per-wave byte/slot budgets (#441 P1-9), and accurately
+        records dropped counts BEFORE clearing ``pinned_leases`` (#433 P2).
+        """
+        res_b = max(0, int(pre_reserved_bytes))
+        res_s = max(0, int(pre_reserved_slots))
+        if not pinned_leases:
+            if res_b or res_s:
+                self._refund_promotion_budget(res_b, ring_slots=res_s)
+            return
+        if self._closed or self._promote_pool is None:
+            for _s, lp in pinned_leases:
+                lp.release()
+            pinned_leases.clear()
+            if res_b or res_s:
+                self._refund_promotion_budget(res_b, ring_slots=res_s)
+            return
+        if not self._promote_sem.acquire(blocking=False):
+            dropped_n = len(pinned_leases)
+            dropped_b = sum(lp.payload_len for _, lp in pinned_leases)
+            for _s, lp in pinned_leases:
+                lp.release()
+            pinned_leases.clear()
+            if res_b or res_s:
+                self._refund_promotion_budget(res_b, ring_slots=res_s)
+            self._record_promotion_drop(dropped_n, dropped_b)
+            return
+
+        cur_auth_gen = self._current_authoritative_store_generation(mgr_generations)
+        target_store_gen = (
+            max(cur_auth_gen, int(expected_store_generation))
+            if expected_store_generation is not None
+            else cur_auth_gen
+        )
+        accepted: list[tuple[bytes, _PeerRingLease]] = []
+        accepted_bytes = 0
+        accepted_slots = 0
+        dropped_count = 0
+        dropped_bytes = 0
+
+        if res_b > 0 or res_s > 0:
+            refund_b = 0
+            refund_s = 0
+            for sha, lp in pinned_leases:
+                req_g = (
+                    int(expected_req_generation)
+                    if expected_req_generation is not None
+                    else lp.req_generation
+                )
+                if lp.is_publishable(
+                    expected_req_generation=req_g,
+                    expected_store_generation=target_store_gen,
+                ):
+                    accepted.append((sha, lp))
+                    accepted_bytes += lp.payload_len
+                    accepted_slots += lp.num_slots
+                else:
+                    dropped_count += 1
+                    dropped_bytes += lp.payload_len
+                    refund_b += lp.payload_len
+                    refund_s += lp.num_slots
+                    lp.release()
+            pinned_leases.clear()
+            if refund_b or refund_s:
+                self._refund_promotion_budget(refund_b, ring_slots=refund_s)
+        else:
+            with self._promote_lock:
+                avail_bytes = self._max_pending_promotion_bytes - self._promote_inflight_bytes
+                for sha, lp in pinned_leases:
+                    blen = lp.payload_len
+                    req_g = (
+                        int(expected_req_generation)
+                        if expected_req_generation is not None
+                        else lp.req_generation
+                    )
+                    if blen <= avail_bytes and lp.is_publishable(
+                        expected_req_generation=req_g,
+                        expected_store_generation=target_store_gen,
+                    ):
+                        accepted.append((sha, lp))
+                        accepted_bytes += blen
+                        accepted_slots += lp.num_slots
+                        avail_bytes -= blen
+                    else:
+                        dropped_count += 1
+                        dropped_bytes += blen
+                        lp.release()
+                pinned_leases.clear()
+                if accepted_bytes > 0:
+                    self._promote_inflight_bytes += accepted_bytes
+                    self._promote_pinned_ring_slots += accepted_slots
+
+        if not accepted:
+            self._promote_sem.release()
+            if dropped_count:
+                self._record_promotion_drop(dropped_count, dropped_bytes)
+            return
+
+        with self._metrics_lock:
+            self._promote_queued_total += len(accepted)
+            if dropped_count:
+                self._promote_dropped_total += dropped_count
+                self._promote_dropped_bytes_total += dropped_bytes
+
+        eff_mgr_generations: list[tuple[Any, int]] = (
+            list(mgr_generations)
+            if mgr_generations is not None
+            else [
+                (mgr, getattr(mgr, "_cache_generation", 0))
+                for mgr in list(_ACTIVE_MANAGERS)
+            ]
+        )
+
+        def _promote_ring(
+            batch: list[tuple[bytes, _PeerRingLease]] = accepted,
+            reserved_bytes: int = accepted_bytes,
+            reserved_slots: int = accepted_slots,
+            mgr_gens: list[tuple[Any, int]] = eff_mgr_generations,
+            exp_req_gen: int | None = expected_req_generation,
+            exp_store_gen: int = target_store_gen,
+        ) -> None:
+            try:
+                if self._closed:
+                    return
+                live_auth_gen = self._current_authoritative_store_generation(mgr_gens)
+                if live_auth_gen != exp_store_gen:
+                    return
+                p_keys: list[bytes] = []
+                p_ops: list[tuple[int, int]] = []
+                for sha, lp in batch:
+                    rg = exp_req_gen if exp_req_gen is not None else lp.req_generation
+                    if lp.is_publishable(
+                        expected_req_generation=rg,
+                        expected_store_generation=live_auth_gen,
+                    ):
+                        p_keys.append(sha)
+                        p_ops.append((lp.c_addr, lp.payload_len))
+                if not p_keys:
+                    return
+                p_id = self.store.submit_write_batch(p_keys, p_ops)
+                p_ok, _p_bytes, _ = self._wait_store_job(p_id)
+                if p_ok and self._current_authoritative_store_generation(mgr_gens) == exp_store_gen:
+                    self._schedule_debounced_index_sync()
+                    with self.shared_tier._lock:
+                        self.shared_tier.promoted_to_local_nvme += len(p_keys)
+                    for mgr, expected_gen in mgr_gens:
+                        if expected_gen == exp_store_gen:
+                            for pk in p_keys:
+                                mgr._remember_sha(pk, expected_generation=expected_gen)
+            except Exception:
+                logger.debug("Async ring-buffer peer -> local NVMe promotion skipped", exc_info=True)
+            finally:
+                for _sha, lp in batch:
+                    lp.release()
+                batch.clear()
+                self._refund_promotion_budget(reserved_bytes, ring_slots=reserved_slots)
+                self._promote_sem.release()
+
+        try:
+            fut = self._promote_pool.submit(_promote_ring)
+        except RuntimeError:
+            for _sha, lp in accepted:
+                lp.release()
+            accepted.clear()
+            self._refund_promotion_budget(accepted_bytes, ring_slots=accepted_slots)
+            self._promote_sem.release()
+            return
+        with self._promote_lock:
+            self._promote_futs.add(fut)
+        fut.add_done_callback(lambda f: self._discard_promote_fut(f))
+
     def snapshot_worker_stats(self) -> dict[str, Any]:
         with self._promote_lock:
             inflight_b = self._promote_inflight_bytes
+            pinned_s = self._promote_pinned_ring_slots
         with self._metrics_lock:
             return {
                 "store_jobs_total": self._store_jobs_total,
@@ -4038,6 +5439,7 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 "promote_dropped_total": self._promote_dropped_total,
                 "promote_dropped_bytes_total": self._promote_dropped_bytes_total,
                 "promote_inflight_bytes": inflight_b,
+                "promote_pinned_ring_slots": pinned_s,
                 "promote_max_inflight_bytes": self._max_pending_promotion_bytes,
                 "index_syncs_total": self._index_syncs_total,
             }
@@ -4073,14 +5475,20 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         sha_keys, segs_list = _extract_vbatch_from_device_pointers(
             device_ptrs, keys, self.blocks_per_chunk, namespace=self.namespace
         )
-        # Snapshot manager generations at submit time so worker-side eviction and
-        # async host promotion are strictly fenced across reset_cache()!
+        # Propagate cross-process / scheduler authoritative epoch and drain older-epoch
+        # jobs before dispatching post-reset work (#433 P1-10)!
+        observed_epoch = self._observe_authoritative_epoch(
+            spec_generation, drain_older_jobs=(spec_generation is not None)
+        )
+        eff_spec_gen = (
+            int(spec_generation) if spec_generation is not None else observed_epoch
+        )
         dispatch_mgr_gens: list[tuple[Any, int]] = [
             (
                 mgr,
-                spec_generation
+                eff_spec_gen
                 if spec_generation is not None
-                else getattr(mgr, "_cache_generation", 0),
+                else max(observed_epoch, int(getattr(mgr, "_cache_generation", 0))),
             )
             for mgr in list(_ACTIVE_MANAGERS)
         ]
@@ -4190,43 +5598,248 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 expected_sizes = {
                     sha: sum(int(sz) for _, sz in segs) for sha, segs in remote_items
                 }
-                pf_t0 = time.perf_counter()
-                fetched = self.shared_tier.fetch_blocks(
-                    [sha for sha, _ in remote_items],
-                    peer_routes=peer_routes,
-                    expected_sizes=expected_sizes,
-                )
-                peer_fetch_s = max(0.0, time.perf_counter() - pf_t0)
-
-                sc_t0 = time.perf_counter()
-                promote_items: list[tuple[bytes, bytes]] = []
-                failed_shas: list[bytes] = []
-                for sha, segs in remote_items:
-                    blob = fetched.pop(sha, None)
-                    if blob is None or not _copy_bytes_to_segments(blob, segs):
-                        ok = False
-                        failed_shas.append(sha)
-                    else:
-                        total_bytes += len(blob)
-                        promote_items.append((sha, blob))
-                fetched.clear()
-                scatter_s = max(0.0, time.perf_counter() - sc_t0)
-
-                if failed_shas:
-                    for mgr, exp_gen in dispatch_mgr_gens:
-                        for f_sha in failed_shas:
-                            mgr.evict_sha(
-                                f_sha,
-                                expected_generation=exp_gen,
-                                max_op_id=spec_op_id,
-                            )
-
-                # Async host-buffer promotion into local L2 NVMe ring (zero TTFT stall!)
-                if promote_items:
-                    self._submit_async_host_promotion(
-                        promote_items,
-                        mgr_generations=dispatch_mgr_gens,
+                if is_v070_kvpeer_stream_enabled():
+                    ring = self._get_or_create_peer_staging_ring()
+                    with self._peer_ring_lock:
+                        req_gen = self._next_stream_req_gen
+                        self._next_stream_req_gen += 1
+                    store_gen = max(
+                        eff_spec_gen,
+                        self._current_authoritative_store_generation(dispatch_mgr_gens),
                     )
+                    if store_gen > eff_spec_gen and spec_generation is not None:
+                        # Reset happened after prepare_load -> fail closed!
+                        return False, 0, max(1e-6, time.perf_counter() - io_t0)
+
+                    # P1-9 Bounded-wave fetch -> scatter -> GPU-fence -> retire pipeline:
+                    # each wave acquires <= usable_slots // 2 slots, scatters & attaches
+                    # GPU completion fences, caps zero-copy ring promotion pins to
+                    # <= usable_slots // 4 (spilling excess promotions to bounded host
+                    # bytes), and releases ALL wave scatter pins before the next wave!
+                    usable_slots = max(1, ring.usable_slot_count())
+                    wave_slot_cap = max(1, usable_slots // 2)
+                    promo_pin_slot_cap = max(1, usable_slots // 4)
+                    waves_items: list[list[tuple[bytes, list[tuple[int, int]]]]] = []
+                    cur_w: list[tuple[bytes, list[tuple[int, int]]]] = []
+                    cur_w_slots = 0
+                    for sha_i, segs_i in remote_items:
+                        need_sl = max(
+                            1,
+                            (max(1, expected_sizes[sha_i]) + ring.slot_bytes - 1)
+                            // ring.slot_bytes,
+                        )
+                        if cur_w and (cur_w_slots + need_sl > wave_slot_cap):
+                            waves_items.append(cur_w)
+                            cur_w = []
+                            cur_w_slots = 0
+                        cur_w.append((sha_i, segs_i))
+                        cur_w_slots += need_sl
+                    if cur_w:
+                        waves_items.append(cur_w)
+
+                    failed_shas_s: list[bytes] = []
+
+                    for wave in waves_items:
+                        if self._current_authoritative_store_generation(dispatch_mgr_gens) != store_gen:
+                            ok = False
+                            failed_shas_s.extend(s for s, _ in wave)
+                            break
+                        pf_t0 = time.perf_counter()
+                        ring_leases, l3_blobs = self.shared_tier.fetch_blocks_into_ring(
+                            [sha for sha, _ in wave],
+                            ring=ring,
+                            req_generation=req_gen,
+                            store_generation=store_gen,
+                            peer_routes=peer_routes,
+                            expected_sizes=expected_sizes,
+                        )
+                        peer_fetch_s += max(0.0, time.perf_counter() - pf_t0)
+
+                        sc_t0 = time.perf_counter()
+                        used_ring_leases: list[tuple[bytes, _PeerRingLease]] = []
+                        wave_promote_ring: list[tuple[bytes, _PeerRingLease]] = []
+                        wave_promote_bytes: list[tuple[bytes, bytes]] = []
+                        wave_res_ring_bytes = 0
+                        wave_res_ring_slots = 0
+                        wave_res_host_bytes = 0
+                        wave_ok = True
+                        cuda_needs_fence = _is_cuda_active_or_broken()
+                        fence_failed = False
+                        promotions_cleaned_up = False
+                        try:
+                            for sha, segs in wave:
+                                lease = ring_leases.pop(sha, None)
+                                if lease is not None:
+                                    expected_len = expected_sizes[sha]
+                                    live_gen = self._current_authoritative_store_generation(
+                                        dispatch_mgr_gens
+                                    )
+                                    if (
+                                        live_gen == store_gen
+                                        and lease.payload_len == expected_len
+                                        and lease.is_publishable(
+                                            expected_req_generation=req_gen,
+                                            expected_store_generation=store_gen,
+                                        )
+                                        and _copy_ptr_to_segments(
+                                            lease.c_addr, lease.payload_len, segs
+                                        )
+                                    ):
+                                        total_bytes += lease.payload_len
+                                        used_ring_leases.append((sha, lease))
+                                        # P1-9: Reserve promotion budget BEFORE copying any host bytes
+                                        # (tracking dedicated `_promote_pinned_ring_slots`, never foreground
+                                        # scatter pins), and drop optional promotion immediately on exhaustion!
+                                        if self._promote_pool is not None and not self._closed:
+                                            if self._try_reserve_promotion_budget(
+                                                lease.payload_len,
+                                                ring_slots=lease.num_slots,
+                                                max_ring_slots=promo_pin_slot_cap,
+                                            ):
+                                                wave_res_ring_bytes += lease.payload_len
+                                                wave_res_ring_slots += lease.num_slots
+                                                wave_promote_ring.append(
+                                                    (sha, lease.acquire_pin())
+                                                )
+                                            elif self._try_reserve_promotion_budget(
+                                                lease.payload_len
+                                            ):
+                                                wave_res_host_bytes += lease.payload_len
+                                                mv_p = lease.writable_view()
+                                                try:
+                                                    wave_promote_bytes.append(
+                                                        (sha, bytes(mv_p))
+                                                    )
+                                                finally:
+                                                    mv_p.release()
+                                            else:
+                                                self._record_promotion_drop(
+                                                    1, lease.payload_len
+                                                )
+                                    else:
+                                        ok = False
+                                        wave_ok = False
+                                        failed_shas_s.append(sha)
+                                        lease.release()
+                                    continue
+
+                                blob_l3 = l3_blobs.pop(sha, None)
+                                if blob_l3 is None or not _copy_bytes_to_segments(blob_l3, segs):
+                                    ok = False
+                                    wave_ok = False
+                                    failed_shas_s.append(sha)
+                                else:
+                                    total_bytes += len(blob_l3)
+                                    if self._try_reserve_promotion_budget(len(blob_l3)):
+                                        wave_res_host_bytes += len(blob_l3)
+                                        wave_promote_bytes.append((sha, blob_l3))
+                                    else:
+                                        self._record_promotion_drop(1, len(blob_l3))
+                            l3_blobs.clear()
+                            if used_ring_leases:
+                                post_h2d_ev: Any = None
+                                try:
+                                    post_h2d_ev = self._record_ready_event()
+                                except Exception:
+                                    post_h2d_ev = None
+                                    if cuda_needs_fence:
+                                        fence_failed = True
+                                if cuda_needs_fence and post_h2d_ev is None:
+                                    fence_failed = True
+                                if fence_failed:
+                                    ok = False
+                                    wave_ok = False
+                                    for q_sha, q_lease in used_ring_leases:
+                                        failed_shas_s.append(q_sha)
+                                        q_lease.quarantine()
+                                elif post_h2d_ev is not None:
+                                    for _u_sha, ul in used_ring_leases:
+                                        ul.attach_gpu_event(post_h2d_ev)
+                        finally:
+                            for _u_sha, ul in used_ring_leases:
+                                ul.release()
+                            for leftover in ring_leases.values():
+                                leftover.release()
+                            ring_leases.clear()
+                            if not (wave_ok and not fence_failed) or sys.exc_info()[0] is not None:
+                                for _s, lp in wave_promote_ring:
+                                    lp.release()
+                                wave_promote_ring.clear()
+                                wave_promote_bytes.clear()
+                                self._refund_promotion_budget(
+                                    wave_res_ring_bytes + wave_res_host_bytes,
+                                    ring_slots=wave_res_ring_slots,
+                                )
+                                promotions_cleaned_up = True
+                        scatter_s += max(0.0, time.perf_counter() - sc_t0)
+
+                        # Submit optional promotions PER WAVE (never accumulating unbudgeted
+                        # host copies across waves)!
+                        if not promotions_cleaned_up:
+                            if wave_promote_ring:
+                                self._submit_async_ring_promotion(
+                                    wave_promote_ring,
+                                    expected_req_generation=req_gen,
+                                    expected_store_generation=store_gen,
+                                    mgr_generations=dispatch_mgr_gens,
+                                    pre_reserved_bytes=wave_res_ring_bytes,
+                                    pre_reserved_slots=wave_res_ring_slots,
+                                )
+                            if wave_promote_bytes:
+                                self._submit_async_host_promotion(
+                                    wave_promote_bytes,
+                                    mgr_generations=dispatch_mgr_gens,
+                                    dispatch_store_generation=store_gen,
+                                    pre_reserved_bytes=wave_res_host_bytes,
+                                )
+
+                    if failed_shas_s:
+                        for mgr, exp_gen in dispatch_mgr_gens:
+                            for f_sha in dict.fromkeys(failed_shas_s):
+                                mgr.evict_sha(
+                                    f_sha,
+                                    expected_generation=exp_gen,
+                                    max_op_id=spec_op_id,
+                                )
+                else:
+                    pf_t0 = time.perf_counter()
+                    fetched = self.shared_tier.fetch_blocks(
+                        [sha for sha, _ in remote_items],
+                        peer_routes=peer_routes,
+                        expected_sizes=expected_sizes,
+                    )
+                    peer_fetch_s = max(0.0, time.perf_counter() - pf_t0)
+
+                    sc_t0 = time.perf_counter()
+                    promote_items: list[tuple[bytes, bytes]] = []
+                    failed_shas: list[bytes] = []
+                    for sha, segs in remote_items:
+                        blob = fetched.pop(sha, None)
+                        if blob is None or not _copy_bytes_to_segments(blob, segs):
+                            ok = False
+                            failed_shas.append(sha)
+                        else:
+                            total_bytes += len(blob)
+                            promote_items.append((sha, blob))
+                    fetched.clear()
+                    scatter_s = max(0.0, time.perf_counter() - sc_t0)
+
+                    if failed_shas:
+                        for mgr, exp_gen in dispatch_mgr_gens:
+                            for f_sha in failed_shas:
+                                mgr.evict_sha(
+                                    f_sha,
+                                    expected_generation=exp_gen,
+                                    max_op_id=spec_op_id,
+                                )
+
+                    # Async host-buffer promotion into local L2 NVMe ring (zero TTFT stall!)
+                    if promote_items:
+                        self._submit_async_host_promotion(
+                            promote_items,
+                            mgr_generations=dispatch_mgr_gens,
+                            dispatch_store_generation=eff_spec_gen,
+                        )
 
             io_elapsed = max(1e-6, time.perf_counter() - io_t0)
             with self._metrics_lock:
@@ -4240,7 +5853,10 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
 
         fut = self._pool.submit(_run)
         self._jobs[int(job_id)] = _PendingNVMeJob(
-            job_id=int(job_id), future=fut, start_time=t0
+            job_id=int(job_id),
+            future=fut,
+            start_time=t0,
+            store_generation=eff_spec_gen,
         )
         return True
 
@@ -4351,6 +5967,9 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 self._l3_pool.shutdown(wait=True)
         finally:
             self.shared_tier.close()
+            if self._peer_staging_ring is not None:
+                self._peer_staging_ring.close()
+                self._peer_staging_ring = None
             # Serialize against any already-running debounced timer thread inside
             # _flush_index_safe() so store.close() never races sync_index()!
             with self._flush_exec_lock:

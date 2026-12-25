@@ -106,6 +106,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import os
+import sys
 
 import torch
 
@@ -119,6 +121,12 @@ from vllm.distributed import (
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def _v070_copy_elision_enabled() -> bool:
+    """Return True when Wave-1 v0.7.0 DirectMesh slab copy elision is enabled."""
+    raw = os.environ.get("SPARK_V070_COPY_ELISION", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def _prefill_sp_capacity_bytes() -> int:
@@ -367,6 +375,16 @@ class SPRows:
             and not torch.cuda.is_current_stream_capturing()
             and mesh.can_allgather_many(inputs, padded_rows=limits)
         ):
+            if (
+                _v070_copy_elision_enabled()
+                and current() is not None
+                and callable(getattr(mesh, "allgather_many_leased", None))
+            ):
+                leased_ag = mesh.allgather_many_leased(inputs, out_rows=limits)
+                if leased_ag is not None:
+                    outs, ag_lease = leased_ag
+                    _register_sp_ag_lease(ag_lease, inputs[0].device)
+                    return outs
             outs, wait = mesh.allgather_many_async(inputs, out_rows=limits)
             wait()
             return tuple(o.clone() for o in outs)
@@ -644,70 +662,80 @@ class SPRows:
         """
         from . import kernels as _ds41_kernels
 
-        ab_remap, wait_sh_b = _ds41_kernels.current_ab_ffn_state()
-        if wait_sh_b is not None:
-            wait_sh_b()
-        if self.unreduced:
-            return self._project_exchange(
-                project,
-                row_shape,
-                dtype,
-                device,
-                slices,
-                then,
-                per_block,
-                ab_remap=ab_remap,
-            )
-        if slices <= 1 and not ab_remap:
-            padded = self.empty_padded(row_shape, dtype, device)
-            project(0, self.num_tokens, padded[: self.num_tokens])
-            if then is not None:
-                then()
-            return self.reduce_scatter(padded)
-        local, world, tokens = self.local_rows, self.world_size, self.num_tokens
-        out = torch.empty((local, *row_shape), dtype=dtype, device=device)
-        qa = ab_remap if ab_remap > 1 else local // 2
-        qb = local - qa
-        ma = world * qa
-        bounds = (
-            [0, qa, local]
-            if ab_remap
-            else [local * i // slices for i in range(slices + 1)]
-        )
-        main = torch.cuda.current_stream(device)
-        side = _side_stream(device)
-        pieces: list[torch.Tensor] = []
+        on_combine_done = getattr(project, "_sp_on_combine_complete", None)
         try:
-            for s_idx, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
-                if hi == lo:
-                    continue
-                piece = torch.empty(
-                    (world, hi - lo, *row_shape), dtype=dtype, device=device
+            ab_remap, wait_sh_b = _ds41_kernels.current_ab_ffn_state()
+            if wait_sh_b is not None:
+                wait_sh_b()
+            if self.unreduced:
+                return self._project_exchange(
+                    project,
+                    row_shape,
+                    dtype,
+                    device,
+                    slices,
+                    then,
+                    per_block,
+                    ab_remap=ab_remap,
                 )
-                pieces.append(piece)
-                for owner in range(world):
-                    if ab_remap:
-                        start = (owner * qa) if s_idx == 0 else (ma + owner * qb)
-                        orig_start = owner * local + lo
-                        real = max(0, min(orig_start + (hi - lo), tokens) - orig_start)
-                    else:
-                        start, stop = owner * local + lo, owner * local + hi
-                        real = max(0, min(stop, tokens) - start)
-                    if real:
-                        project(start, start + real, piece[owner, :real])
-                    if real < hi - lo:
-                        piece[owner, real:].zero_()
-                side.wait_stream(main)
-                with torch.cuda.stream(side):
-                    reduced = tensor_model_parallel_reduce_scatter(
-                        piece.view(world * (hi - lo), *row_shape), dim=0
+            if slices <= 1 and not ab_remap:
+                padded = self.empty_padded(row_shape, dtype, device)
+                project(0, self.num_tokens, padded[: self.num_tokens])
+                if then is not None:
+                    then()
+                return self.reduce_scatter(padded)
+            local, world, tokens = self.local_rows, self.world_size, self.num_tokens
+            out = torch.empty((local, *row_shape), dtype=dtype, device=device)
+            qa = ab_remap if ab_remap > 1 else local // 2
+            qb = local - qa
+            ma = world * qa
+            bounds = (
+                [0, qa, local]
+                if ab_remap
+                else [local * i // slices for i in range(slices + 1)]
+            )
+            main = torch.cuda.current_stream(device)
+            side = _side_stream(device)
+            pieces: list[torch.Tensor] = []
+            try:
+                for s_idx, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
+                    if hi == lo:
+                        continue
+                    piece = torch.empty(
+                        (world, hi - lo, *row_shape), dtype=dtype, device=device
                     )
-                    out[lo:hi].copy_(reduced)
-            if then is not None:
-                then()
+                    pieces.append(piece)
+                    for owner in range(world):
+                        if ab_remap:
+                            start = (owner * qa) if s_idx == 0 else (ma + owner * qb)
+                            orig_start = owner * local + lo
+                            real = max(
+                                0, min(orig_start + (hi - lo), tokens) - orig_start
+                            )
+                        else:
+                            start, stop = owner * local + lo, owner * local + hi
+                            real = max(0, min(stop, tokens) - start)
+                        if real:
+                            project(start, start + real, piece[owner, :real])
+                        if real < hi - lo:
+                            piece[owner, real:].zero_()
+                    side.wait_stream(main)
+                    with torch.cuda.stream(side):
+                        reduced = tensor_model_parallel_reduce_scatter(
+                            piece.view(world * (hi - lo), *row_shape), dim=0
+                        )
+                        out[lo:hi].copy_(reduced)
+                if then is not None:
+                    then()
+            finally:
+                main.wait_stream(side)
+            return out
         finally:
-            main.wait_stream(side)
-        return out
+            if callable(on_combine_done):
+                on_combine_done(
+                    _resolve_stream_for_device(device),
+                    _SIDE_STREAMS.get(device),
+                )
 
     def _project_exchange(
         self,
@@ -730,10 +758,63 @@ class SPRows:
         from spark_ds41.tilelang.collectives import exchange_into
 
         local, world, tokens = self.local_rows, self.world_size, self.num_tokens
-        send = torch.empty((world, local, *row_shape), dtype=dtype, device=device)
-        parts = torch.empty_like(send)
         slices = max(slices, 1)
-        if slices == 1 and not per_block and not ab_remap:
+        single_shot = slices == 1 and not per_block and not ab_remap
+        qa = ab_remap if ab_remap > 1 else local // 2
+        qb = local - qa
+        ma = world * qa
+        bounds = (
+            [0, local]
+            if single_shot
+            else (
+                [0, qa, local]
+                if ab_remap
+                else [local * i // slices for i in range(slices + 1)]
+            )
+        )
+        inner_elems = 1
+        for d in row_shape:
+            inner_elems *= int(d)
+        row_bytes = inner_elems * int(dtype.itemsize)
+
+        mesh = None
+        gen_lease = None
+        send = None
+        parts = None
+        if (
+            self.unreduced
+            and _v070_copy_elision_enabled()
+            and (_PENDING_GENERAL_LEASE is None or getattr(_PENDING_GENERAL_LEASE, "released", False))
+            and row_bytes > 0
+            and getattr(device, "type", None) == "cuda"
+            and torch.cuda.is_available()
+            and not torch.cuda.is_current_stream_capturing()
+            and type(self).exchange_into is _DEFAULT_EXCHANGE_INTO
+            and "exchange_into" not in self.__dict__
+        ):
+            mesh = _tp_direct_mesh()
+            lease_fn = (
+                getattr(mesh, "lease_general_exchange", None)
+                if mesh is not None
+                else None
+            )
+            strided_ok = single_shot or (
+                callable(getattr(mesh, "exchange_async", None))
+                and hasattr(mesh, "_dev_ptr")
+                and all(((b * row_bytes) & 15) == 0 for b in bounds)
+            )
+            if callable(lease_fn) and strided_ok:
+                buf_shape = (world, local, *row_shape)
+                leased = lease_fn(
+                    ((buf_shape, dtype), (buf_shape, dtype)),
+                    stream=torch.cuda.current_stream(device),
+                )
+                if leased is not None:
+                    (send, parts), gen_lease = leased
+        if send is None or parts is None:
+            send = torch.empty((world, local, *row_shape), dtype=dtype, device=device)
+            parts = torch.empty_like(send)
+        if single_shot:
             flat = send.view(world * local, *row_shape)
             project(0, tokens, flat[:tokens])
             columns.zero_(flat[tokens:])
@@ -741,11 +822,9 @@ class SPRows:
             if then is not None:
                 then()
             self.exchange_into(send, parts)
+            if gen_lease is not None:
+                _set_pending_general_lease(gen_lease)
             return parts
-
-        qa = ab_remap if ab_remap > 1 else local // 2
-        qb = local - qa
-        ma = world * qa
 
         def write(owner, lo, hi, s_idx=0):
             dest = parts if owner == self.rank else send
@@ -760,11 +839,14 @@ class SPRows:
                 project(start, start + real, dest[owner, lo : lo + real])
             columns.zero_(dest[owner, lo + real : hi])
 
-        bounds = (
-            [0, qa, local]
-            if ab_remap
-            else [local * i // slices for i in range(slices + 1)]
+        slab_base = (
+            int(mesh._dev_ptr.value)
+            if (gen_lease is not None and mesh is not None)
+            else 0
         )
+        s_base_off = (int(send.data_ptr()) - slab_base) if gen_lease is not None else 0
+        r_base_off = (int(parts.data_ptr()) - slab_base) if gen_lease is not None else 0
+        peer_stride_bytes = local * row_bytes
         main = torch.cuda.current_stream(device)
         side = _side_stream(device)
         try:
@@ -776,13 +858,26 @@ class SPRows:
                         write(owner, lo, hi, s_idx)
                 side.wait_stream(main)
                 with torch.cuda.stream(side):
-                    self.exchange_into(send[:, lo:hi], parts[:, lo:hi])
+                    if gen_lease is not None and mesh is not None:
+                        slice_bytes = (hi - lo) * row_bytes
+                        wait = mesh.exchange_async(
+                            s_base_off + lo * row_bytes,
+                            r_base_off + lo * row_bytes,
+                            slice_bytes,
+                            peer_stride_bytes,
+                            stream=side,
+                        )
+                        wait(side)
+                    else:
+                        self.exchange_into(send[:, lo:hi], parts[:, lo:hi])
                 write(self.rank, lo, hi, s_idx)
             if then is not None:
                 then()
         finally:
             # send and parts are freed only after this wait, on this stream.
             main.wait_stream(side)
+        if gen_lease is not None:
+            _set_pending_general_lease(gen_lease)
         return parts
 
     def can_project_exchange_banded(
@@ -856,49 +951,57 @@ class SPRows:
                 if real < local:
                     columns.zero_(dst[real:])
 
-        run_direct = getattr(run_band, "_sp_banded_direct", None)
-        if run_direct is not None:
-            if wait_sh_b is not None:
-                wait_sh_b()
-            last_owner = world - 1
-            last_start = last_owner * local
-            last_real = max(0, min(last_start + local, tokens) - last_start)
-            for b in range(bands):
-                send_buf = session.send_buf(b)
-                recv_self = session.recv_self_buf(b)
-                run_direct(
-                    b,
-                    send_buf,
-                    recv_self,
-                    self.rank,
-                    world,
-                    local,
-                    int(ab_remap),
-                )
-                if last_real < local:
-                    tail_dst = (
-                        recv_self
-                        if last_owner == self.rank
-                        else send_buf[last_owner]
-                    )
-                    columns.zero_(tail_dst[last_real:])
-                session.launch(b)
-        else:
-            for b in range(bands):
-                combine_band = run_band(b)
-                # shared_experts(Half B) overlaps dispatch + W1/W3 + W2(band 0) on the side
-                # stream; synchronize right before the first banded combine reads shared_out.
-                if b == 0 and wait_sh_b is not None:
+        on_banded_done = getattr(run_band, "_sp_on_banded_complete", None)
+        try:
+            run_direct = getattr(run_band, "_sp_banded_direct", None)
+            if run_direct is not None:
+                pre_wait = getattr(run_band, "_sp_banded_pre_wait", None)
+                if callable(pre_wait):
+                    pre_wait()
+                if wait_sh_b is not None:
                     wait_sh_b()
-                send_buf = session.send_buf(b)
-                for owner in range(world):
-                    if owner != self.rank:
-                        _combine_owner(combine_band, owner, send_buf[owner])
-                session.launch(b)
-                recv_self = session.recv_self_buf(b)
-                _combine_owner(combine_band, self.rank, recv_self)
-        if then is not None:
-            then()
+                last_owner = world - 1
+                last_start = last_owner * local
+                last_real = max(0, min(last_start + local, tokens) - last_start)
+                for b in range(bands):
+                    send_buf = session.send_buf(b)
+                    recv_self = session.recv_self_buf(b)
+                    run_direct(
+                        b,
+                        send_buf,
+                        recv_self,
+                        self.rank,
+                        world,
+                        local,
+                        int(ab_remap),
+                    )
+                    if last_real < local:
+                        tail_dst = (
+                            recv_self
+                            if last_owner == self.rank
+                            else send_buf[last_owner]
+                        )
+                        columns.zero_(tail_dst[last_real:])
+                    session.launch(b)
+            else:
+                for b in range(bands):
+                    combine_band = run_band(b)
+                    # shared_experts(Half B) overlaps dispatch + W1/W3 + W2(band 0) on the side
+                    # stream; synchronize right before the first banded combine reads shared_out.
+                    if b == 0 and wait_sh_b is not None:
+                        wait_sh_b()
+                    send_buf = session.send_buf(b)
+                    for owner in range(world):
+                        if owner != self.rank:
+                            _combine_owner(combine_band, owner, send_buf[owner])
+                    session.launch(b)
+                    recv_self = session.recv_self_buf(b)
+                    _combine_owner(combine_band, self.rank, recv_self)
+            if then is not None:
+                then()
+        finally:
+            if callable(on_banded_done):
+                on_banded_done(_resolve_stream_for_device(device))
         if self.unreduced and bands >= 2:
             # Leave the final band (bands - 1) in flight behind W2 compute so
             # mHC runs bands 0..bands-2 on chunk 0 before awaiting the final band.
@@ -1242,6 +1345,87 @@ def materialize(x):
 
 _PENDING_BANDED_TAIL: tuple[int, int, object] | None = None
 _PENDING_BANDED_LEASE: object | None = None
+_PENDING_GENERAL_LEASE: object | None = None
+_ACTIVE_SP_AG_LEASES: list[object] = []
+
+
+def _resolve_stream_for_device(device: object | None) -> object | None:
+    if (
+        device is not None
+        and getattr(device, "type", None) == "cuda"
+        and torch.cuda.is_available()
+    ):
+        return torch.cuda.current_stream(device)
+    return None
+
+
+def _register_sp_ag_lease(lease: object, device: object | None = None) -> None:
+    """Track zero-copy AllGather slab leases until consumer scope retirement.
+
+    Never auto-evicts or detaches live views mid-scope: overlapping ring wraps
+    are refused by ``DirectMesh.allgather_many_leased`` (falling back cleanly to
+    private storage) until ``retire_sp_ag_leases()`` publishes completion fences
+    at ``activate()`` exit.
+    """
+    _ = device
+    if lease is None:
+        return
+    _ACTIVE_SP_AG_LEASES[:] = [
+        item for item in _ACTIVE_SP_AG_LEASES if not getattr(item, "released", False)
+    ]
+    _ACTIVE_SP_AG_LEASES.append(lease)
+
+
+def retire_sp_ag_leases(device: object | None = None) -> None:
+    """Retire all tracked AllGather leases on ``device`` (or all devices) via events."""
+    remaining: list[object] = []
+    for item in list(_ACTIVE_SP_AG_LEASES):
+        if getattr(item, "released", False):
+            continue
+        item_dev = getattr(item, "device", None)
+        if device is not None and item_dev is not None and item_dev != device:
+            remaining.append(item)
+            continue
+        eff_dev = device if device is not None else item_dev
+        side_st = _SIDE_STREAMS.get(eff_dev) if eff_dev is not None else None
+        if side_st is not None:
+            rec_fn = getattr(item, "record_consumer", None)
+            if callable(rec_fn):
+                rec_fn(side_st)
+        rel_fn = getattr(item, "release", None)
+        if callable(rel_fn):
+            rel_fn(_resolve_stream_for_device(eff_dev))
+    _ACTIVE_SP_AG_LEASES[:] = remaining
+
+
+def _abort_pending_general_lease() -> None:
+    """Release an unclaimed general-exchange lease on exception unwind only."""
+    global _PENDING_GENERAL_LEASE
+    if _PENDING_GENERAL_LEASE is not None:
+        prev_lease = _PENDING_GENERAL_LEASE
+        _PENDING_GENERAL_LEASE = None
+        if not getattr(prev_lease, "released", False):
+            rel_fn = getattr(prev_lease, "release", None)
+            if callable(rel_fn):
+                rel_fn(
+                    _resolve_stream_for_device(getattr(prev_lease, "device", None))
+                )
+
+
+def _set_pending_general_lease(lease: object) -> None:
+    """Publish a newly completed general-exchange lease for ``unreduced_parts``.
+
+    Never calls ``detach_copy()`` on an unclaimed lease because an unclaimed
+    caller still holds a raw slab tensor view.
+    """
+    global _PENDING_GENERAL_LEASE
+    if _PENDING_GENERAL_LEASE is not None and _PENDING_GENERAL_LEASE is not lease:
+        prev = _PENDING_GENERAL_LEASE
+        if not getattr(prev, "released", False) and getattr(prev, "claimed", False):
+            detach_fn = getattr(prev, "detach_copy", None)
+            if callable(detach_fn):
+                detach_fn()
+    _PENDING_GENERAL_LEASE = lease
 
 
 def _retire_unclaimed_pending_banded() -> None:
@@ -1281,7 +1465,7 @@ def _set_pending_banded_tail(ptr: int, ready_bands: int, finish_tail) -> None:
 
 def unreduced_parts(x: torch.Tensor, addend: torch.Tensor | None = None):
     """A packed ``(N, L, ...)`` result of an unreduced step as ``RankOrderParts``."""
-    global _PENDING_BANDED_TAIL, _PENDING_BANDED_LEASE
+    global _PENDING_BANDED_TAIL, _PENDING_BANDED_LEASE, _PENDING_GENERAL_LEASE
     from spark_ds41.tilelang.collectives import RankOrderParts
 
     ready_bands = 0
@@ -1296,11 +1480,32 @@ def unreduced_parts(x: torch.Tensor, addend: torch.Tensor | None = None):
             and x.data_ptr() == cand_view.data_ptr()
         ):
             _PENDING_BANDED_LEASE = None
+            mark_b = getattr(cand, "mark_claimed", None)
+            if callable(mark_b):
+                mark_b()
             claimed_lease = cand
             ready_bands = int(getattr(cand, "ready_bands", 0))
             finish_tail = getattr(cand, "finish_tail", None)
         else:
             _retire_unclaimed_pending_banded()
+    if claimed_lease is None and _PENDING_GENERAL_LEASE is not None:
+        cand_g = _PENDING_GENERAL_LEASE
+        cand_g_view = getattr(cand_g, "packed_view", None)
+        if getattr(cand_g, "released", False):
+            _PENDING_GENERAL_LEASE = None
+        elif cand_g_view is not None and x.data_ptr() == cand_g_view.data_ptr():
+            _PENDING_GENERAL_LEASE = None
+            mark_g = getattr(cand_g, "mark_claimed", None)
+            if callable(mark_g):
+                mark_g()
+            claimed_lease = cand_g
+            ready_bands = int(getattr(cand_g, "ready_bands", 0))
+            finish_tail = getattr(cand_g, "finish_tail", None)
+        elif getattr(cand_g, "claimed", False):
+            _PENDING_GENERAL_LEASE = None
+            detach_fn = getattr(cand_g, "detach_copy", None)
+            if callable(detach_fn):
+                detach_fn()
     if claimed_lease is None and _PENDING_BANDED_TAIL is not None:
         ptr, rb, ft = _PENDING_BANDED_TAIL
         if x.data_ptr() == ptr:
@@ -1593,7 +1798,18 @@ def current() -> SPRows | None:
 def activate(rows: SPRows) -> Iterator[None]:
     """Expose ``rows`` across the opaque attention op and MoE runner boundaries."""
     token = _ROWS.set(rows)
+    exc_active = False
     try:
         yield
+    except BaseException:
+        exc_active = True
+        raise
     finally:
         _ROWS.reset(token)
+        if _ACTIVE_SP_AG_LEASES:
+            retire_sp_ag_leases()
+        if exc_active:
+            _abort_pending_general_lease()
+            _retire_unclaimed_pending_banded()
+        elif not rows.unreduced and _PENDING_GENERAL_LEASE is not None:
+            _abort_pending_general_lease()

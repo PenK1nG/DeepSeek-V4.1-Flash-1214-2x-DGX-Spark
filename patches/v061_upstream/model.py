@@ -569,15 +569,15 @@ class DeepseekV4DecoderLayer(nn.Module):
                 defer_sp_full_wob_half() as _dwob,
             ):
                 x = self.attn(positions, x, None)
+                if sp_rows.unreduced and x.ndim == 3:
+                    x = sp_prefill.unreduced_parts(x)
             deferred_wob = _dwob[0] if _dwob else None
-            if sp_rows.unreduced and x.ndim == 3:
-                x = sp_prefill.unreduced_parts(x)
         else:
             # SP: attention gathers every row and reduce-scatters its output.
             with sp_prefill.activate(sp_rows), kernels.mxfp8_inputs(x_q):
                 x = self.attn(positions, x, None)
-            if sp_rows.unreduced and x.ndim == 3:
-                x = sp_prefill.unreduced_parts(x)
+                if sp_rows.unreduced and x.ndim == 3:
+                    x = sp_prefill.unreduced_parts(x)
         del x_q
         if glp is not None:
             if isinstance(x, DirectRocePending):
@@ -630,6 +630,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             del x_q
         else:
             # SP: route local rows, gather MXFP8 + routes, and reduce-scatter.
+            from . import moe as moe_mod
+
             with (
                 sp_prefill.activate(sp_rows),
                 kernels.sp_moe_inputs(
@@ -642,16 +644,14 @@ class DeepseekV4DecoderLayer(nn.Module):
                     input_ids,
                     reduce_scatter_rows=sp_rows.padded_rows,
                 )
-            del rows
-            from . import moe as moe_mod
-
-            addend = moe_mod.take_local_sp_shared(
-                getattr(self.ffn, "shared_experts", None)
-            )
-            if sp_rows.unreduced and x.ndim in (3, 4):
-                x = sp_prefill.unreduced_parts(x, addend=addend)
-            elif addend is not None:
-                x = x + addend
+                del rows
+                addend = moe_mod.take_local_sp_shared(
+                    getattr(self.ffn, "shared_experts", None)
+                )
+                if sp_rows.unreduced and x.ndim in (3, 4):
+                    x = sp_prefill.unreduced_parts(x, addend=addend)
+                elif addend is not None:
+                    x = x + addend
         return x, residual, post_mix, res_mix, ffn_pre
 
 
@@ -1853,12 +1853,28 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else []
         )
         def _warm_model_runtime() -> None:
+            first_param = (
+                next(self.parameters(), None)
+                if torch.cuda.is_available()
+                else None
+            )
+            warm_dev = (
+                first_param.device
+                if first_param is not None and first_param.is_cuda
+                else (
+                    torch.device("cuda", torch.cuda.current_device())
+                    if torch.cuda.is_available()
+                    else None
+                )
+            )
+            if warm_dev is not None:
+                cfg_once = getattr(l2_prefetch, "configure_persisting_l2_once", None)
+                if callable(cfg_once):
+                    cfg_once(warm_dev)
             if l2_prefetch.ENABLED and not self._l2pf_ready:
                 self._build_l2_prefetch()
-            if self.prefill_sp_min_rows and torch.cuda.is_available():
-                first_param = next(self.parameters(), None)
-                if first_param is not None and first_param.is_cuda:
-                    sp_prefill._side_stream(first_param.device)
+            if self.prefill_sp_min_rows and warm_dev is not None:
+                sp_prefill._side_stream(warm_dev)
 
         prepare.declare(
             lambda: [

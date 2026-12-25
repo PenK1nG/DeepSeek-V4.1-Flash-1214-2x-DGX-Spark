@@ -18,7 +18,8 @@ Architecture:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 import gc
@@ -28,6 +29,7 @@ import logging
 import os
 from pathlib import Path
 import struct
+import sys
 import time
 from typing import Any
 
@@ -87,6 +89,344 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
+# v0.7.0 Feature Gates (ALL default OFF -> 100% v0.6.2 Arm G parity until promoted)
+# ---------------------------------------------------------------------------
+P8_MODE_SKIP_REDUCER = 2
+P8_MODE_SKIP_INPUT_PREP = 4
+P8_MODE_FC1_ONLY = 8
+P8_MODE_FC2_STRIP = 16
+P8_MODE_RP2_HIST = 32
+
+V070_FC2_STRIP_SMALL_MAX_M = 2560
+V070_FC2_STRIP_MAX_M = 8320
+V070_VALID_RESERVE_SMS = (0, 2, 4)
+
+
+def _v070_flag(name: str) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _v070_prefill_pool_enabled() -> bool:
+    return _v070_flag("SPARK_V070_PREFILL_POOL")
+
+
+def _v070_prefill_pool_max_tokens() -> int:
+    raw = os.environ.get("SPARK_V070_PREFILL_POOL_TOKENS", "").strip()
+    if not raw:
+        return V070_FC2_STRIP_MAX_M
+    val = int(raw)
+    return max(512, val)
+
+
+def _v070_mtp_frm_enabled() -> bool:
+    return _v070_flag("SPARK_V070_MTP_FRM")
+
+
+def _v070_rp2_hist_enabled() -> bool:
+    return _v070_flag("SPARK_V070_RP2_HIST")
+
+
+def _v070_fc2_strip_enabled() -> bool:
+    return _v070_flag("SPARK_V070_FC2_STRIP")
+
+
+def _resolve_v070_reserve_sms() -> int:
+    raw = os.environ.get("SPARK_V070_RESERVE_SMS")
+    if raw is None or not raw.strip():
+        return 0
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"SPARK_V070_RESERVE_SMS must be one of {V070_VALID_RESERVE_SMS}, got {raw!r}"
+        ) from exc
+    if val not in V070_VALID_RESERVE_SMS:
+        raise ValueError(
+            f"SPARK_V070_RESERVE_SMS must be one of {V070_VALID_RESERVE_SMS}, got {val}"
+        )
+    return val
+
+
+def compute_fc2_strip_geometry(
+    m: int,
+    *,
+    topk: int = 6,
+    hidden: int = 5120,
+    fp16_routes: bool = True,
+    wire_bands: int = 10,
+    pool_max_m: int = V070_FC2_STRIP_MAX_M,
+) -> tuple[int, int, int, int, int]:
+    """Compute ``(tiles_per_strip, strip_cols, num_strips, bands_per_strip, strip_nbytes)``.
+
+    Preserves 10x512-col DirectMesh wire bands (<=104 MiB slab cap at M=8320)
+    while running 10x512-col FC2 strips for ``m <= 2560`` and 5x1024-col double-band
+    FC2 strips for ``m > 2560`` (halving FC2 weight-scale reload passes and sizing
+    ``strip_nbytes`` for ``max(m, 8320)`` -> ``97.50 MiB`` at ``M=8320, topk=6``).
+    """
+    if hidden <= 0 or wire_bands < 2 or (hidden % wire_bands) != 0:
+        raise ValueError(
+            f"Invalid FC2 strip hidden={hidden} / wire_bands={wire_bands}"
+        )
+    band_cols = hidden // wire_bands
+    if band_cols % 128 != 0:
+        raise ValueError(
+            f"FC2 strip wire band width {band_cols} must be a multiple of 128"
+        )
+    if (
+        int(m) > V070_FC2_STRIP_SMALL_MAX_M
+        and (wire_bands % 2) == 0
+        and ((band_cols * 2) % 128) == 0
+    ):
+        bands_per_strip = 2
+    else:
+        bands_per_strip = 1
+    strip_cols = band_cols * bands_per_strip
+    tiles_per_strip = strip_cols // 128
+    num_strips = wire_bands // bands_per_strip
+    elem_bytes = 2 if fp16_routes else 4
+    alloc_m = max(int(m), int(pool_max_m))
+    # Allocate at max(strip_cols, 2 * band_cols) when wire_bands % 2 == 0 so
+    # M<=2560 and M>2560 chunks share one monotonic 97.50 MiB pre-allocated buffer.
+    max_strip_cols = band_cols * (2 if (wire_bands % 2) == 0 else 1)
+    strip_nbytes = alloc_m * int(topk) * max_strip_cols * elem_bytes
+    return tiles_per_strip, strip_cols, num_strips, bands_per_strip, strip_nbytes
+
+
+def _is_cuda_stream_capturing() -> bool:
+    if torch is None or getattr(torch, "cuda", None) is None:
+        return False
+    try:
+        if torch.cuda.is_available():
+            fn = getattr(torch.cuda, "is_current_stream_capturing", None)
+            if callable(fn):
+                return bool(fn())
+    except Exception:
+        return False
+    return False
+
+
+def _current_cuda_stream_or_none(device: Any) -> Any | None:
+    if torch is None or getattr(torch, "cuda", None) is None:
+        return None
+    dev_type = getattr(device, "type", str(device).split(":")[0])
+    if dev_type != "cuda":
+        return None
+    try:
+        if torch.cuda.is_available():
+            fn = getattr(torch.cuda, "current_stream", None)
+            if callable(fn):
+                return fn(device)
+    except Exception:
+        return None
+    return None
+
+
+class _PrefillBufferLease:
+    """Event-fenced persistent eager-prefill buffer slot isolated from CUDA graphs.
+
+    Enforces explicit acquire -> consume -> release ownership (P0-3):
+    - ``acquire`` fences against the *previous* consumer's final completion event
+      (and any registered side-stream fences), marks ``in_use = True`` without
+      recording a premature pre-compute event, and refuses pooled reacquisition
+      by any other scope while ``in_use`` remains ``True``.
+    - ``release`` records ``ready_event`` AFTER final GPU work (including
+      deferred combines and side-stream joins) has been enqueued, then clears
+      ``in_use = False``.
+    """
+
+    __slots__ = (
+        "tensor",
+        "in_use",
+        "active_scope_id",
+        "active_stream",
+        "owner_stream",
+        "ready_event",
+        "side_fences",
+    )
+
+    def __init__(self) -> None:
+        self.tensor: Any = None
+        self.in_use: bool = False
+        self.active_scope_id: int = 0
+        self.active_stream: Any | None = None
+        self.owner_stream: Any | None = None
+        self.ready_event: Any | None = None
+        self.side_fences: list[tuple[Any | None, Any | None]] = []
+
+    @staticmethod
+    def _wait_fence_on_stream(
+        cur_stream: Any | None,
+        other_stream: Any | None,
+        other_event: Any | None,
+    ) -> None:
+        if cur_stream is None:
+            return
+        if other_event is not None:
+            query_fn = getattr(other_event, "query", None)
+            if callable(query_fn):
+                try:
+                    if bool(query_fn()):
+                        return
+                except Exception:
+                    pass
+            if other_stream is not cur_stream and hasattr(cur_stream, "wait_event"):
+                cur_stream.wait_event(other_event)
+                return
+        if (
+            other_stream is not None
+            and other_stream is not cur_stream
+            and hasattr(cur_stream, "wait_stream")
+        ):
+            cur_stream.wait_stream(other_stream)
+
+    def fence_for_stream(self, cur_stream: Any | None) -> None:
+        if self.owner_stream is not None or self.ready_event is not None:
+            self._wait_fence_on_stream(cur_stream, self.owner_stream, self.ready_event)
+        if self.side_fences:
+            for s_stream, s_event in self.side_fences:
+                self._wait_fence_on_stream(cur_stream, s_stream, s_event)
+            self.side_fences.clear()
+
+    def record_owner(self, stream: Any | None) -> None:
+        self.owner_stream = stream
+        if (
+            stream is not None
+            and torch is not None
+            and getattr(torch, "cuda", None) is not None
+            and callable(getattr(torch.cuda, "Event", None))
+            and hasattr(stream, "cuda_stream")
+        ):
+            try:
+                if self.ready_event is None:
+                    self.ready_event = torch.cuda.Event(enable_timing=False)
+                self.ready_event.record(stream)
+            except Exception:
+                self.ready_event = None
+
+    def add_side_fence(self, side_stream: Any | None, event: Any | None = None) -> None:
+        if side_stream is None and event is None:
+            return
+        ev = event
+        if (
+            ev is None
+            and side_stream is not None
+            and torch is not None
+            and getattr(torch, "cuda", None) is not None
+            and callable(getattr(torch.cuda, "Event", None))
+            and hasattr(side_stream, "cuda_stream")
+        ):
+            try:
+                ev = torch.cuda.Event(enable_timing=False)
+                ev.record(side_stream)
+            except Exception:
+                ev = None
+        self.side_fences.append((side_stream, ev))
+
+    def acquire(
+        self,
+        cur_stream: Any | None,
+        scope_id: int,
+        needed_ok: Callable[[Any], bool],
+        alloc_fn: Callable[[], Any],
+    ) -> tuple[Any, bool]:
+        if self.in_use:
+            if scope_id == 0 or self.active_scope_id != scope_id:
+                # Prevent reacquisition before final-use publication: return an
+                # isolated private buffer without disturbing the in-flight lease.
+                return alloc_fn(), False
+            if (
+                self.active_stream is not None
+                and cur_stream is not None
+                and cur_stream is not self.active_stream
+            ):
+                self._wait_fence_on_stream(cur_stream, self.active_stream, None)
+            if cur_stream is not None:
+                self.active_stream = cur_stream
+        else:
+            self.fence_for_stream(cur_stream)
+            self.in_use = True
+            self.active_scope_id = int(scope_id)
+            self.active_stream = cur_stream
+
+        cur = self.tensor
+        if cur is None or not needed_ok(cur):
+            if cur is not None and hasattr(cur, "record_stream"):
+                for st in (self.owner_stream, self.active_stream, cur_stream):
+                    if st is not None:
+                        try:
+                            cur.record_stream(st)
+                        except Exception:
+                            pass
+            cur = alloc_fn()
+            self.tensor = cur
+        return cur, True
+
+    def release(
+        self,
+        stream: Any | None = None,
+        *,
+        side_stream: Any | None = None,
+    ) -> None:
+        if side_stream is not None:
+            self.add_side_fence(side_stream)
+        eff_st = stream if stream is not None else self.active_stream
+        if eff_st is not None or self.owner_stream is None:
+            self.record_owner(eff_st)
+        self.in_use = False
+        self.active_scope_id = 0
+        self.active_stream = None
+
+
+class _PrefillLeaseScope:
+    """Explicit ownership handle for all prefill pool buffers acquired in one step."""
+
+    __slots__ = ("pool", "device", "scope_id", "leases", "released", "_detached")
+
+    def __init__(self, pool: "_SharedP8WorkspacePool", device: Any, scope_id: int) -> None:
+        self.pool = pool
+        self.device = device
+        self.scope_id = int(scope_id)
+        self.leases: list[_PrefillBufferLease] = []
+        self.released: bool = False
+        self._detached: bool = False
+
+    def register_lease(self, lease: _PrefillBufferLease) -> None:
+        if lease not in self.leases:
+            self.leases.append(lease)
+
+    def add_side_fence(self, side_stream: Any | None, event: Any | None = None) -> None:
+        for lease in self.leases:
+            lease.add_side_fence(side_stream, event=event)
+
+    def detach_active_context(self) -> None:
+        if not self._detached:
+            self._detached = True
+            self.pool._pop_prefill_scope(self.device, self)
+
+    def release(
+        self,
+        stream: Any | None = None,
+        *,
+        side_stream: Any | None = None,
+    ) -> None:
+        self.detach_active_context()
+        if self.released:
+            return
+        self.released = True
+        eff_st = (
+            stream
+            if stream is not None
+            else _current_cuda_stream_or_none(self.device)
+        )
+        for lease in self.leases:
+            if not lease.in_use or lease.active_scope_id in (0, self.scope_id):
+                lease.release(eff_st, side_stream=side_stream)
+
+
+# ---------------------------------------------------------------------------
 # Process-wide shared scratch arena & staging buffers (zero-alloc CUDA graphs)
 # ---------------------------------------------------------------------------
 class _SharedP8WorkspacePool:
@@ -100,8 +440,9 @@ class _SharedP8WorkspacePool:
     capacities (``m <= max_tokens``), it is NEVER freed or dropped — if a buffer
     ever grows, the previous tensor is retained in ``self._retired`` so no captured
     CUDA Graph can suffer a use-after-free. For eager prefill exceeding
-    ``prepared_max_tokens``, callers pass ``ephemeral=True`` to receive a transient
-    allocation without disturbing captured graph buffer addresses.
+    ``prepared_max_tokens``, callers pass ``ephemeral=True`` to receive either an
+    event-fenced persistent prefill lease (when ``SPARK_V070_PREFILL_POOL=1``) or a
+    transient allocation, strictly separate from captured graph buffer addresses.
     """
 
     def __init__(self) -> None:
@@ -111,12 +452,104 @@ class _SharedP8WorkspacePool:
         self._i32_ids: dict[str, Any] = {}
         self._f32_weights: dict[str, Any] = {}
         self._retired: list[Any] = []
+        self._prefill_leases: dict[str, _PrefillBufferLease] = {}
+        self._prefill_warmed_devices: set[str] = set()
+        self._next_prefill_scope_id: int = 1
+        self._active_prefill_scopes: dict[str, list[_PrefillLeaseScope]] = {}
+
+    def _use_prefill_pool(self) -> bool:
+        return _v070_prefill_pool_enabled() and not _is_cuda_stream_capturing()
+
+    def begin_prefill_scope(self, device: Any) -> _PrefillLeaseScope:
+        scope_id = self._next_prefill_scope_id
+        self._next_prefill_scope_id += 1
+        scope = _PrefillLeaseScope(self, device, scope_id)
+        dev_str = str(device)
+        self._active_prefill_scopes.setdefault(dev_str, []).append(scope)
+        return scope
+
+    def _pop_prefill_scope(self, device: Any, scope: _PrefillLeaseScope) -> None:
+        dev_str = str(device)
+        stack = self._active_prefill_scopes.get(dev_str)
+        if stack:
+            self._active_prefill_scopes[dev_str] = [s for s in stack if s is not scope]
+            if not self._active_prefill_scopes[dev_str]:
+                self._active_prefill_scopes.pop(dev_str, None)
+
+    @contextmanager
+    def prefill_scope(self, device: Any) -> Iterator[_PrefillLeaseScope]:
+        scope = self.begin_prefill_scope(device)
+        try:
+            yield scope
+        finally:
+            scope.release(_current_cuda_stream_or_none(device))
+
+    def _acquire_prefill_buffer(
+        self,
+        slot_key: str,
+        device: Any,
+        needed_ok: Callable[[Any], bool],
+        alloc_fn: Callable[[], Any],
+    ) -> Any:
+        lease = self._prefill_leases.get(slot_key)
+        if lease is None:
+            lease = _PrefillBufferLease()
+            self._prefill_leases[slot_key] = lease
+        cur_stream = _current_cuda_stream_or_none(device)
+        stack = self._active_prefill_scopes.get(str(device))
+        cur_scope = stack[-1] if stack else None
+        scope_id = cur_scope.scope_id if cur_scope is not None else 0
+        buf, leased = lease.acquire(cur_stream, scope_id, needed_ok, alloc_fn)
+        if leased and cur_scope is not None:
+            cur_scope.register_lease(lease)
+        return buf
+
+    @staticmethod
+    def _key_matches_device(key: str, dev_str: str) -> bool:
+        return (
+            key == dev_str
+            or key.startswith(f"{dev_str}:")
+            or f":{dev_str}:" in key
+            or key.endswith(f":{dev_str}")
+        )
+
+    def record_prefill_side_stream_fence(
+        self, device: Any, side_stream: Any, event: Any | None = None
+    ) -> None:
+        """Register an active side-stream / segment-pause fence on all prefill leases for ``device``."""
+        dev_str = str(device)
+        for key, lease in self._prefill_leases.items():
+            if self._key_matches_device(key, dev_str):
+                lease.add_side_fence(side_stream, event=event)
+
+    def mark_prefill_stream_done(
+        self,
+        device: Any,
+        stream: Any | None = None,
+        *,
+        side_stream: Any | None = None,
+    ) -> None:
+        """Publish final-use completion event and release active prefill leases on ``device``."""
+        st = stream if stream is not None else _current_cuda_stream_or_none(device)
+        dev_str = str(device)
+        for key, lease in self._prefill_leases.items():
+            if self._key_matches_device(key, dev_str) and lease.tensor is not None:
+                lease.release(st, side_stream=side_stream)
 
     def ensure_arena(
         self, device: Any, min_nbytes: int, *, ephemeral: bool = False
     ) -> Any:
         aligned_bytes = ((int(min_nbytes) + 255) // 256) * 256
         if ephemeral:
+            if self._use_prefill_pool():
+                return self._acquire_prefill_buffer(
+                    f"arena:{device}",
+                    device,
+                    lambda t: int(t.numel()) >= aligned_bytes,
+                    lambda: torch.empty(
+                        (aligned_bytes,), dtype=torch.uint8, device=device
+                    ),
+                )
             return torch.empty((aligned_bytes,), dtype=torch.uint8, device=device)
         key = str(device)
         cur = self._arenas.get(key)
@@ -127,10 +560,34 @@ class _SharedP8WorkspacePool:
             self._arenas[key] = cur
         return cur
 
+    def ensure_fc2_strip(
+        self, device: Any, min_nbytes: int, *, ephemeral: bool = True
+    ) -> Any:
+        """Acquire 256B-aligned strip route buffer for ``SPARK_V070_FC2_STRIP=1``."""
+        aligned_bytes = ((int(min_nbytes) + 255) // 256) * 256
+        if ephemeral and self._use_prefill_pool():
+            return self._acquire_prefill_buffer(
+                f"fc2_strip:{device}",
+                device,
+                lambda t: int(t.numel()) >= aligned_bytes,
+                lambda: torch.empty((aligned_bytes,), dtype=torch.uint8, device=device),
+            )
+        return torch.empty((aligned_bytes,), dtype=torch.uint8, device=device)
+
     def ensure_bf16_out(
         self, device: Any, max_tokens: int, hidden: int, *, ephemeral: bool = False
     ) -> Any:
         if ephemeral:
+            if self._use_prefill_pool():
+                cap = max(int(max_tokens), _v070_prefill_pool_max_tokens())
+                return self._acquire_prefill_buffer(
+                    f"bf16_out:{device}:{hidden}",
+                    device,
+                    lambda t: int(t.shape[0]) >= int(max_tokens),
+                    lambda: torch.empty(
+                        (cap, hidden), dtype=torch.bfloat16, device=device
+                    ),
+                )
             return torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
         key = f"{device}:{hidden}"
         cur = self._bf16_out.get(key)
@@ -145,6 +602,16 @@ class _SharedP8WorkspacePool:
         self, device: Any, max_tokens: int, hidden: int, *, ephemeral: bool = False
     ) -> Any:
         if ephemeral:
+            if self._use_prefill_pool():
+                cap = max(int(max_tokens), _v070_prefill_pool_max_tokens())
+                return self._acquire_prefill_buffer(
+                    f"bf16_in:{device}:{hidden}",
+                    device,
+                    lambda t: int(t.shape[0]) >= int(max_tokens),
+                    lambda: torch.empty(
+                        (cap, hidden), dtype=torch.bfloat16, device=device
+                    ),
+                )
             return torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
         key = f"{device}:{hidden}"
         cur = self._bf16_in.get(key)
@@ -159,6 +626,16 @@ class _SharedP8WorkspacePool:
         self, device: Any, max_tokens: int, topk: int, *, ephemeral: bool = False
     ) -> Any:
         if ephemeral:
+            if self._use_prefill_pool():
+                cap = max(int(max_tokens), _v070_prefill_pool_max_tokens())
+                return self._acquire_prefill_buffer(
+                    f"i32_ids:{device}:{topk}",
+                    device,
+                    lambda t: int(t.shape[0]) >= int(max_tokens),
+                    lambda: torch.empty(
+                        (cap, topk), dtype=torch.int32, device=device
+                    ),
+                )
             return torch.empty((max_tokens, topk), dtype=torch.int32, device=device)
         key = f"{device}:{topk}"
         cur = self._i32_ids.get(key)
@@ -173,6 +650,16 @@ class _SharedP8WorkspacePool:
         self, device: Any, max_tokens: int, topk: int, *, ephemeral: bool = False
     ) -> Any:
         if ephemeral:
+            if self._use_prefill_pool():
+                cap = max(int(max_tokens), _v070_prefill_pool_max_tokens())
+                return self._acquire_prefill_buffer(
+                    f"f32_weights:{device}:{topk}",
+                    device,
+                    lambda t: int(t.shape[0]) >= int(max_tokens),
+                    lambda: torch.empty(
+                        (cap, topk), dtype=torch.float32, device=device
+                    ),
+                )
             return torch.empty((max_tokens, topk), dtype=torch.float32, device=device)
         key = f"{device}:{topk}"
         cur = self._f32_weights.get(key)
@@ -190,6 +677,9 @@ class _SharedP8WorkspacePool:
         self._i32_ids.clear()
         self._f32_weights.clear()
         self._retired.clear()
+        self._prefill_leases.clear()
+        self._prefill_warmed_devices.clear()
+        self._active_prefill_scopes.clear()
 
 
 _GLOBAL_WORKSPACE_POOL = _SharedP8WorkspacePool()
@@ -200,17 +690,8 @@ def get_shared_p8_workspace_pool() -> _SharedP8WorkspacePool:
 
 
 def _import_b12x_p8():
-    """Import b12x P8 runtime primitives cleanly (supporting both b12x and flashinfer paths)."""
+    """Import b12x P8 runtime primitives cleanly (preferring canonical flashinfer.experimental.b12x)."""
     try:
-        from b12x.moe.fused_moe.trellismx_p8_runtime import (
-            P8NativeTPMoE,
-            P8RuntimeOptions,
-            P8TensorSource,
-            compile_p8_programs,
-            in_tree_p8_backend,
-        )
-        from b12x.moe._shared.p8.launch import P8LaunchConfig
-    except ImportError:
         from flashinfer.experimental.b12x.moe.fused_moe.trellismx_p8_runtime import (
             P8NativeTPMoE,
             P8RuntimeOptions,
@@ -219,6 +700,15 @@ def _import_b12x_p8():
             in_tree_p8_backend,
         )
         from flashinfer.experimental.b12x.moe._shared.p8.launch import P8LaunchConfig
+    except ImportError:
+        from b12x.moe.fused_moe.trellismx_p8_runtime import (
+            P8NativeTPMoE,
+            P8RuntimeOptions,
+            P8TensorSource,
+            compile_p8_programs,
+            in_tree_p8_backend,
+        )
+        from b12x.moe._shared.p8.launch import P8LaunchConfig
     return (
         P8NativeTPMoE,
         P8RuntimeOptions,
@@ -377,6 +867,8 @@ class _NegotiatedTPCollectivePlan:
     max_banded_arena_bytes: int
     candidate_bands: tuple[int, ...]
     direct_roce_slot_bytes: int = 0
+    fc2_strip_enabled: bool = False
+    fc2_strip_min_m: int = 0
 
 
 def _canonical_bands_from_mask(
@@ -648,11 +1140,70 @@ def _safetensors_dtype_to_torch(dtype_name: str) -> Any:
     return mapping[dtype_name]
 
 
+def _resolve_mtp_carveout_module() -> Any | None:
+    """Lazily resolve ``mtp_carveout`` when ``SPARK_V070_MTP_FRM=1``."""
+    if not _v070_mtp_frm_enabled():
+        return None
+    try:
+        from . import mtp_carveout as _mtp_mod
+
+        return _mtp_mod
+    except ImportError:
+        return None
+
+
+def _validate_mtp_carveout_result_or_raise(
+    alloc_res: Any,
+    *,
+    layer_idx: int,
+    tensor_name: str,
+    nbytes: int,
+) -> tuple[Any | None, dict[str, Any]]:
+    """Enforce P0-4 fail-closed UMA floor refusal when ``DISPLAY_FRM`` carveout rejects."""
+    if not (isinstance(alloc_res, tuple) and len(alloc_res) == 2):
+        raise RuntimeError(
+            f"Invalid maybe_allocate_mtp_w2 return for layer={layer_idx} "
+            f"{tensor_name}: {alloc_res!r}"
+        )
+    c_buf, c_meta = alloc_res
+    meta_dict = dict(c_meta or {})
+    if c_buf is not None:
+        return c_buf, meta_dict
+    status = str(meta_dict.get("status", ""))
+    if status in ("disabled", "ineligible_layer", "ineligible_tensor"):
+        return None, meta_dict
+    if meta_dict.get("fallback_permitted") is not True:
+        raise RuntimeError(
+            f"Refusing unsafe UMA fallback for MTP layer={layer_idx} "
+            f"{tensor_name} ({nbytes} B): fallback_permitted="
+            f"{meta_dict.get('fallback_permitted')!r} meta={meta_dict}"
+        )
+    mem_avail = meta_dict.get("mem_available_mib")
+    try:
+        floor_mib = float(
+            os.environ.get("SPARK_UMA_ADMISSION_FLOOR_MIB", "1536").strip() or "1536"
+        )
+    except ValueError:
+        floor_mib = 1536.0
+    if mem_avail is not None:
+        projected_mib = float(mem_avail) - (float(nbytes) / (1024.0 * 1024.0))
+        if projected_mib < floor_mib:
+            raise RuntimeError(
+                f"Refusing unsafe UMA fallback for MTP layer={layer_idx} "
+                f"{tensor_name}: MemAvailable={mem_avail} MiB - "
+                f"{nbytes / (1024.0 * 1024.0):.2f} MiB = {projected_mib:.2f} MiB "
+                f"< floor {floor_mib:.1f} MiB"
+            )
+    return None, meta_dict
+
+
 def _load_sidecar_direct_p8_source(
     sidecar_path: Path | str,
     device: Any,
     p8_tensor_source_cls: Any,
     chunk_bytes: int = 32 * 1024 * 1024,
+    *,
+    layer_idx: int | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Stream a safetensors sidecar into GPU/CPU tensors with ZERO mmap retention.
 
@@ -669,11 +1220,20 @@ def _load_sidecar_direct_p8_source(
     ``posix_fadvise(POSIX_FADV_DONTNEED)``.
     """
     tensors: dict[str, Any] = {}
+    carveout_records: list[tuple[str, Any, dict[str, Any]]] = []
+    mtp_mod = (
+        _resolve_mtp_carveout_module()
+        if (layer_idx is not None and int(layer_idx) >= DS41_NUM_BACKBONE_LAYERS)
+        else None
+    )
     with open(str(sidecar_path), "rb", buffering=0) as fh:
         hdr_len = struct.unpack("<Q", fh.read(8))[0]
         hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
         data_start = 8 + hdr_len
         metadata = dict(hdr.get("__metadata__") or {})
+        has_per_rate_w2_banks = any(
+            isinstance(k, str) and k.startswith("w2_trellis_") for k in hdr
+        )
 
         # Sort tensor reads by file offset for optimal sequential NVMe throughput
         entries = [
@@ -705,8 +1265,36 @@ def _load_sidecar_direct_p8_source(
                 shape = tuple(int(d) for d in info["shape"])
                 fh.seek(data_start + s0)
 
-                if "trellis" in name:
-                    dst = torch.empty((nbytes,), dtype=torch.uint8, device=device)
+                is_per_rate_mtp_w2_bank = bool(
+                    mtp_mod is not None
+                    and has_per_rate_w2_banks
+                    and name.startswith("w2_trellis_")
+                )
+                if "trellis" in name and not is_per_rate_mtp_w2_bank:
+                    dst = None
+                    if (
+                        mtp_mod is not None
+                        and "w2" in name
+                        and not has_per_rate_w2_banks
+                    ):
+                        alloc_fn = getattr(mtp_mod, "maybe_allocate_mtp_w2", None)
+                        if callable(alloc_fn):
+                            alloc_res = alloc_fn(
+                                int(layer_idx), str(name), int(nbytes), device
+                            )
+                            c_buf, c_meta = _validate_mtp_carveout_result_or_raise(
+                                alloc_res,
+                                layer_idx=int(layer_idx),
+                                tensor_name=str(name),
+                                nbytes=int(nbytes),
+                            )
+                            if c_buf is not None:
+                                dst = c_buf.view(torch.uint8).reshape(-1)[:nbytes]
+                                carveout_records.append(
+                                    (str(name), c_buf, c_meta)
+                                )
+                    if dst is None:
+                        dst = torch.empty((nbytes,), dtype=torch.uint8, device=device)
                     host_hasher = hashlib.sha256() if verify_load else None
                     stream = (
                         torch.cuda.current_stream(device)
@@ -782,7 +1370,33 @@ def _load_sidecar_direct_p8_source(
             except OSError:
                 pass
 
-    return p8_tensor_source_cls(tensors, metadata), tensors
+    per_rate_carveout: tuple[Any, dict[str, Any]] | None = None
+    if mtp_mod is not None and has_per_rate_w2_banks and not carveout_records:
+        w2_bank_bytes = sum(
+            int(t.numel()) * int(t.element_size())
+            for k, t in tensors.items()
+            if k.startswith("w2_trellis_")
+        )
+        alloc_fn = getattr(mtp_mod, "maybe_allocate_mtp_w2", None)
+        if w2_bank_bytes > 0 and callable(alloc_fn):
+            alloc_res = alloc_fn(
+                int(layer_idx), "w2_trellis", int(w2_bank_bytes), device
+            )
+            c_buf, c_meta = _validate_mtp_carveout_result_or_raise(
+                alloc_res,
+                layer_idx=int(layer_idx),
+                tensor_name="w2_trellis",
+                nbytes=int(w2_bank_bytes),
+            )
+            if c_buf is not None:
+                per_rate_carveout = (c_buf, c_meta)
+
+    src_obj = p8_tensor_source_cls(tensors, metadata)
+    if carveout_records:
+        src_obj._v070_mtp_carveout_records = carveout_records  # type: ignore[attr-defined]
+    if per_rate_carveout is not None:
+        src_obj._v070_mtp_per_rate_carveout = per_rate_carveout  # type: ignore[attr-defined]
+    return src_obj, tensors
 
 
 def _sidecar_has_csf_scales(sidecar: Path | Any) -> bool:
@@ -949,8 +1563,14 @@ def build_p8_runtime_from_sidecar(
     p8_input: Any = sidecar
     if isinstance(sidecar, (str, Path)):
         p8_input, owned_tensors = _load_sidecar_direct_p8_source(
-            sidecar, device, _P8TensorSource
+            sidecar, device, _P8TensorSource, layer_idx=layer_idx
         )
+    carveout_records: list[tuple[str, Any, dict[str, Any]]] = list(
+        getattr(p8_input, "_v070_mtp_carveout_records", ()) or ()
+    )
+    per_rate_carveout: tuple[Any, dict[str, Any]] | None = getattr(
+        p8_input, "_v070_mtp_per_rate_carveout", None
+    )
     # Match b12x p8_coupled_scales metadata["layer"] validation cleanly for both
     # dspark.py's 40/41/42 convention (primary) and legacy 0/1/2 MTP metadata.
     effective_layer = int(layer_idx)
@@ -962,6 +1582,38 @@ def build_p8_runtime_from_sidecar(
                     effective_layer = int(meta_layer)
             except (TypeError, ValueError):
                 pass
+    p8_nk_mod = sys.modules.get(getattr(P8NativeTPMoE, "__module__", ""))
+    orig_pack_cpu = (
+        getattr(p8_nk_mod, "pack_per_expert_streams_cpu", None)
+        if (per_rate_carveout is not None and p8_nk_mod is not None)
+        else None
+    )
+    if callable(orig_pack_cpu) and per_rate_carveout is not None:
+        pr_buf, pr_meta = per_rate_carveout
+
+        def _pack_per_expert_direct_into_carveout(*p_args: Any, **p_kwargs: Any):
+            w13_cpu, w2_cpu, rates_cpu, w13_base_cpu, w2_base_cpu = orig_pack_cpu(
+                *p_args, **p_kwargs
+            )
+            w2_nbytes = int(w2_cpu.numel()) * int(w2_cpu.element_size())
+            dst_i32 = (
+                pr_buf.view(torch.uint8)
+                .reshape(-1)[:w2_nbytes]
+                .view(w2_cpu.dtype)
+                .reshape(-1)
+            )
+            dst_i32.copy_(w2_cpu.reshape(-1), non_blocking=False)
+            del w2_cpu
+            # dst_i32 is already contiguous on target device, so P8NativeTPMoE's
+            # `w2_cpu.to(device=self.device).reshape(-1).contiguous()` is a 0-byte
+            # no-op that binds runtime.w2_stream & runtime.w2_dummy directly in DISPLAY_FRM!
+            return w13_cpu, dst_i32, rates_cpu, w13_base_cpu, w2_base_cpu
+
+        setattr(
+            p8_nk_mod,
+            "pack_per_expert_streams_cpu",
+            _pack_per_expert_direct_into_carveout,
+        )
     try:
         runtime = P8NativeTPMoE(
             p8_input,
@@ -978,10 +1630,27 @@ def build_p8_runtime_from_sidecar(
             options=options,
         )
     finally:
+        if callable(orig_pack_cpu) and p8_nk_mod is not None:
+            setattr(p8_nk_mod, "pack_per_expert_streams_cpu", orig_pack_cpu)
         if owned_tensors is not None:
             owned_tensors.clear()
             if hasattr(p8_input, "_tensors") and isinstance(p8_input._tensors, dict):
                 p8_input._tensors.clear()
+
+    if per_rate_carveout is not None:
+        pr_buf, pr_meta = per_rate_carveout
+        carveout_records.append(("w2_trellis", pr_buf, dict(pr_meta or {})))
+
+    if carveout_records:
+        _, expected_cbuf, _ = carveout_records[0]
+        live_w2 = getattr(runtime, "w2_stream", None)
+        if live_w2 is None or int(live_w2.data_ptr()) != int(expected_cbuf.data_ptr()):
+            raise RuntimeError(
+                f"MTP DISPLAY_FRM carveout pointer mismatch on layer {layer_idx}: "
+                f"runtime.w2_stream={None if live_w2 is None else hex(int(live_w2.data_ptr()))} "
+                f"!= carveout={hex(int(expected_cbuf.data_ptr()))}"
+            )
+        runtime._v070_mtp_carveout_records = carveout_records  # type: ignore[attr-defined]
 
     _release_cpu_scale_component_buffers(runtime)
 
@@ -1283,6 +1952,117 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 except Exception:
                     pass
 
+        # Register MTP FRM carveout nn.Parameter ownership AFTER meta replacement so
+        # vllm model_runner.confirm_streamed_weights() sees live parameter ownership,
+        # failing closed if registration fails or live runtime/Parameter pointers diverge.
+        carveout_recs = getattr(runtime, "_v070_mtp_carveout_records", None)
+        if carveout_recs:
+            mtp_mod = _resolve_mtp_carveout_module()
+            reg_fn = (
+                getattr(mtp_mod, "register_mtp_w2_ownership", None)
+                if mtp_mod is not None
+                else None
+            )
+            if not callable(reg_fn):
+                raise RuntimeError(
+                    f"MTP DISPLAY_FRM carveout active on L{self.layer_idx} "
+                    "without register_mtp_w2_ownership"
+                )
+            live_w2 = getattr(runtime, "w2_stream", None)
+            for _tname, c_tensor, c_meta in carveout_recs:
+                target_tensor = live_w2 if live_w2 is not None else c_tensor
+                if int(target_tensor.data_ptr()) != int(c_tensor.data_ptr()):
+                    raise RuntimeError(
+                        f"MTP DISPLAY_FRM runtime.w2_stream pointer mismatch on "
+                        f"L{self.layer_idx}: {hex(int(target_tensor.data_ptr()))} "
+                        f"!= {hex(int(c_tensor.data_ptr()))}"
+                    )
+                if not bool(reg_fn(layer, target_tensor, c_meta)):
+                    raise RuntimeError(
+                        f"MTP DISPLAY_FRM register_mtp_w2_ownership failed on "
+                        f"L{self.layer_idx} (ptr={hex(int(target_tensor.data_ptr()))})"
+                    )
+                prefix = getattr(
+                    mtp_mod, "ownership_param_prefix", "_trellismx_carveout_w2_stream"
+                )
+                matched_param = None
+                named_fn = getattr(layer, "named_parameters", None)
+                if callable(named_fn):
+                    for p_name, p_val in named_fn(recurse=False):
+                        if p_name.startswith(prefix) and p_val is not None:
+                            if int(p_val.data_ptr()) == int(target_tensor.data_ptr()):
+                                matched_param = p_val
+                                break
+                if matched_param is None:
+                    cand_p = getattr(layer, prefix, None)
+                    if cand_p is not None and int(cand_p.data_ptr()) == int(
+                        target_tensor.data_ptr()
+                    ):
+                        matched_param = cand_p
+                if matched_param is None:
+                    raise RuntimeError(
+                        f"MTP DISPLAY_FRM Parameter ownership assertion failed on "
+                        f"L{self.layer_idx}: no Parameter matching runtime.w2_stream "
+                        f"ptr={hex(int(target_tensor.data_ptr()))}"
+                    )
+
+        # Pre-warm the persistent eager-prefill pool once per device when enabled so
+        # chunk 0 and non-8192 mixed/tail chunks incur zero runtime cudaMalloc stalls.
+        dev_key = str(device)
+        if (
+            _v070_prefill_pool_enabled()
+            and self.layer_idx < DS41_NUM_BACKBONE_LAYERS
+            and dev_key not in self._workspace_pool._prefill_warmed_devices
+        ):
+            self._workspace_pool._prefill_warmed_devices.add(dev_key)
+            prefill_cap = _v070_prefill_pool_max_tokens()
+            plan = self._tp_collective_plan
+            use_strip_warm = bool(
+                plan is not None
+                and plan.negotiated
+                and plan.banded_sp_enabled
+                and plan.fc2_strip_enabled
+                and hidden == 5120
+            )
+            with self._workspace_pool.prefill_scope(device):
+                if use_strip_warm:
+                    non_route_b = _compute_p8_non_route_scratch_nbytes(
+                        runtime, prefill_cap, launch_cfg
+                    )
+                    _, _, _, _, strip_b = compute_fc2_strip_geometry(
+                        prefill_cap,
+                        topk=topk,
+                        hidden=hidden,
+                        fp16_routes=True,
+                        wire_bands=10,
+                        pool_max_m=prefill_cap,
+                    )
+                    if non_route_b > 0:
+                        self._workspace_pool.ensure_arena(
+                            device, non_route_b, ephemeral=True
+                        )
+                        self._workspace_pool.ensure_fc2_strip(
+                            device, strip_b, ephemeral=True
+                        )
+                    else:
+                        use_strip_warm = False
+                if not use_strip_warm:
+                    p_specs = runtime.scratch_specs(device, prefill_cap, launch_cfg)
+                    p_bytes = max(scratch_nbytes, sum(int(s.nbytes) for s in p_specs))
+                    self._workspace_pool.ensure_arena(device, p_bytes, ephemeral=True)
+                self._workspace_pool.ensure_bf16_in(
+                    device, prefill_cap, hidden, ephemeral=True
+                )
+                self._workspace_pool.ensure_bf16_out(
+                    device, prefill_cap, hidden, ephemeral=True
+                )
+                self._workspace_pool.ensure_i32_ids(
+                    device, prefill_cap, topk, ephemeral=True
+                )
+                self._workspace_pool.ensure_f32_weights(
+                    device, prefill_cap, topk, ephemeral=True
+                )
+
         logger.info(
             "Loaded TrellisMX P8 layer %d (tp_rank=%d/%d, sidecar=%s, scratch=%.2f MiB)",
             self.layer_idx,
@@ -1313,6 +2093,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         want_direct_roce = _env_flag("SPARK_TRELLISMX_DIRECT_ROCE", True)
         want_banded_sp = _env_flag("SPARK_TRELLISMX_BANDED_SP", False)
         want_prepack_sp = _env_flag("SPARK_TRELLISMX_PREPACK_SP", False)
+        want_fc2_strip = _v070_fc2_strip_enabled()
 
         local_roce_ok = False
         local_roce_slot_bytes = 0
@@ -1327,7 +2108,9 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         self._negotiated_roce_spec = None
         self._negotiated_banded_mod = None
 
-        if can_split and (want_banded_sp or want_prepack_sp):
+        want_banded_transport = want_banded_sp or want_fc2_strip
+
+        if can_split and (want_banded_transport or want_prepack_sp):
             try:
                 from .p8_direct_roce import get_p8_roce_module
 
@@ -1360,7 +2143,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                     exc_info=True,
                 )
 
-        if can_split and self.world_size > 1 and want_banded_sp and cand_bands:
+        if can_split and self.world_size > 1 and want_banded_transport and cand_bands:
             try:
                 from spark_ds41.model import sp_prefill as _sp_mod
 
@@ -1414,7 +2197,19 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                     exc_info=True,
                 )
 
-        env_mask = (1 if want_direct_roce else 0) | (2 if want_banded_sp else 0)
+        env_mask = (
+            (1 if want_direct_roce else 0)
+            | (2 if want_banded_sp else 0)
+            | (4 if want_fc2_strip else 0)
+        )
+        local_fc2_strip_min_m = 0
+        if want_fc2_strip and local_banded_ok and hidden == 5120 and (10 in cand_bands):
+            local_fc2_strip_min_m = _probe_p8_fc2_strip_arm_min_m(
+                runtime,
+                getattr(self, "_launch_config", None),
+                max_tokens=_v070_prefill_pool_max_tokens(),
+            )
+        local_fc2_strip_ok = bool(local_fc2_strip_min_m > 0)
         local_vec = [
             1 if local_roce_ok else 0,
             1 if local_banded_ok else 0,
@@ -1423,6 +2218,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             int(explicit_pref_b),
             int(env_mask),
             int(local_roce_slot_bytes),
+            1 if local_fc2_strip_ok else 0,
+            int(local_fc2_strip_min_m),
         ]
         gathered = _gather_tp_collective_vectors(local_vec, self.world_size)
         if gathered is None:
@@ -1433,6 +2230,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 max_banded_arena_bytes=0,
                 candidate_bands=(),
                 direct_roce_slot_bytes=0,
+                fc2_strip_enabled=False,
+                fc2_strip_min_m=0,
             )
             self._tp_collective_plan = plan
             return plan
@@ -1441,10 +2240,11 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         if len(env_masks) > 1:
             raise RuntimeError(
                 f"TP rank env mismatch on SPARK_TRELLISMX_DIRECT_ROCE / "
-                f"SPARK_TRELLISMX_BANDED_SP across L{self.layer_idx}: {gathered}"
+                f"SPARK_TRELLISMX_BANDED_SP / SPARK_V070_FC2_STRIP "
+                f"across L{self.layer_idx}: {gathered}"
             )
         pref_set = {int(v[4]) for v in gathered}
-        if want_banded_sp and len(pref_set) > 1:
+        if want_banded_transport and len(pref_set) > 1:
             raise RuntimeError(
                 f"TP rank env mismatch on SPARK_TRELLISMX_BANDED_SP_BANDS "
                 f"across L{self.layer_idx}: {sorted(pref_set)}"
@@ -1485,6 +2285,34 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 [(v[1], v[2]) for v in gathered],
             )
 
+        strip_min_ms = {
+            int(v[8]) if len(v) > 8 else 0 for v in gathered
+        }
+        agreed_fc2_strip = bool(
+            agreed_banded
+            and want_fc2_strip
+            and (10 in agreed_cands)
+            and all((int(v[7]) if len(v) > 7 else 0) != 0 for v in gathered)
+            and len(strip_min_ms) == 1
+            and next(iter(strip_min_ms), 0) > 0
+        )
+        agreed_fc2_strip_min_m = (
+            next(iter(strip_min_ms)) if agreed_fc2_strip else 0
+        )
+        if any((int(v[7]) if len(v) > 7 else 0) != 0 for v in gathered) and not agreed_fc2_strip:
+            logger.warning(
+                "TP collective negotiation unanimously disabled FC2_STRIP on L%d "
+                "due to asymmetric compiled-arm capability: %s",
+                self.layer_idx,
+                [
+                    (
+                        v[7] if len(v) > 7 else 0,
+                        v[8] if len(v) > 8 else 0,
+                    )
+                    for v in gathered
+                ],
+            )
+
         plan = _NegotiatedTPCollectivePlan(
             negotiated=True,
             direct_roce_enabled=agreed_roce,
@@ -1492,6 +2320,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             max_banded_arena_bytes=agreed_max_bytes,
             candidate_bands=agreed_cands,
             direct_roce_slot_bytes=agreed_roce_slot_bytes,
+            fc2_strip_enabled=agreed_fc2_strip,
+            fc2_strip_min_m=agreed_fc2_strip_min_m,
         )
         self._tp_collective_plan = plan
         return plan
@@ -1515,6 +2345,71 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         apply_router_weight_on_input: bool = False,
     ) -> None:
         """Execute one MoE layer via ``b12x`` ``P8NativeTPMoE`` (FULL CUDA Graph safe)."""
+        m_pre = int(hidden_states.shape[0])
+        oversize_pre = m_pre > int(getattr(self, "_prepared_max_tokens", 0))
+        ws_pool = getattr(self, "_workspace_pool", None)
+        use_pf_fn = getattr(ws_pool, "_use_prefill_pool", None)
+        begin_pf_fn = getattr(ws_pool, "begin_prefill_scope", None)
+        pf_scope = (
+            begin_pf_fn(hidden_states.device)
+            if (
+                oversize_pre
+                and m_pre > 0
+                and callable(use_pf_fn)
+                and callable(begin_pf_fn)
+                and bool(use_pf_fn())
+            )
+            else None
+        )
+        pf_handed_off = False
+        try:
+            pf_handed_off = bool(
+                self._apply_impl(
+                    output,
+                    hidden_states,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    expert_map=expert_map,
+                    a1q_scale=a1q_scale,
+                    a2_scale=a2_scale,
+                    workspace13=workspace13,
+                    workspace2=workspace2,
+                    expert_tokens_meta=expert_tokens_meta,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    pf_scope=pf_scope,
+                )
+            )
+        finally:
+            if pf_scope is not None:
+                pf_scope.detach_active_context()
+                if not pf_handed_off:
+                    pf_scope.release(_current_cuda_stream_or_none(hidden_states.device))
+
+    def _apply_impl(
+        self,
+        output: Any,
+        hidden_states: Any,
+        w1: Any = None,
+        w2: Any = None,
+        topk_weights: Any = None,
+        topk_ids: Any = None,
+        activation: Any = None,
+        global_num_experts: int = -1,
+        expert_map: Any = None,
+        a1q_scale: Any = None,
+        a2_scale: Any = None,
+        workspace13: Any = None,
+        workspace2: Any = None,
+        expert_tokens_meta: Any = None,
+        apply_router_weight_on_input: bool = False,
+        *,
+        pf_scope: _PrefillLeaseScope | None = None,
+    ) -> bool:
+        """Internal MoE execution returning True iff ``pf_scope`` was transferred to a deferred combine."""
         if expert_map is not None:
             raise ValueError("TrellisMX P8 TP MoE does not support expert_map")
         if apply_router_weight_on_input:
@@ -1549,6 +2444,10 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 "SPARK_TRELLISMX_OVERLAP_SHARED", "1"
             ).strip().lower() not in ("0", "false", "no", "off")
         )
+        eff_reserve_sms = (
+            _resolve_v070_reserve_sms() if (overlap_shared and not oversize) else 0
+        )
+        use_rp2_hist = bool(not oversize and _v070_rp2_hist_enabled())
         eager_shared = None
         deferred_shared_fn = None
         if self.fold_shared:
@@ -1569,7 +2468,23 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 deferred_shared_fn()
             if self.defer_combine:
                 self.deferred_combine = lambda start, stop, rows_out: None
-            return
+            return False
+
+        # Resolve true unpadded SP token count T (P1-2: when T=8319 is odd, padded
+        # M=8320 rows may enter apply(); trailing pad rows [T:M) MUST be zeroed).
+        sp_active_cur: Any = None
+        if self.defer_combine:
+            try:
+                from spark_ds41.model import sp_prefill as _sp_cur_mod
+
+                sp_active_cur = _sp_cur_mod.current()
+            except ImportError:
+                sp_active_cur = None
+        sp_valid_tokens = (
+            min(m, int(sp_active_cur.num_tokens))
+            if (sp_active_cur is not None and hasattr(sp_active_cur, "num_tokens"))
+            else m
+        )
 
         # Ensure P8 input contract: contiguous 16-byte-aligned BF16 [m, hidden].
         # During SP prefill, spark_ds41 hands over an uninitialized MXFP8Rows.rows
@@ -1686,16 +2601,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 else:
                     ab_state_verified = True
 
-        # Acquire shared 16B-aligned scratch arena (ephemeral if oversize so graph pointers stay valid)
-        if oversize:
-            specs = self._runtime.scratch_specs(device, m, self._launch_config)
-            req_bytes = max(self._max_scratch_nbytes, sum(int(s.nbytes) for s in specs))
-            arena = self._workspace_pool.ensure_arena(device, req_bytes, ephemeral=True)
-        else:
-            arena = self._workspace_pool.ensure_arena(
-                device, self._max_scratch_nbytes, ephemeral=False
-            )
-
+        # Acquire shared 16B-aligned scratch arena (deferred until FC2_STRIP check if oversize)
         world_size = int(getattr(self, "world_size", 1) or 1)
         tp_rank = int(getattr(self, "tp_rank", 0) or 0)
         can_routed_split = (
@@ -1710,6 +2616,11 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             if world_size > 1
             else True
         )
+        arena: Any = None
+        if not oversize:
+            arena = self._workspace_pool.ensure_arena(
+                device, self._max_scratch_nbytes, ephemeral=False
+            )
 
         # -------------------------------------------------------------------
         # Fast Path A (v0.6.0): DirectMesh Zero-Copy RoCE FFN Producer (decode)
@@ -1815,14 +2726,28 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
 
         if use_direct_roce:
             x_bf16 = _resolve_x_bf16()
-            route_output, fp16_routes = self._runtime.run_routed_fc1_fc2(
-                weights_f32,
-                ids_i32,
-                scratch=arena,
-                x=x_bf16,
-                config=self._launch_config,
-                prepacked_input=False,
-            )
+            if use_rp2_hist:
+                route_output, fp16_routes = _launch_p8_routed_with_mode_flags(
+                    self._runtime,
+                    weights_f32,
+                    ids_i32,
+                    scratch=arena,
+                    x=x_bf16,
+                    config=self._launch_config,
+                    reserve_sms=eff_reserve_sms,
+                    prepacked_input=False,
+                    extra_mode_flags=P8_MODE_RP2_HIST,
+                )
+            else:
+                route_output, fp16_routes = self._runtime.run_routed_fc1_fc2(
+                    weights_f32,
+                    ids_i32,
+                    scratch=arena,
+                    x=x_bf16,
+                    config=self._launch_config,
+                    reserve_sms=eff_reserve_sms,
+                    prepacked_input=False,
+                )
             sh_tensor = None
             sh_mode = 0
             if deferred_shared_fn is not None:
@@ -1881,6 +2806,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             if (tp_plan is not None and tp_plan.negotiated)
             else False
         )
+        raw_banded_sp_flag = _env_flag("SPARK_TRELLISMX_BANDED_SP", False)
+        raw_fc2_strip_flag = _v070_fc2_strip_enabled()
         if (
             tp_plan_ready
             and banded_plan_ok
@@ -1892,7 +2819,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 eager_shared is None
                 or tuple(eager_shared.shape) == (m, hidden)
             )
-            and _env_flag("SPARK_TRELLISMX_BANDED_SP", False)
+            and (raw_banded_sp_flag or raw_fc2_strip_flag)
         ):
             from spark_ds41.model import sp_prefill as _sp_mod
             from .p8_direct_roce import get_p8_roce_module
@@ -1941,7 +2868,59 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                             f"mod_ready={banded_mod is not None}"
                         )
 
-        def _prepare_prepacked_launch() -> tuple[Any, Any, Any, Any, Any, Any] | None:
+        strip_plan_min_m = (
+            int(getattr(tp_plan, "fc2_strip_min_m", 0))
+            if tp_plan is not None
+            else 0
+        )
+        use_fc2_strip_banded = bool(
+            banded_sp_bands == 10
+            and banded_mod is not None
+            and tp_plan is not None
+            and getattr(tp_plan, "fc2_strip_enabled", False)
+            and strip_plan_min_m > 0
+            and m >= strip_plan_min_m
+            and raw_fc2_strip_flag
+            and hidden == 5120
+        )
+        if use_fc2_strip_banded:
+            # Fail closed on any post-negotiation arm compile divergence across TP ranks (P0-1)
+            _verify_p8_fc2_strip_arm_or_raise(
+                self._runtime,
+                m,
+                self._launch_config,
+                layer_idx=self.layer_idx,
+                tp_rank=tp_rank,
+            )
+        if not raw_banded_sp_flag and not use_fc2_strip_banded:
+            banded_sp_bands = 0
+            banded_mod = None
+
+        if arena is None:
+            if use_fc2_strip_banded:
+                non_route_req = _compute_p8_non_route_scratch_nbytes(
+                    self._runtime, m, self._launch_config
+                )
+                if non_route_req <= 0:
+                    raise RuntimeError(
+                        f"Fatal post-negotiation FC2_STRIP layout failure on "
+                        f"L{self.layer_idx} rank={tp_rank}: non_route_req={non_route_req}"
+                    )
+                arena = self._workspace_pool.ensure_arena(
+                    device, non_route_req, ephemeral=True
+                )
+            else:
+                specs = self._runtime.scratch_specs(device, m, self._launch_config)
+                req_bytes = max(
+                    self._max_scratch_nbytes, sum(int(s.nbytes) for s in specs)
+                )
+                arena = self._workspace_pool.ensure_arena(
+                    device, req_bytes, ephemeral=True
+                )
+
+        def _prepare_prepacked_launch(
+            custom_views: dict[str, Any] | None = None,
+        ) -> tuple[Any, Any, Any, Any, Any, Any] | None:
             """Validate all prepack preconditions BEFORE launching any GPU kernel.
 
             Only pre-launch validation/compilation failures return ``None`` for
@@ -1961,7 +2940,11 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 validate_p8_prepack_sp_inputs(
                     sp_vals, sp_sc, m=m, hidden=hidden, device=device
                 )
-                views = self._runtime.scratch_views(m, arena, self._launch_config)
+                views = (
+                    custom_views
+                    if custom_views is not None
+                    else self._runtime.scratch_views(m, arena, self._launch_config)
+                )
                 packed_a, scale_flat, gate_up_suh = validate_p8_prepack_views(
                     views, m=m, hidden=hidden, device=device
                 )
@@ -2007,6 +2990,200 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 prepacked_input=True,
             )
             return r_out, bool(r_fp16)
+
+        if use_fc2_strip_banded and banded_mod is not None:
+            tiles_per_strip, strip_cols, num_strips, bands_per_strip, strip_nbytes = (
+                compute_fc2_strip_geometry(
+                    m,
+                    topk=topk,
+                    hidden=hidden,
+                    fp16_routes=True,
+                    wire_bands=banded_sp_bands,
+                    pool_max_m=_v070_prefill_pool_max_tokens(),
+                )
+            )
+            strip_raw = self._workspace_pool.ensure_fc2_strip(
+                device, strip_nbytes, ephemeral=True
+            )
+            strip_views = _build_p8_fc2_strip_views(
+                self._runtime, m, arena, strip_raw, strip_cols, self._launch_config
+            )
+            prepared_prepack = _prepare_prepacked_launch(custom_views=strip_views)
+            used_prepack = prepared_prepack is not None
+            x_fc1 = None
+            if prepared_prepack is not None:
+                prepack_mod, sp_vals, sp_sc, packed_a, scale_flat, gate_up_suh = (
+                    prepared_prepack
+                )
+                prepack_mod.launch(
+                    sp_values=sp_vals,
+                    sp_scales=sp_sc,
+                    gate_up_suh=gate_up_suh,
+                    packed_a=packed_a,
+                    scale_flat=scale_flat,
+                    active_m=m,
+                    hidden=hidden,
+                    stream_ptr=int(torch.cuda.current_stream(device).cuda_stream),
+                )
+            else:
+                x_fc1 = _resolve_x_bf16()
+
+            # Launch Prologue + FC1 once (overlapped with AB_FFN Half-B shared_experts)
+            fc2_strip_launcher, strip_route_view = _launch_p8_fc1_and_make_strip_launcher(
+                self._runtime,
+                weights_f32,
+                ids_i32,
+                non_route_arena=arena,
+                strip_raw=strip_raw,
+                strip_cols=strip_cols,
+                tiles_per_strip=tiles_per_strip,
+                x=x_fc1,
+                config=self._launch_config,
+                prepacked_input=used_prepack,
+            )
+            if self.layer_idx == 0 and not getattr(self, "_logged_fc2_strip", False):
+                self._logged_fc2_strip = True
+                logger.info(
+                    "L0 Fast Path B+K2 ACTIVE: FC2_STRIP (%d strips x %d cols -> %d wire bands, prepack=%s, m=%d, ab_ffn=%s)",
+                    num_strips,
+                    strip_cols,
+                    banded_sp_bands,
+                    used_prepack,
+                    m,
+                    ab_wait_sh_b is not None,
+                )
+
+            blocks_per_band = (hidden // 512) // banded_sp_bands
+            band_width = hidden // banded_sp_bands
+            scale_packed = self._runtime.scale_component_packed
+            # P1-3: NEVER read or copy eager_shared before wait_sh_b() completes!
+            # Defer alignment/dtype conversion lazily until the first post-wait band combine.
+            sh_mode_s = (
+                0 if eager_shared is None else (2 if ab_wait_sh_b is not None else 1)
+            )
+            sh_lazy_slot: list[Any] = [None, False]
+
+            def _resolve_post_wait_sh_ref() -> Any:
+                if not sh_lazy_slot[1]:
+                    sh_lazy_slot[0] = _ensure_aligned_bf16_shared(eager_shared)
+                    sh_lazy_slot[1] = True
+                return sh_lazy_slot[0]
+
+            _keep_strip_refs = (
+                arena,
+                strip_raw,
+                strip_route_view,
+                weights_f32,
+                ids_i32,
+                eager_shared,
+                sh_lazy_slot,
+            )
+            launched_strips: set[int] = set()
+
+            def _ensure_strip_computed(s_idx: int) -> None:
+                if s_idx not in launched_strips:
+                    launched_strips.add(s_idx)
+                    fc2_strip_launcher(s_idx)
+
+            def _strip_pre_wait() -> None:
+                # Launch Strip 0 FC2 BEFORE wait_sh_b() so Half-B shared_experts
+                # overlaps FC1 + Strip-0 FC2 before Band-0 combine reads eager_shared.
+                _ensure_strip_computed(0)
+
+            def _strip_banded_direct(
+                band_idx: int,
+                send_buf: Any,
+                recv_self: Any,
+                self_rank: int,
+                world: int,
+                local_rows: int,
+                ab_remap_val: int,
+            ) -> None:
+                _ = _keep_strip_refs
+                b = int(band_idx)
+                s_idx = b // bands_per_strip
+                sub_band = b % bands_per_strip
+                _ensure_strip_computed(s_idx)
+                sh_ref_ready = _resolve_post_wait_sh_ref()
+                cur_st = torch.cuda.current_stream(device)
+                banded_mod.launch_banded_direct(
+                    route_output=strip_route_view,
+                    fp16_routes=True,
+                    weights=weights_f32,
+                    topk_ids=ids_i32,
+                    scale_component_packed=scale_packed,
+                    shared=sh_ref_ready,
+                    shared_mode=sh_mode_s,
+                    send_buf=send_buf,
+                    recv_self_buf=recv_self,
+                    num_tokens_m=sp_valid_tokens,
+                    self_rank=int(self_rank),
+                    world_size=int(world),
+                    local_rows=int(local_rows),
+                    ab_remap=int(ab_remap_val),
+                    col_block_start=b * blocks_per_band,
+                    num_col_blocks=blocks_per_band,
+                    stream_ptr=int(cur_st.cuda_stream),
+                    route_row_stride_elems=strip_cols,
+                    route_col_offset_elems=sub_band * band_width,
+                )
+
+            def _run_strip_band_fallback(band_idx: int):
+                b = int(band_idx)
+                s_idx = b // bands_per_strip
+                sub_band = b % bands_per_strip
+                col_blk0 = b * blocks_per_band
+                _ensure_strip_computed(s_idx)
+
+                def _combine_strip_band(start: int, stop: int, rows_out: Any) -> None:
+                    _ = _keep_strip_refs
+                    sh_ref_ready = _resolve_post_wait_sh_ref()
+                    valid_stop = min(int(stop), sp_valid_tokens)
+                    valid_n = max(0, valid_stop - int(start))
+                    if valid_n > 0:
+                        dst_view = rows_out[:valid_n]
+                        banded_mod.launch_banded(
+                            route_output=strip_route_view,
+                            fp16_routes=True,
+                            weights=weights_f32,
+                            topk_ids=ids_i32,
+                            scale_component_packed=scale_packed,
+                            shared=sh_ref_ready,
+                            shared_mode=sh_mode_s,
+                            dst=dst_view,
+                            row_start=int(start),
+                            num_rows=valid_n,
+                            col_block_start=col_blk0,
+                            num_col_blocks=blocks_per_band,
+                            dst_row_stride_elems=band_width,
+                            stream_ptr=int(
+                                torch.cuda.current_stream(device).cuda_stream
+                            ),
+                            use_pdl=False,
+                            route_row_stride_elems=strip_cols,
+                            route_col_offset_elems=sub_band * band_width,
+                        )
+                    if valid_n < (int(stop) - int(start)):
+                        rows_out[valid_n:].zero_()
+
+                return _combine_strip_band
+
+            _run_strip_band_fallback._sp_banded_direct = _strip_banded_direct  # type: ignore[attr-defined]
+            _run_strip_band_fallback._sp_banded_pre_wait = _strip_pre_wait  # type: ignore[attr-defined]
+            if pf_scope is not None:
+                _run_strip_band_fallback._sp_on_banded_complete = pf_scope.release  # type: ignore[attr-defined]
+
+            def _fc2_strip_deferred_combine(
+                start: int, stop: int, rows_out: Any
+            ) -> None:
+                raise RuntimeError(
+                    "fc2_strip banded deferred combine must run through project_exchange_banded"
+                )
+
+            _fc2_strip_deferred_combine._sp_banded_run = _run_strip_band_fallback  # type: ignore[attr-defined]
+            _fc2_strip_deferred_combine._sp_banded_count = banded_sp_bands  # type: ignore[attr-defined]
+            self.deferred_combine = _fc2_strip_deferred_combine
+            return pf_scope is not None
 
         if banded_sp_bands > 0 and banded_mod is not None:
             prepared_prepack = _prepare_prepacked_launch()
@@ -2068,7 +3245,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
 
                 def _combine_band(start: int, stop: int, rows_out: Any) -> None:
                     _ = _keep_refs
-                    valid_stop = min(int(stop), m)
+                    valid_stop = min(int(stop), sp_valid_tokens)
                     valid_n = max(0, valid_stop - int(start))
                     if valid_n > 0:
                         dst_view = rows_out[:valid_n]
@@ -2128,6 +3305,9 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
 
                 return _combine_band
 
+            if pf_scope is not None:
+                _run_band._sp_on_banded_complete = pf_scope.release  # type: ignore[attr-defined]
+
             def _banded_deferred_combine(start: int, stop: int, rows_out: Any) -> None:
                 raise RuntimeError(
                     "banded deferred combine must run through project_exchange_banded"
@@ -2136,7 +3316,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             _banded_deferred_combine._sp_banded_run = _run_band  # type: ignore[attr-defined]
             _banded_deferred_combine._sp_banded_count = banded_sp_bands  # type: ignore[attr-defined]
             self.deferred_combine = _banded_deferred_combine
-            return
+            return pf_scope is not None
 
         # -------------------------------------------------------------------
         # Fast Path 2C Alone (v0.6.2): Decoupled SP-MXFP8 Prepack (BANDED_SP=0)
@@ -2230,7 +3410,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                         def _deferred_copy_prepack(
                             start: int, stop: int, rows_out: Any
                         ) -> None:
-                            valid_stop = min(stop, m)
+                            valid_stop = min(stop, sp_valid_tokens)
                             valid_n = max(0, valid_stop - start)
                             if valid_n > 0:
                                 rows_out[:valid_n].copy_(
@@ -2239,14 +3419,21 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                             if valid_n < (stop - start):
                                 rows_out[valid_n:].zero_()
 
+                        if pf_scope is not None:
+                            _deferred_copy_prepack._sp_on_combine_complete = (  # type: ignore[attr-defined]
+                                lambda st, side_st=None: pf_scope.release(
+                                    st, side_stream=side_st
+                                )
+                            )
                         self.deferred_combine = _deferred_copy_prepack
+                        return pf_scope is not None
                     elif not direct_out_p and output is not None:
                         if int(output.shape[0]) > m:
                             output[:m].copy_(p8_out_p)
                             output[m:].zero_()
                         else:
                             output.copy_(p8_out_p)
-                    return
+                    return False
 
         # Standard P8 fallback path (when DirectMesh RoCE, Banded SP, and Decoupled Prepack do not apply)
         x_bf16 = _resolve_x_bf16()
@@ -2303,15 +3490,30 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 p8_out.copy_(eager_shared)
             skip_zero_scatter = True
 
-        self._runtime(
-            x_bf16,
-            weights_f32,
-            ids_i32,
-            p8_out,
-            scratch=arena,
-            config=self._launch_config,
-            skip_zero_scatter=skip_zero_scatter,
-        )
+        if use_rp2_hist and hasattr(self._runtime, "_compile"):
+            _launch_p8_full_with_mode_flags(
+                self._runtime,
+                x_bf16,
+                weights_f32,
+                ids_i32,
+                p8_out,
+                scratch=arena,
+                config=self._launch_config,
+                reserve_sms=eff_reserve_sms,
+                skip_zero_scatter=skip_zero_scatter,
+                extra_mode_flags=P8_MODE_RP2_HIST,
+            )
+        else:
+            self._runtime(
+                x_bf16,
+                weights_f32,
+                ids_i32,
+                p8_out,
+                scratch=arena,
+                config=self._launch_config,
+                reserve_sms=eff_reserve_sms,
+                skip_zero_scatter=skip_zero_scatter,
+            )
 
         # Synchronize AB_FFN Half-B shared_experts AFTER b12x P8 finishes and fold
         if ab_wait_sh_b is not None:
@@ -2336,21 +3538,29 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
 
             def _deferred_copy(start: int, stop: int, rows_out: Any) -> None:
                 # Under SP prefill with odd T, reduce_scatter_rows=Tp=T+1 requests
-                # trailing pad rows past m; zero-fill them to match TileLang's fill.
-                valid_stop = min(stop, m)
+                # trailing pad rows past sp_valid_tokens; zero-fill them explicitly.
+                valid_stop = min(stop, sp_valid_tokens)
                 valid_n = max(0, valid_stop - start)
                 if valid_n > 0:
                     rows_out[:valid_n].copy_(staged[start:valid_stop].to(rows_out.dtype))
                 if valid_n < (stop - start):
                     rows_out[valid_n:].zero_()
 
+            if pf_scope is not None:
+                _deferred_copy._sp_on_combine_complete = (  # type: ignore[attr-defined]
+                    lambda st, side_st=None: pf_scope.release(
+                        st, side_stream=side_st
+                    )
+                )
             self.deferred_combine = _deferred_copy
+            return pf_scope is not None
         elif not direct_out_ok and output is not None:
             if int(output.shape[0]) > m:
                 output[:m].copy_(p8_out)
                 output[m:].zero_()
             else:
                 output.copy_(p8_out)
+        return False
 
     def moe_sum(self, input: Any, output: Any) -> None:
         raise NotImplementedError("LoRA is not supported for TrellisMXTileLangHybridExperts")
@@ -2685,3 +3895,719 @@ def install_ab_ffn_control_hook(kernels_mod: Any | None = None) -> bool:
     _gated_can_ab_ffn_sp._ds41_1214_ab_ffn_gate_patched = True  # type: ignore[attr-defined]
     kernels_mod.can_ab_ffn_sp = _gated_can_ab_ffn_sp
     return True
+
+
+def _import_b12x_p8_internals():
+    """Resolve b12x P8 layout/launch helpers (preferring canonical flashinfer.experimental.b12x)."""
+    try:
+        import cutlass
+        from flashinfer.experimental.b12x.moe._shared.p8.plan import (
+            p8_scratch_layout_for,
+            select_arm,
+        )
+        from flashinfer.experimental.b12x.moe._shared.p8.p8_native_kernel import _gptr
+        from flashinfer.experimental.b12x.moe._shared.p8.scratch import (
+            INTERMEDIATE,
+            ROUTE_OUTPUT,
+            p8_clear_spans,
+        )
+        from flashinfer.experimental.b12x.moe._shared.p8.tile_policy import (
+            resolve_grid_cap,
+        )
+        from flashinfer.experimental.b12x._lib.utils.device import (
+            current_cuda_stream,
+            effective_cooperative_sms,
+            get_visible_sm_count,
+        )
+    except ImportError:
+        import cutlass
+        from b12x.moe._shared.p8.plan import p8_scratch_layout_for, select_arm
+        from b12x.moe._shared.p8.p8_native_kernel import _gptr
+        from b12x.moe._shared.p8.scratch import (
+            INTERMEDIATE,
+            ROUTE_OUTPUT,
+            p8_clear_spans,
+        )
+        from b12x.moe._shared.p8.tile_policy import resolve_grid_cap
+        from b12x._lib.utils.device import (
+            current_cuda_stream,
+            effective_cooperative_sms,
+            get_visible_sm_count,
+        )
+    return (
+        cutlass,
+        p8_scratch_layout_for,
+        select_arm,
+        _gptr,
+        INTERMEDIATE,
+        ROUTE_OUTPUT,
+        p8_clear_spans,
+        resolve_grid_cap,
+        current_cuda_stream,
+        effective_cooperative_sms,
+        get_visible_sm_count,
+    )
+
+
+def _compute_p8_non_route_scratch_nbytes(
+    runtime: Any, tokens: int, config: Any | None = None
+) -> int:
+    """Return byte offset of ``route_output`` in ``P8ScratchLayout`` (non-route bytes)."""
+    try:
+        (_, p8_scratch_layout_for, _, _, _, ROUTE_OUTPUT, _, _, _, _, _) = (
+            _import_b12x_p8_internals()
+        )
+        spec = runtime.launch_spec(config)
+        layout = p8_scratch_layout_for(spec, int(tokens))
+        return int(layout.region(ROUTE_OUTPUT).offset)
+    except Exception:
+        return 0
+
+
+def _probe_p8_fc2_strip_arm_min_m(
+    runtime: Any,
+    config: Any | None = None,
+    *,
+    max_tokens: int = V070_FC2_STRIP_MAX_M,
+) -> int:
+    """Pre-compile and verify M64 FP16-route FC2_STRIP arm eligibility across all
+    prefill shape buckets up front during TP negotiation (P0-1).
+
+    Returns the exact minimum token count ``min_m > 0`` selecting the verified M64
+    arm, or ``0`` if compilation/layout validation fails on this rank so TP
+    negotiation unanimously disables ``fc2_strip_enabled`` across all ranks.
+    """
+    try:
+        (_, p8_scratch_layout_for, select_arm, _, _, ROUTE_OUTPUT, _, _, _, _, _) = (
+            _import_b12x_p8_internals()
+        )
+        spec = runtime.launch_spec(config)
+        hi_m = max(512, int(max_tokens))
+
+        def _check_tokens(tok: int) -> bool:
+            materialized, small_m = select_arm(spec, int(tok))
+            arm = runtime._compile(
+                spec, materialized, small_m=small_m, expected_m=int(tok)
+            )
+            _, _, is_m64_prefill = runtime._arm_capabilities(
+                small_m=small_m, materialized=materialized, tile_m=arm.tile_m
+            )
+            if not (is_m64_prefill and bool(arm.fp16_route_output)):
+                return False
+            phase2 = getattr(
+                getattr(arm, "kernel", None), "materialized_phase2_kernel", None
+            )
+            if phase2 is not None and not callable(
+                getattr(phase2, "launch_strip", None)
+            ):
+                return False
+            layout = p8_scratch_layout_for(spec, int(tok))
+            return int(layout.region(ROUTE_OUTPUT).offset) > 0
+
+        if not _check_tokens(hi_m):
+            return 0
+        # Binary-search exact M64 transition boundary in 1..min(1024, hi_m)
+        lo, hi = 1, min(1024, hi_m)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if _check_tokens(mid):
+                hi = mid
+            else:
+                lo = mid + 1
+        min_m = lo
+        # Pre-compile & verify every distinct prefill regime (min_m, 1024, 2560, 2561, 4096, hi_m)
+        for probe_m in sorted({min_m, 512, 1024, 2048, 2560, 2561, 4096, hi_m}):
+            if probe_m >= min_m and not _check_tokens(probe_m):
+                return 0
+        return int(min_m)
+    except Exception:
+        logger.warning(
+            "P8 FC2_STRIP pre-negotiation compiled-arm probe failed", exc_info=True
+        )
+        return 0
+
+
+def _verify_p8_fc2_strip_arm_or_raise(
+    runtime: Any,
+    tokens: int,
+    config: Any | None = None,
+    *,
+    layer_idx: int = -1,
+    tp_rank: int = -1,
+) -> None:
+    """Fail-closed post-negotiation M64 arm check (never silently falls back on 1 rank)."""
+    try:
+        (_, _, select_arm, _, _, _, _, _, _, _, _) = _import_b12x_p8_internals()
+        spec = runtime.launch_spec(config)
+        materialized, small_m = select_arm(spec, int(tokens))
+        arm = runtime._compile(
+            spec, materialized, small_m=small_m, expected_m=int(tokens)
+        )
+        _, _, is_m64_prefill = runtime._arm_capabilities(
+            small_m=small_m, materialized=materialized, tile_m=arm.tile_m
+        )
+        ok = bool(is_m64_prefill and arm.fp16_route_output)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Fatal post-negotiation FC2_STRIP arm compile failure on L{layer_idx} "
+            f"rank={tp_rank} tokens={tokens}: {exc}"
+        ) from exc
+    if not ok:
+        raise RuntimeError(
+            f"Fatal post-negotiation FC2_STRIP arm capability mismatch on L{layer_idx} "
+            f"rank={tp_rank} tokens={tokens}: is_m64_prefill={is_m64_prefill}, "
+            f"fp16={getattr(arm, 'fp16_route_output', None)}"
+        )
+
+
+def _build_p8_fc2_strip_views(
+    runtime: Any,
+    tokens: int,
+    non_route_arena: Any,
+    strip_raw: Any,
+    strip_cols: int,
+    config: Any | None = None,
+) -> dict[str, Any]:
+    """Build ``scratch_views``-compatible dict using ``non_route_arena`` + ``strip_raw``."""
+    (
+        _,
+        p8_scratch_layout_for,
+        select_arm,
+        _,
+        _,
+        ROUTE_OUTPUT,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ) = _import_b12x_p8_internals()
+    m = int(tokens)
+    spec = runtime.launch_spec(config)
+    materialized, small_m = select_arm(spec, m)
+    arm = runtime._compile(spec, materialized, small_m=small_m, expected_m=m)
+    layout = p8_scratch_layout_for(spec, m)
+    non_route_b = int(layout.region(ROUTE_OUTPUT).offset)
+    if int(non_route_arena.numel()) < non_route_b or (int(non_route_arena.data_ptr()) % 16) != 0:
+        raise RuntimeError(
+            f"FC2_STRIP non_route_arena too small or misaligned ({non_route_arena.numel()} < {non_route_b})"
+        )
+    routed = m * int(runtime.topk)
+    strip_f32_cols = int(strip_cols) // 2
+    need_strip_b = routed * strip_f32_cols * 4
+    if int(strip_raw.numel()) < need_strip_b or (int(strip_raw.data_ptr()) % 16) != 0:
+        raise RuntimeError(
+            f"FC2_STRIP strip_raw too small or misaligned ({strip_raw.numel()} < {need_strip_b})"
+        )
+    packed_a = layout.view(non_route_arena, "packed_a")
+    scale_flat = layout.view(non_route_arena, "scale_flat")
+    route_strip = (
+        strip_raw.narrow(0, 0, need_strip_b)
+        .view(torch.float32)
+        .reshape(routed, strip_f32_cols)
+    )
+    is_rp2, is_m16_1plane, is_m64_prefill = runtime._arm_capabilities(
+        small_m=small_m, materialized=materialized, tile_m=arm.tile_m
+    )
+    gate_up_suh = runtime.scale_component_packed[: runtime.hidden]
+    svh_off = runtime.hidden + 3 * runtime.experts * runtime.intermediate
+    down_svh = runtime.scale_component_packed[svh_off : svh_off + runtime.hidden]
+    return {
+        "packed_a": packed_a,
+        "scale_flat": scale_flat,
+        "route_output": route_strip,
+        "fp16_route_output": bool(arm.fp16_route_output),
+        "p8_input_mode": "rp2" if is_rp2 else "1plane",
+        "rp2_stride": int(spec.rp2_stride) if is_rp2 else 0,
+        "supports_prepacked_input": bool(is_rp2 or is_m16_1plane or is_m64_prefill),
+        "gate_up_suh": gate_up_suh,
+        "down_svh": down_svh,
+    }
+
+
+def _launch_p8_fc1_and_make_strip_launcher(
+    runtime: Any,
+    topk_weights: Any,
+    topk_ids: Any,
+    *,
+    non_route_arena: Any,
+    strip_raw: Any,
+    strip_cols: int,
+    tiles_per_strip: int,
+    x: Any | None,
+    config: Any | None,
+    prepacked_input: bool,
+) -> tuple[Callable[[int], None], Any]:
+    """Launch ``M64`` Prologue + FC1 once and return ``(launch_fc2_strip_fn, strip_route_view)``."""
+    (
+        cutlass,
+        p8_scratch_layout_for,
+        select_arm,
+        _gptr,
+        INTERMEDIATE,
+        ROUTE_OUTPUT,
+        p8_clear_spans,
+        resolve_grid_cap,
+        current_cuda_stream,
+        effective_cooperative_sms,
+        get_visible_sm_count,
+    ) = _import_b12x_p8_internals()
+    m = int(topk_ids.shape[0])
+    spec = runtime.launch_spec(config)
+    materialized, small_m = select_arm(spec, m)
+    arm = runtime._compile(spec, materialized, small_m=small_m, expected_m=m)
+    layout = p8_scratch_layout_for(spec, m)
+    non_route_b = int(layout.region(ROUTE_OUTPUT).offset)
+    if int(non_route_arena.numel()) < non_route_b:
+        raise RuntimeError("non_route_arena smaller than P8 non-route layout")
+    buffers = {
+        name: layout.view(non_route_arena, name)
+        for name in layout.names()
+        if name != ROUTE_OUTPUT
+    }
+    routed = m * int(runtime.topk)
+    strip_f32_cols = int(strip_cols) // 2
+    need_strip_b = routed * strip_f32_cols * 4
+    strip_route_view = (
+        strip_raw.narrow(0, 0, need_strip_b)
+        .view(torch.float32)
+        .reshape(routed, strip_f32_cols)
+    )
+    packed_a = buffers["packed_a"]
+    scale_flat = buffers["scale_flat"]
+    _, is_m16_1plane, is_m64_prefill = runtime._arm_capabilities(
+        small_m=small_m, materialized=materialized, tile_m=arm.tile_m
+    )
+    if not is_m64_prefill:
+        raise RuntimeError("FC2_STRIP requires M64 prefill arm")
+    if runtime.debug_capture:
+        clear_start = layout.region(INTERMEDIATE).offset if prepacked_input else 0
+        for offset, nbytes in p8_clear_spans(
+            layout, start=clear_start, skip=(ROUTE_OUTPUT,)
+        ):
+            if offset + nbytes <= non_route_b:
+                non_route_arena.narrow(0, offset, nbytes).zero_()
+    effective_sms = effective_cooperative_sms(
+        runtime.device,
+        0,
+        available_sms=get_visible_sm_count(runtime.device),
+    )
+    config_mac = 0 if config is None else config.mac
+    if (is_m16_1plane or is_m64_prefill) and runtime.mac_override is None and not config_mac:
+        launch_mac = effective_sms
+    else:
+        launch_mac = resolve_grid_cap(
+            m,
+            arm=arm.mac,
+            config=config_mac,
+            policy=runtime.grid_policy,
+            pin=runtime.mac_override,
+            max_clusters=effective_sms,
+        )
+    x_in = packed_a if x is None else x
+    flat_ids = topk_ids.reshape(-1)
+    flat_weights = topk_weights.reshape(-1)
+
+    def _invoke(mode_flags: int, arg_a: int, arg_b: int) -> None:
+        arm.compiled(
+            _gptr(cutlass.BFloat16, x_in),
+            _gptr(cutlass.Int32, flat_ids, 4),
+            _gptr(cutlass.Float32, flat_weights, 4),
+            _gptr(cutlass.Float4E2M1FN, packed_a),
+            _gptr(cutlass.Float8E4M3FN, scale_flat),
+            _gptr(cutlass.Uint8, packed_a),
+            _gptr(cutlass.Uint8, scale_flat),
+            _gptr(cutlass.Uint32, buffers[INTERMEDIATE]),
+            buffers["barrier_count"],
+            buffers["barrier_epoch"],
+            buffers["pair_head"],
+            buffers["producers_done"],
+            buffers["all_published"],
+            buffers["task_head"],
+            buffers["task_tail"],
+            _gptr(cutlass.Int32, buffers["task_ready"], 4),
+            _gptr(cutlass.Int32, buffers["task_expert"], 4),
+            _gptr(cutlass.Int32, buffers["task_m_tile"], 4),
+            _gptr(cutlass.Int32, buffers["task_slice_begin"], 4),
+            _gptr(cutlass.Int32, buffers["task_slice_count"], 4),
+            _gptr(cutlass.Int32, buffers["task_valid_rows"], 4),
+            _gptr(cutlass.Int32, buffers["tile_write_count"], 4),
+            runtime.w13_dummy,
+            _gptr(cutlass.Float8E4M3FN, runtime.sentinel),
+            runtime.w2_dummy,
+            _gptr(cutlass.Float8E4M3FN, runtime.sentinel),
+            _gptr(cutlass.Uint8, runtime.w13_scale_mx),
+            _gptr(cutlass.Uint8, runtime.w2_scale_mx),
+            _gptr(cutlass.Uint8, runtime.sentinel),
+            _gptr(cutlass.Uint8, runtime.sentinel),
+            _gptr(cutlass.Uint32, runtime.w13_stream),
+            _gptr(cutlass.Uint32, runtime.w13_sfb),
+            _gptr(cutlass.Uint32, runtime.w2_stream),
+            _gptr(cutlass.Uint32, runtime.w2_sfb),
+            buffers["row_counts"],
+            buffers["expert_write_rows"],
+            buffers["expert_tile_base"],
+            runtime.ones,
+            runtime.ones,
+            runtime.ones,
+            runtime.ones,
+            _gptr(cutlass.Float32, strip_route_view),
+            _gptr(cutlass.Int32, buffers["token_map"], 4),
+            _gptr(cutlass.Float32, buffers["token_weights"], 4),
+            m,
+            routed,
+            routed,
+            layout.region("token_map").shape[0],
+            layout.region("task_ready").shape[0],
+            layout.region("tile_write_count").shape[0],
+            launch_mac,
+            0,
+            int(mode_flags),
+            int(arg_a),
+            int(arg_b),
+            current_cuda_stream(),
+            _gptr(cutlass.Uint8, runtime.zero_lut),
+            _gptr(cutlass.Float16, runtime.scale_component_packed),
+            expert_rate_ptr=_gptr(cutlass.Int32, runtime.expert_rate, 4),
+            w13_expert_base_ptr=_gptr(
+                cutlass.Int64, runtime.w13_expert_base_upload, 8
+            ),
+            w2_expert_base_ptr=_gptr(cutlass.Int64, runtime.w2_expert_base, 8),
+            final_output_ptr=_gptr(cutlass.BFloat16, packed_a),
+        )
+
+    fc1_flags = (
+        P8_MODE_SKIP_REDUCER
+        | (P8_MODE_SKIP_INPUT_PREP if prepacked_input else 0)
+        | P8_MODE_FC1_ONLY
+    )
+    _invoke(fc1_flags, 0, 0)
+
+    def _launch_strip(strip_idx: int) -> None:
+        _invoke(
+            P8_MODE_SKIP_REDUCER | P8_MODE_FC2_STRIP,
+            int(strip_idx),
+            int(tiles_per_strip),
+        )
+
+    return _launch_strip, strip_route_view
+
+
+def _launch_p8_routed_with_mode_flags(
+    runtime: Any,
+    topk_weights: Any,
+    topk_ids: Any,
+    *,
+    scratch: Any,
+    x: Any | None,
+    config: Any | None,
+    reserve_sms: int,
+    prepacked_input: bool,
+    extra_mode_flags: int,
+) -> tuple[Any, bool]:
+    """Invoke ``P8NativeTPMoE`` routed FC1+FC2 with extra runtime ``mode_flags`` (e.g. ``RP2_HIST``)."""
+    if not hasattr(runtime, "_compile") or not hasattr(runtime, "_workspace"):
+        return runtime.run_routed_fc1_fc2(
+            topk_weights,
+            topk_ids,
+            scratch=scratch,
+            x=x,
+            config=config,
+            reserve_sms=reserve_sms,
+            prepacked_input=prepacked_input,
+        )
+    (
+        cutlass,
+        p8_scratch_layout_for,
+        select_arm,
+        _gptr,
+        INTERMEDIATE,
+        ROUTE_OUTPUT,
+        p8_clear_spans,
+        resolve_grid_cap,
+        current_cuda_stream,
+        effective_cooperative_sms,
+        get_visible_sm_count,
+    ) = _import_b12x_p8_internals()
+    m = int(topk_ids.shape[0])
+    spec = runtime.launch_spec(config)
+    materialized, small_m = select_arm(spec, m)
+    arm = runtime._compile(spec, materialized, small_m=small_m, expected_m=m)
+    layout = p8_scratch_layout_for(spec, m)
+    arena = runtime._workspace(scratch, layout)
+    buffers = {name: layout.view(arena, name) for name in layout.names()}
+    packed_a = buffers["packed_a"]
+    scale_flat = buffers["scale_flat"]
+    kernel_output = buffers[ROUTE_OUTPUT]
+    if m == 0:
+        return kernel_output, bool(arm.fp16_route_output)
+    is_rp2, is_m16_1plane, is_m64_prefill = runtime._arm_capabilities(
+        small_m=small_m, materialized=materialized, tile_m=arm.tile_m
+    )
+    skip_all_clear = bool(
+        (runtime.rp2_skip_input_clear and is_rp2)
+        or (not runtime.debug_capture and (is_m16_1plane or is_m64_prefill))
+    )
+    if not skip_all_clear:
+        clear_start = layout.region(INTERMEDIATE).offset if prepacked_input else 0
+        for offset, nbytes in p8_clear_spans(
+            layout, start=clear_start, skip=(ROUTE_OUTPUT,)
+        ):
+            arena.narrow(0, offset, nbytes).zero_()
+    effective_sms = effective_cooperative_sms(
+        runtime.device,
+        reserve_sms,
+        available_sms=get_visible_sm_count(runtime.device),
+    )
+    config_mac = 0 if config is None else config.mac
+    if (is_m16_1plane or is_m64_prefill) and runtime.mac_override is None and not config_mac:
+        launch_mac = effective_sms
+    else:
+        launch_mac = resolve_grid_cap(
+            m,
+            arm=arm.mac,
+            config=config_mac,
+            policy=runtime.grid_policy,
+            pin=runtime.mac_override,
+            max_clusters=effective_sms,
+        )
+    mode_flags = (
+        P8_MODE_SKIP_REDUCER
+        | (P8_MODE_SKIP_INPUT_PREP if prepacked_input else 0)
+        | (int(extra_mode_flags) if is_rp2 else 0)
+    )
+    x_in = packed_a if x is None else x
+    flat_ids = topk_ids.reshape(-1)
+    flat_weights = topk_weights.reshape(-1)
+    arm.compiled(
+        _gptr(cutlass.BFloat16, x_in),
+        _gptr(cutlass.Int32, flat_ids, 4),
+        _gptr(cutlass.Float32, flat_weights, 4),
+        _gptr(cutlass.Float4E2M1FN, packed_a),
+        _gptr(cutlass.Float8E4M3FN, scale_flat),
+        _gptr(cutlass.Uint8, packed_a),
+        _gptr(cutlass.Uint8, scale_flat),
+        _gptr(cutlass.Uint32, buffers[INTERMEDIATE]),
+        buffers["barrier_count"],
+        buffers["barrier_epoch"],
+        buffers["pair_head"],
+        buffers["producers_done"],
+        buffers["all_published"],
+        buffers["task_head"],
+        buffers["task_tail"],
+        _gptr(cutlass.Int32, buffers["task_ready"], 4),
+        _gptr(cutlass.Int32, buffers["task_expert"], 4),
+        _gptr(cutlass.Int32, buffers["task_m_tile"], 4),
+        _gptr(cutlass.Int32, buffers["task_slice_begin"], 4),
+        _gptr(cutlass.Int32, buffers["task_slice_count"], 4),
+        _gptr(cutlass.Int32, buffers["task_valid_rows"], 4),
+        _gptr(cutlass.Int32, buffers["tile_write_count"], 4),
+        runtime.w13_dummy,
+        _gptr(cutlass.Float8E4M3FN, runtime.sentinel),
+        runtime.w2_dummy,
+        _gptr(cutlass.Float8E4M3FN, runtime.sentinel),
+        _gptr(cutlass.Uint8, runtime.w13_scale_mx),
+        _gptr(cutlass.Uint8, runtime.w2_scale_mx),
+        _gptr(cutlass.Uint8, runtime.sentinel),
+        _gptr(cutlass.Uint8, runtime.sentinel),
+        _gptr(cutlass.Uint32, runtime.w13_stream),
+        _gptr(cutlass.Uint32, runtime.w13_sfb),
+        _gptr(cutlass.Uint32, runtime.w2_stream),
+        _gptr(cutlass.Uint32, runtime.w2_sfb),
+        buffers["row_counts"],
+        buffers["expert_write_rows"],
+        buffers["expert_tile_base"],
+        runtime.ones,
+        runtime.ones,
+        runtime.ones,
+        runtime.ones,
+        _gptr(cutlass.Float32, kernel_output),
+        _gptr(cutlass.Int32, buffers["token_map"], 4),
+        _gptr(cutlass.Float32, buffers["token_weights"], 4),
+        m,
+        m * runtime.topk,
+        m * runtime.topk,
+        layout.region("token_map").shape[0],
+        layout.region("task_ready").shape[0],
+        layout.region("tile_write_count").shape[0],
+        launch_mac,
+        0,
+        int(mode_flags),
+        0,
+        0,
+        current_cuda_stream(),
+        _gptr(cutlass.Uint8, runtime.zero_lut),
+        _gptr(cutlass.Float16, runtime.scale_component_packed),
+        expert_rate_ptr=_gptr(cutlass.Int32, runtime.expert_rate, 4),
+        w13_expert_base_ptr=_gptr(cutlass.Int64, runtime.w13_expert_base_upload, 8),
+        w2_expert_base_ptr=_gptr(cutlass.Int64, runtime.w2_expert_base, 8),
+        final_output_ptr=_gptr(cutlass.BFloat16, packed_a),
+    )
+    return kernel_output, bool(arm.fp16_route_output)
+
+
+def _launch_p8_full_with_mode_flags(
+    runtime: Any,
+    x: Any,
+    topk_weights: Any,
+    topk_ids: Any,
+    out: Any,
+    *,
+    scratch: Any,
+    config: Any | None,
+    reserve_sms: int,
+    skip_zero_scatter: bool,
+    extra_mode_flags: int,
+) -> Any:
+    """Invoke ``P8NativeTPMoE`` full path with extra runtime ``mode_flags`` (e.g. ``RP2_HIST``)."""
+    (
+        cutlass,
+        p8_scratch_layout_for,
+        select_arm,
+        _gptr,
+        INTERMEDIATE,
+        ROUTE_OUTPUT,
+        p8_clear_spans,
+        resolve_grid_cap,
+        current_cuda_stream,
+        effective_cooperative_sms,
+        get_visible_sm_count,
+    ) = _import_b12x_p8_internals()
+    m = int(x.shape[0])
+    if m == 0 or (runtime.prefill_chunk_tokens and m > runtime.prefill_chunk_tokens):
+        return runtime(
+            x,
+            topk_weights,
+            topk_ids,
+            out,
+            scratch=scratch,
+            config=config,
+            reserve_sms=reserve_sms,
+            skip_zero_scatter=skip_zero_scatter,
+        )
+    spec = runtime.launch_spec(config)
+    materialized, small_m = select_arm(spec, m)
+    arm = runtime._compile(spec, materialized, small_m=small_m, expected_m=m)
+    is_rp2, _, _ = runtime._arm_capabilities(
+        small_m=small_m, materialized=materialized, tile_m=arm.tile_m
+    )
+    if not is_rp2:
+        return runtime(
+            x,
+            topk_weights,
+            topk_ids,
+            out,
+            scratch=scratch,
+            config=config,
+            reserve_sms=reserve_sms,
+            skip_zero_scatter=skip_zero_scatter,
+        )
+    layout = p8_scratch_layout_for(spec, m)
+    arena = runtime._workspace(scratch, layout)
+    if not runtime.rp2_skip_input_clear:
+        clear_start = layout.region(INTERMEDIATE).offset
+        for offset, nbytes in p8_clear_spans(
+            layout,
+            start=clear_start,
+            skip=(ROUTE_OUTPUT,) if runtime.deterministic_output else (),
+        ):
+            arena.narrow(0, offset, nbytes).zero_()
+    buffers = {name: layout.view(arena, name) for name in layout.names()}
+    kernel_output = buffers[ROUTE_OUTPUT] if runtime.deterministic_output else out
+    effective_sms = effective_cooperative_sms(
+        runtime.device,
+        reserve_sms,
+        available_sms=get_visible_sm_count(runtime.device),
+    )
+    config_mac = 0 if config is None else config.mac
+    launch_mac = resolve_grid_cap(
+        m,
+        arm=arm.mac,
+        config=config_mac,
+        policy=runtime.grid_policy,
+        pin=runtime.mac_override,
+        max_clusters=effective_sms,
+    )
+    flat_ids = topk_ids.reshape(-1)
+    flat_weights = topk_weights.reshape(-1)
+    mode_flags = int(bool(skip_zero_scatter)) | int(extra_mode_flags)
+    arm.compiled(
+        _gptr(cutlass.BFloat16, x),
+        _gptr(cutlass.Int32, flat_ids, 4),
+        _gptr(cutlass.Float32, flat_weights, 4),
+        _gptr(cutlass.Float4E2M1FN, buffers["packed_a"]),
+        _gptr(cutlass.Float8E4M3FN, buffers["scale_flat"]),
+        _gptr(cutlass.Uint8, buffers["packed_a"]),
+        _gptr(cutlass.Uint8, buffers["scale_flat"]),
+        _gptr(cutlass.Uint32, buffers[INTERMEDIATE]),
+        buffers["barrier_count"],
+        buffers["barrier_epoch"],
+        buffers["pair_head"],
+        buffers["producers_done"],
+        buffers["all_published"],
+        buffers["task_head"],
+        buffers["task_tail"],
+        _gptr(cutlass.Int32, buffers["task_ready"], 4),
+        _gptr(cutlass.Int32, buffers["task_expert"], 4),
+        _gptr(cutlass.Int32, buffers["task_m_tile"], 4),
+        _gptr(cutlass.Int32, buffers["task_slice_begin"], 4),
+        _gptr(cutlass.Int32, buffers["task_slice_count"], 4),
+        _gptr(cutlass.Int32, buffers["task_valid_rows"], 4),
+        _gptr(cutlass.Int32, buffers["tile_write_count"], 4),
+        runtime.w13_dummy,
+        _gptr(cutlass.Float8E4M3FN, runtime.sentinel),
+        runtime.w2_dummy,
+        _gptr(cutlass.Float8E4M3FN, runtime.sentinel),
+        _gptr(cutlass.Uint8, runtime.w13_scale_mx),
+        _gptr(cutlass.Uint8, runtime.w2_scale_mx),
+        _gptr(cutlass.Uint8, runtime.sentinel),
+        _gptr(cutlass.Uint8, runtime.sentinel),
+        _gptr(cutlass.Uint32, runtime.w13_stream),
+        _gptr(cutlass.Uint32, runtime.w13_sfb),
+        _gptr(cutlass.Uint32, runtime.w2_stream),
+        _gptr(cutlass.Uint32, runtime.w2_sfb),
+        buffers["row_counts"],
+        buffers["expert_write_rows"],
+        buffers["expert_tile_base"],
+        runtime.ones,
+        runtime.ones,
+        runtime.ones,
+        runtime.ones,
+        _gptr(
+            cutlass.Float32 if runtime.full_coupled else cutlass.BFloat16,
+            kernel_output,
+        ),
+        _gptr(cutlass.Int32, buffers["token_map"], 4),
+        _gptr(cutlass.Float32, buffers["token_weights"], 4),
+        m,
+        m * runtime.topk,
+        m * runtime.topk if runtime.deterministic_output else m,
+        layout.region("token_map").shape[0],
+        layout.region("task_ready").shape[0],
+        layout.region("tile_write_count").shape[0],
+        launch_mac,
+        0,
+        int(mode_flags),
+        0,
+        0,
+        current_cuda_stream(),
+        _gptr(cutlass.Uint8, runtime.zero_lut),
+        _gptr(cutlass.Float16, runtime.scale_component_packed),
+        expert_rate_ptr=_gptr(cutlass.Int32, runtime.expert_rate, 4),
+        w13_expert_base_ptr=_gptr(cutlass.Int64, runtime.w13_expert_base_upload, 8),
+        w2_expert_base_ptr=_gptr(cutlass.Int64, runtime.w2_expert_base, 8),
+        final_output_ptr=_gptr(cutlass.BFloat16, out),
+    )
+    if runtime.deterministic_output and not arm.fp16_route_output:
+        reducer = runtime._compile_full_coupled_reducer(
+            accumulate_output=bool(skip_zero_scatter)
+        )
+        reducer(
+            _gptr(cutlass.Float32, kernel_output),
+            _gptr(cutlass.Float32, flat_weights, 4),
+            _gptr(cutlass.Int32, flat_ids, 4),
+            _gptr(cutlass.BFloat16, out),
+            m,
+            current_cuda_stream(),
+        )
+    return out

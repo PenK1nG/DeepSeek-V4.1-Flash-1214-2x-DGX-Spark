@@ -117,6 +117,7 @@ class SchedulerPriorityConfig:
     default_max_parallel_prefills_on_yield: int = 1
     max_preempting_parallel_prefills: int = 3
     uma_admission_floor_mib: int = 1536
+    uma_alloc_per_1k_tok_mib: float = 32.0
     uma_probe_ttl_s: float = 0.05
     uma_reclaim_cooldown_s: float = 0.5
     uma_idle_max_defer_steps: int = 4
@@ -140,10 +141,13 @@ class SchedulerPriorityConfig:
                 0, _env_int("MAX_PARALLEL_PREFILLS", 1)
             ),
             max_preempting_parallel_prefills=max(
-                1, _env_int("SPARK_MAX_PREEMPTING_PARALLEL_PREFILLS", 3)
+                1, _env_int("SPARK_MAX_PREEMPTING_PARALLEL_prefills".upper(), 3)
             ),
             uma_admission_floor_mib=max(
                 0, _env_int("SPARK_UMA_ADMISSION_FLOOR_MIB", 1536)
+            ),
+            uma_alloc_per_1k_tok_mib=max(
+                0.0, _env_float("SPARK_UMA_ADMISSION_PER_1K_TOK_MIB", 32.0)
             ),
             uma_probe_ttl_s=max(
                 0.0, _env_float("SPARK_UMA_ADMISSION_PROBE_TTL_S", 0.05)
@@ -683,6 +687,68 @@ def reorder_waiting_intra_priority_by_cache(
         _STATS.intra_priority_reorders += 1
         return True
     return False
+
+
+def estimate_waiting_admission_headroom_mib(
+    scheduler: Any,
+    cfg: SchedulerPriorityConfig | None = None,
+) -> float:
+    """Estimate transient GB10 UMA headroom (MiB) needed to admit the next waiting request.
+
+    Projects the incoming chunk's uncached token footprint (clamped to
+    ``max_num_scheduled_tokens`` / ``max_num_batched_tokens``) using
+    ``cfg.uma_alloc_per_1k_tok_mib`` (scaled to 25% when a prefill chunk is
+    already active on the shared workspace pool), ensuring ``avail_mib - projected_mib``
+    stays above ``cfg.uma_admission_floor_mib`` (default 1,536 MiB; set 2,048 MiB with UMA-Saver strip modes).
+    """
+    eff_cfg = cfg or SchedulerPriorityConfig.from_env()
+    rate = float(getattr(eff_cfg, "uma_alloc_per_1k_tok_mib", 32.0) or 0.0)
+    if rate <= 0.0:
+        return 0.0
+    step_budget = int(
+        getattr(
+            scheduler,
+            "max_num_scheduled_tokens",
+            getattr(scheduler, "max_num_batched_tokens", 8320),
+        )
+        or 8320
+    )
+    step_budget = max(256, step_budget)
+    cand_req: Any = None
+    for q_name in ("waiting", "async_kv_waiting", "skipped_waiting"):
+        q = getattr(scheduler, q_name, None)
+        if not q:
+            continue
+        peek_fn = getattr(q, "peek_request", None)
+        if callable(peek_fn):
+            with contextlib.suppress(Exception):
+                cand_req = peek_fn()
+        if cand_req is None:
+            heap_list = getattr(q, "_heap", None)
+            if isinstance(heap_list, list) and heap_list:
+                cand_req = heap_list[0]
+            else:
+                for item in q:
+                    cand_req = item
+                    break
+        if cand_req is not None:
+            break
+    if cand_req is None:
+        return 0.0
+    num_tokens = max(0, int(getattr(cand_req, "num_tokens", 0) or 0))
+    if num_tokens <= 0:
+        return 0.0
+    computed = _get_effective_waiting_computed_tokens(scheduler, cand_req)
+    uncached = max(0, num_tokens - computed)
+    if uncached <= 0:
+        uncached = min(256, num_tokens)
+    chunk_tokens = min(uncached, step_budget)
+    has_active_prefill = any(
+        getattr(r, "is_prefill_chunk", False)
+        for r in getattr(scheduler, "running", ())
+    )
+    eff_rate = rate * (0.25 if has_active_prefill else 1.0)
+    return round((float(chunk_tokens) / 1024.0) * eff_rate, 2)
 
 
 def _admission_is_open(scheduler: Any) -> bool:
@@ -1677,7 +1743,9 @@ def install_scheduler_priority_hook(
                             _STATS.parallel_prefill_priority_preemptions += 1
                         break
 
-            # Proactive GB10 UMA waiting-admission shedding gate (`SPARK_UMA_ADMISSION_FLOOR_MIB`, default 1536 MiB):
+            # Proactive GB10 UMA waiting-admission shedding gate (`SPARK_UMA_ADMISSION_FLOOR_MIB`, default 2048 MiB):
+            # - Allocation-aware: projects transient activation/KV headroom for the incoming waiting chunk
+            #   (`estimate_waiting_admission_headroom_mib`) so `avail_mib - projected_mib >= floor_mib`.
             # - Covers ALL new-admission queues (`waiting`, `async_kv_waiting`, `skipped_waiting`).
             # - When active requests are running, switches `_pause_state` to `PAUSED_NEW` for this step.
             # - When idle (`running == 0` and `kv_holding_waiting == 0`) below floor, runs bounded reclaim
@@ -1695,8 +1763,10 @@ def install_scheduler_priority_hook(
                 and getattr(saved_pause_state, "name", "UNPAUSED") == "UNPAUSED"
                 and _has_any_new_admission_queue(self)
             ):
+                projected_mib = estimate_waiting_admission_headroom_mib(self, cfg)
+                required_floor_mib = float(cfg.uma_admission_floor_mib) + projected_mib
                 avail_mib = read_host_mem_available_mib(ttl_s=cfg.uma_probe_ttl_s)
-                if avail_mib is not None and avail_mib < float(cfg.uma_admission_floor_mib):
+                if avail_mib is not None and avail_mib < required_floor_mib:
                     has_active_work = bool(getattr(self, "running", None)) or bool(
                         getattr(self, "kv_holding_waiting", None)
                     )
@@ -1706,7 +1776,7 @@ def install_scheduler_priority_hook(
                             ttl_s=0.0, force_refresh=True
                         )
 
-                    if avail_mib is not None and avail_mib < float(cfg.uma_admission_floor_mib):
+                    if avail_mib is not None and avail_mib < required_floor_mib:
                         if not has_active_work:
                             now_mono = time.monotonic()
                             streak = int(getattr(self, "_spark_uma_idle_defer_streak", 0) or 0) + 1
@@ -1722,7 +1792,7 @@ def install_scheduler_priority_hook(
                             )
                             if streak >= cfg.uma_idle_max_defer_steps or timed_out:
                                 _reject_one_waiting_on_uma_floor(
-                                    self, avail_mib, cfg.uma_admission_floor_mib
+                                    self, avail_mib, int(round(required_floor_mib))
                                 )
                                 with contextlib.suppress(AttributeError, TypeError):
                                     setattr(self, "_spark_uma_idle_defer_streak", 0)

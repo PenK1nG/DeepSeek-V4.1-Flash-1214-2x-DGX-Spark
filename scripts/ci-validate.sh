@@ -136,7 +136,7 @@ for required_flag in \
   "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin" \
   "--prefill-yield short" \
   "--prefill-yield-limit-s 10" \
-  "MemAvailable < 1280 MiB (poll 0.25s" \
+  "MemAvailable < 1536 MiB (poll 0.25s" \
   "GB10 PMU latch check" \
   '"table_memory":"disk"' \
   '"draft_tensor_parallel_size":2' \
@@ -177,6 +177,26 @@ for required_flag in \
   "SPARK_PRIORITY_AGING_S=30" \
   "SPARK_UMA_ADMISSION_FLOOR_MIB=1536" \
   "SPARK_KV_PEER_PROBE_DEADLINE_MS=150" \
+  "SPARK_V070_L2_ONCE=0" \
+  "SPARK_V070_L2_PERSIST_MB=12" \
+  "SPARK_V070_PREFILL_POOL=0" \
+  "SPARK_V070_COPY_ELISION=0" \
+  "SPARK_V070_RP2_HIST=0" \
+  "SPARK_V070_RESERVE_SMS=0" \
+  "SPARK_V070_OUTPUT_SLICE=0" \
+  "SPARK_V070_ADAPTIVE_TAU=0" \
+  "SPARK_V070_C1_DINKELBACH_RC_SCALE=2.75" \
+  "SPARK_V070_ROW_PRICE=0" \
+  "SPARK_V070_ROW_PRICE_BONUS=0.24" \
+  "SPARK_V070_MTP_FRM=0" \
+  "SPARK_V070_MTP_FRM_CACHEABLE=0" \
+  "SPARK_V070_ENGRAM_RIGHTSIZE=0" \
+  "SPARK_V070_ENGRAM_PAR_QD=0" \
+  "SPARK_V070_INDEX_STRIP=0" \
+  "SPARK_V070_FC2_STRIP=0" \
+  "SPARK_V070_WQA_MESH=0" \
+  "SPARK_V070_COPY_524K=0" \
+  "SPARK_V070_KVPEER_STREAM=0" \
   '"adaptive_verification_single_req_row_cost_scale":1.09375' \
   "SPARK_DSPARK_CHAINED=0" \
   "SPARK_CROSS_SESSION_COPY=0" \
@@ -543,6 +563,10 @@ check_rejected "invalid SPARK_TRELLISMX_DIRECT_ROCE=bogus" SPARK_TRELLISMX_DIREC
 check_rejected "SPARK_TRELLISMX_BANDED_SP_BANDS out of range" SPARK_TRELLISMX_BANDED_SP_BANDS=99
 check_rejected "SPARK_MIXED_PREFILL_CHUNK not multiple of 256" SPARK_MIXED_PREFILL_CHUNK=3000
 check_rejected "ADAPTIVE_VERIFICATION_C1_SCALE out of range" ADAPTIVE_VERIFICATION_C1_SCALE=99.0
+check_rejected "invalid SPARK_V070_L2_ONCE=bogus" SPARK_V070_L2_ONCE=bogus
+check_rejected "invalid SPARK_V070_RESERVE_SMS=3" SPARK_V070_RESERVE_SMS=3
+check_rejected "SPARK_V070_L2_PERSIST_MB out of range" SPARK_V070_L2_PERSIST_MB=99
+check_rejected "SPARK_V070_ENGRAM_PAR_QD out of range" SPARK_V070_ENGRAM_PAR_QD=512
 
 echo "== 5. Static config & regression guards =="
 env_non_comment="$(grep -vE '^[[:space:]]*#' .env.example || true)"
@@ -567,7 +591,7 @@ done
 
 # Open-source hygiene guard: scan the ENTIRE repo (excluding .git, __pycache__, and this guard script)
 if grep -rnIiE --exclude-dir=.git --exclude-dir=__pycache__ --exclude=ci-validate.sh \
-  'volta|sparkforge|yee[_-]|[_-]yee|(^|[^a-z])yee([^a-z]|$)|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|weilan|welion|jiuhuan|卫蓝|九环|jh234|jh50|192\.168\.|10\.10\.1\.|10\.10\.23\.127|172\.19\.1\.|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
+  'volta|sparkforge|yee[_-]|[_-]yee|(^|[^a-z])yee([^a-z]|$)|spark-f960|spark-3a84|spark-741a|spark-aliyun|spark-0302|spark-feee|spark-198|spark-214|spark-118|spark-4307|spark-3203|spark-497f|spark-003b|spark-18f2|spark-f0e7|spark-0527|spark-b665|spark-2313|head_118|worker_214|api_198|weilan|welion|jiuhuan|卫蓝|九环|jh81|jh234|jh50|192\.168\.|10\.10\.1\.|10\.10\.23\.127|172\.19\.1\.|39\.106\.|100\.126\.|recall-dfd64de|/Users/wp|/home/voltaai' \
   . >/dev/null 2>&1; then
   bad "open-source hygiene guard found private host/user/IP/brand leak in repo"
 else
@@ -653,6 +677,12 @@ else
   bad "kvpeer_v062.py --offline-self-test failed"
 fi
 
+if python3 scripts/kvpeer_v070.py --offline-self-test; then
+  ok "kvpeer_v070.py --offline-self-test"
+else
+  bad "kvpeer_v070.py --offline-self-test failed"
+fi
+
 if python3 -m unittest discover -s tests -p "test_repo_offline.py" -v; then
   ok "tests/test_repo_offline.py"
 else
@@ -719,10 +749,22 @@ for v062_suite in test_v062_kernels.py test_v062_kv_recall.py test_v062_sched_sp
   fi
 done
 
-if python3 -c "import sys, unittest; sys.modules['numpy'] = None; sys.modules['torch'] = None; sys.path.insert(0, 'patches'); import spark_ds41_trellismx as pkg; assert pkg.attach_ledger.STACK_VERSION == 'v0.6.2'; suite = unittest.defaultTestLoader.loadTestsFromNames(['tests.test_v062_kernels', 'tests.test_v062_kv_recall', 'tests.test_v062_sched_spec']); res = unittest.TextTestRunner(verbosity=1).run(suite); sys.exit(0 if res.wasSuccessful() else 1)"; then
-  ok "stdlib-only (numpy=None, torch=None) v0.6.2 import & unit suites"
+for v070_suite in test_v070_l2_once.py test_v070_kernels.py test_v070_spec.py test_v070_kv_memory.py; do
+  if [[ -f "tests/${v070_suite}" ]]; then
+    if python3 -m unittest discover -s tests -p "${v070_suite}" -v; then
+      ok "tests/${v070_suite}"
+    else
+      bad "tests/${v070_suite} failed"
+    fi
+  else
+    bad "missing required v0.7.0 test suite tests/${v070_suite}"
+  fi
+done
+
+if python3 -c "import sys, unittest; sys.modules['numpy'] = None; sys.modules['torch'] = None; sys.path.insert(0, 'patches'); import spark_ds41_trellismx as pkg; assert pkg.attach_ledger.STACK_VERSION == 'v0.7.0'; suite = unittest.defaultTestLoader.loadTestsFromNames(['tests.test_v062_kernels', 'tests.test_v062_kv_recall', 'tests.test_v062_sched_spec', 'tests.test_v070_l2_once', 'tests.test_v070_kernels', 'tests.test_v070_spec', 'tests.test_v070_kv_memory']); res = unittest.TextTestRunner(verbosity=1).run(suite); sys.exit(0 if res.wasSuccessful() else 1)"; then
+  ok "stdlib-only (numpy=None, torch=None) v0.6.2 + v0.7.0 import & unit suites"
 else
-  bad "stdlib-only (numpy=None, torch=None) v0.6.2 import & unit suites failed"
+  bad "stdlib-only (numpy=None, torch=None) v0.6.2 + v0.7.0 import & unit suites failed"
 fi
 
 if [[ -f tests/test_trellismx_quantizer.py ]] && python3 -c "import numpy" >/dev/null 2>&1; then

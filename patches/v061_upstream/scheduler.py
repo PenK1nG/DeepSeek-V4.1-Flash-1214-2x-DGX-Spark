@@ -915,7 +915,8 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
             req_index = 0
             while req_index < len(self.running) and token_budget > 0:
                 request = self.running[req_index]
-                if request.request_id in num_scheduled_tokens:
+                request_id = request.request_id
+                if request_id in num_scheduled_tokens:
                     req_index += 1
                     continue
                 if (
@@ -1096,10 +1097,14 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
                 num_new_tokens = self._reserve_prefill_lookahead(
                     request, request.num_computed_tokens, num_new_tokens
                 )
-                if self.policy == SchedulingPolicy.PRIORITY and evictions:
-                    running_encoder_evictions[request_id] = evictions
+                if (
+                    self.policy == SchedulingPolicy.PRIORITY
+                    or _spark_paused_req_id is not None
+                ) and evictions:
+                    running_encoder_evictions[request.request_id] = evictions
 
                 if num_new_tokens == 0:
+                    running_encoder_evictions.pop(request.request_id, None)
                     for input_id in new_cache_hits or ():
                         self.encoder_cache_manager.free_encoder_input(request, input_id)
                     # The request cannot be scheduled because one of the following
@@ -1134,12 +1139,18 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
                     )
                 )
                 if _seg_action == "defer":
+                    running_encoder_evictions.pop(request.request_id, None)
+                    for input_id in new_cache_hits or ():
+                        self.encoder_cache_manager.free_encoder_input(
+                            request, input_id
+                        )
                     _spark_seg_deferred_long = True
                     req_index += 1
                     continue
                 _seg_start_this = _seg_action == "start"
 
                 # Schedule newly needed KV blocks for the request.
+                new_blocks = None
                 with record_function_or_nullcontext("schedule: allocate_slots"):
                     while True:
                         if _seg_start_this:
@@ -1246,6 +1257,7 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
                             break
 
                 if new_blocks is None:
+                    running_encoder_evictions.pop(request.request_id, None)
                     if (
                         self.policy == SchedulingPolicy.PRIORITY
                         and request.status == RequestStatus.PREEMPTED
@@ -1271,7 +1283,6 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
                     _spark_prefill_tokens_scheduled += num_new_tokens
                 else:
                     scheduled_decode_running += 1
-                request_id = request.request_id
                 req_to_new_blocks[request_id] = new_blocks
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
@@ -1445,6 +1456,8 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+                window_loaded = False
+                unrewound_replay_tokens = 0
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -2148,16 +2161,6 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
 
-        self.encoder_cache_manager.restore_unused_evictions(
-            {
-                mm_hash: size
-                for request in preempted_reqs
-                for mm_hash, size in running_encoder_evictions.get(
-                    request.request_id, ()
-                )
-            }
-        )
-
         if (
             _spark_seg_force_start
             and not _spark_seg_started
@@ -2178,6 +2181,16 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
         ):
             _spark_yield_long = False
             _schedule_running_requests(allow_preemption=False)
+
+        self.encoder_cache_manager.restore_unused_evictions(
+            {
+                mm_hash: size
+                for request in preempted_reqs
+                for mm_hash, size in running_encoder_evictions.get(
+                    request.request_id, ()
+                )
+            }
+        )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())

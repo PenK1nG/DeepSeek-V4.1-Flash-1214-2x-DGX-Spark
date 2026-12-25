@@ -33,6 +33,51 @@ from spark_ds41.tilelang import engram_hash as native
 from vllm.v1.worker.workspace import retain_cuda_graph_capture_resource
 
 _FP8_BLOCK_ROWS = 32
+_PLE_CACHE_MAX_LOOKUPS = 4096
+_PLE_DEFAULT_PAR_QD = 256
+
+
+def resolve_v070_engram_rightsize_config(
+    max_tokens: int,
+    owned_cols: int,
+    *,
+    total_cols: int = 24,
+    packed: bool = False,
+    pin_scales: bool = True,
+) -> dict[str, int | bool]:
+    """Resolve Wave-1 ``v0.7.0`` Engram rightsize & parallel lane QD knobs (all default ``0``)."""
+    raw_rs = os.environ.get("SPARK_V070_ENGRAM_RIGHTSIZE", "0").strip().lower()
+    rightsize = raw_rs not in ("", "0", "false", "no", "off")
+
+    raw_qd = os.environ.get("SPARK_V070_ENGRAM_PAR_QD", "0").strip()
+    try:
+        parsed_qd = int(raw_qd, 10) if raw_qd else 0
+    except ValueError:
+        parsed_qd = 0
+    if parsed_qd <= 0:
+        eff_qd = _PLE_DEFAULT_PAR_QD
+    else:
+        clamped_qd = max(16, min(_PLE_DEFAULT_PAR_QD, parsed_qd))
+        eff_qd = 16
+        while (eff_qd << 1) <= clamped_qd and (eff_qd << 1) <= _PLE_DEFAULT_PAR_QD:
+            eff_qd <<= 1
+
+    max_lookups = max(1, int(max_tokens)) * max(1, int(total_cols))
+    max_owned = max(1, int(max_tokens)) * max(1, int(owned_cols))
+    eff_miss_cap = max(
+        _PLE_CACHE_MAX_LOOKUPS,
+        max_owned if rightsize else max_lookups,
+    )
+    omit_scales = bool(rightsize and (not packed) and pin_scales)
+    return {
+        "rightsize_enabled": rightsize,
+        "par_qd_configured": max(0, parsed_qd),
+        "par_qd_effective": eff_qd,
+        "max_lookups": max_lookups,
+        "max_owned_lookups": max_owned,
+        "effective_miss_cap": eff_miss_cap,
+        "omit_scales_slab": omit_scales,
+    }
 
 
 class _PaddedColumnParallelLinear(ColumnParallelLinear):
@@ -904,6 +949,33 @@ class ParallelEngramEmbedding(nn.Module):
         else:
             for path, offset, scale in self._disk_sources:
                 rows.add_source(path, offset, scale=scale)
+        used_packed = bool(
+            ENGRAM_PACKED_DIR
+            or (
+                os.path.exists(prepacked_path)
+                and os.path.getsize(prepacked_path) == expected_bytes
+            )
+        )
+        v070_cfg = resolve_v070_engram_rightsize_config(
+            self.caps.max_tokens,
+            len(owned_columns),
+            packed=used_packed,
+            pin_scales=True,
+        )
+        if v070_cfg["rightsize_enabled"] or v070_cfg["par_qd_configured"]:
+            logger.info(
+                "Engram v0.7.0 rightsize layer=%d tp=%d rank=%d rightsize=%s "
+                "miss_cap=%d (owned=%d/global=%d) omit_scales_slab=%s par_qd=%d",
+                self.caps.layer_id,
+                self.caps.tp_size,
+                self.caps.tp_rank,
+                v070_cfg["rightsize_enabled"],
+                v070_cfg["effective_miss_cap"],
+                v070_cfg["max_owned_lookups"],
+                v070_cfg["max_lookups"],
+                v070_cfg["omit_scales_slab"],
+                v070_cfg["par_qd_effective"],
+            )
         self.disk_rows = rows
         if ENGRAM_TIMELINE:
             _record_timeline(rows, self.caps.tp_rank, self.caps.layer_id)
