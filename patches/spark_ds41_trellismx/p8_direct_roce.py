@@ -272,8 +272,10 @@ static __device__ __forceinline__ void p8_compute_h512_bf16x4(
     const int col = out_block_col + warp * 128 + (lane << 2);
     const int64_t row0 = (int64_t)token * (int64_t)TOPK;
 
-    // Hoist FC2-independent loads (topk_ids, weights, down_svh, shared_ptr) ABOVE
-    // griddepcontrol.wait so PDL overlaps preamble loads with b12x FC2 tail drain.
+    // Hoist ONLY FC2- and stream-independent loads (topk_ids, weights, down_svh)
+    // ABOVE griddepcontrol.wait. shared_ptr MUST be loaded strictly BELOW
+    // griddepcontrol.wait so PDL overlap never speculatively reads shared_out
+    // before prior stream events / side-stream shared_experts producers drain.
     float w_arr[TOPK];
     #pragma unroll
     for (int k = 0; k < TOPK; ++k) {
@@ -287,17 +289,18 @@ static __device__ __forceinline__ void p8_compute_h512_bf16x4(
         p8_ld_global_nc_f16x4_to_f32x4(
             (uint64_t)(scale_component_packed + svh_elem), svh0, svh1, svh2, svh3);
     }
-    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
-    if constexpr (SHARED_MODE == 1 || SHARED_MODE == 2) {
-        const uint64_t sh_ptr =
-            (uint64_t)shared_ptr + 2ULL * ((uint64_t)token * (uint64_t)HIDDEN + (uint64_t)col);
-        p8_ld_global_bf16x4_to_f32x4(sh_ptr, e0, e1, e2, e3);
-    }
 
     if constexpr (USE_PDL_WAIT) {
 #if __CUDA_ARCH__ >= 900
         asm volatile("griddepcontrol.wait;");
 #endif
+    }
+
+    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+    if constexpr (SHARED_MODE == 1 || SHARED_MODE == 2) {
+        const uint64_t sh_ptr =
+            (uint64_t)shared_ptr + 2ULL * ((uint64_t)token * (uint64_t)HIDDEN + (uint64_t)col);
+        p8_ld_global_bf16x4_to_f32x4(sh_ptr, e0, e1, e2, e3);
     }
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -498,7 +501,7 @@ __device__ __forceinline__ void p8_banded_combine_impl(
     const int local_col = local_blk * 512 + warp * 128 + (lane << 2);
 
     uint32_t u01, u23;
-    p8_compute_h512_bf16x4<TOPK, HIDDEN, EXPERTS, INTERMEDIATE, FP16_ROUTES, SHARED_MODE, true>(
+    p8_compute_h512_bf16x4<TOPK, HIDDEN, EXPERTS, INTERMEDIATE, FP16_ROUTES, SHARED_MODE, false>(
         routes_ptr, weights, topk_ids, scale_component_packed, shared_ptr,
         smem, token, out_block_col, warp, lane, u01, u23);
     const int64_t dst_elem =
@@ -743,6 +746,14 @@ class _CompiledP8RoceModule:
     ) -> None:
         if active_m <= 0:
             return
+        if (
+            shared is not None
+            and int(shared_mode) in (1, 2)
+            and (int(shared.data_ptr()) & 7) != 0
+        ):
+            raise ValueError(
+                f"p8_roce shared tensor must be 8-byte aligned, got 0x{int(shared.data_ptr()):x}"
+            )
         dt = "fp16" if fp16_routes else "fp32"
         fn = f"p8_roce_{dt}_sh{int(shared_mode)}"
         grid_x = int(active_m) * (int(hidden) // 512)
@@ -784,6 +795,18 @@ class _CompiledP8RoceModule:
     ) -> None:
         if num_rows <= 0 or num_col_blocks <= 0:
             return
+        if (
+            shared is not None
+            and int(shared_mode) in (1, 2)
+            and (int(shared.data_ptr()) & 7) != 0
+        ):
+            raise ValueError(
+                f"p8_banded shared tensor must be 8-byte aligned, got 0x{int(shared.data_ptr()):x}"
+            )
+        if (int(dst.data_ptr()) & 7) != 0:
+            raise ValueError(
+                f"p8_banded dst tensor must be 8-byte aligned, got 0x{int(dst.data_ptr()):x}"
+            )
         dt = "fp16" if fp16_routes else "fp32"
         fn = f"p8_banded_{dt}_sh{int(shared_mode)}"
         grid_x = int(num_rows) * int(num_col_blocks)
@@ -800,7 +823,9 @@ class _CompiledP8RoceModule:
             ctypes.c_int32(int(num_col_blocks)),
             ctypes.c_int32(int(dst_row_stride_elems)),
         )
-        self._launch(fn, grid_x, c_args, stream_ptr, use_pdl=use_pdl)
+        # Banded combine launches non-PDL (USE_PDL_WAIT=false).
+        _ = use_pdl
+        self._launch(fn, grid_x, c_args, stream_ptr, use_pdl=False)
 
 
 def get_p8_roce_module(

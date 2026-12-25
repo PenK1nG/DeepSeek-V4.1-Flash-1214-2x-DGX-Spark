@@ -40,6 +40,7 @@ _CANDIDATE_BLOCKS = 2048
 _CANDIDATE_BLOCK = 8
 
 _IOTA_CACHE: dict[tuple[str, int, int], Any] = {}
+_NEG_ONE_CACHE: dict[tuple[str, int], Any] = {}
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -73,6 +74,17 @@ def _get_iota_range(device: Any, width: int):
     return t
 
 
+def _get_minus_one(device: Any):
+    import torch
+
+    key = (str(device), int(getattr(device, "index", 0) or 0))
+    t = _NEG_ONE_CACHE.get(key)
+    if t is None:
+        t = torch.full((1,), -1, dtype=torch.int32, device=device)
+        _NEG_ONE_CACHE[key] = t
+    return t
+
+
 def fill_short_iota_indices(
     lengths: Any,
     out_indices: Any,
@@ -88,16 +100,22 @@ def fill_short_iota_indices(
     import torch
 
     dev = out_indices.device
+    neg_one = _get_minus_one(dev)
     lens = lengths[:rows].clamp(min=0, max=topk).unsqueeze(1)  # [rows, 1] int32
     cols = _get_iota_range(dev, topk).unsqueeze(0)  # [1, topk] int32
-    torch.where(cols < lens, cols, -1, out=out_indices[:rows, :topk])
+    torch.where(cols < lens, cols, neg_one, out=out_indices[:rows, :topk])
 
     if candidate_out is not None and candidate_lengths_out is not None:
         n_pos = lengths[:rows].clamp(min=0, max=candidate_blocks * candidate_block_size)
         candidate_lengths_out[:rows].copy_(n_pos)
         n_blks = ((n_pos + (candidate_block_size - 1)) // candidate_block_size).unsqueeze(1)
         bcols = _get_iota_range(dev, candidate_blocks).unsqueeze(0)
-        torch.where(bcols < n_blks, bcols, -1, out=candidate_out[:rows, :candidate_blocks])
+        torch.where(
+            bcols < n_blks,
+            bcols,
+            neg_one,
+            out=candidate_out[:rows, :candidate_blocks],
+        )
 
 
 def install_short_indexer_skip_hook(attn_cls: Any | None = None) -> bool:
@@ -138,6 +156,7 @@ def install_short_indexer_skip_hook(attn_cls: Any | None = None) -> bool:
     ):
         import torch
 
+        bypass_prepared = False
         try:
             if (
                 rows > 0
@@ -165,9 +184,9 @@ def install_short_indexer_skip_hook(attn_cls: Any | None = None) -> bool:
                         ):
                             cand_out = self._candidates[:rows]
                             cand_lens = self._candidate_lens[:rows]
-                        ret_aux = issue_pending_aux()
-                        if ret_aux is not None:
-                            pending_aux = ret_aux
+                        # Complete all validation & iota writes BEFORE invoking
+                        # issue_pending_aux() so a pre-launch fallback into orig_fn
+                        # can never double-issue pending aux work.
                         fill_short_iota_indices(
                             im_lengths,
                             self.topk_indices_buffer,
@@ -176,13 +195,21 @@ def install_short_indexer_skip_hook(attn_cls: Any | None = None) -> bool:
                             candidate_out=cand_out,
                             candidate_lengths_out=cand_lens,
                         )
-                        if pending_aux is not None:
-                            torch.cuda.current_stream(device).wait_stream(pending_aux)
-                            pending_aux = None
-                        _STATS.bypass_calls += 1
-                        return None, None, pending_aux
+                        bypass_prepared = True
         except Exception:
             logger.debug("Short indexer bypass fallback on L%s", getattr(self, "layer_id", "?"), exc_info=True)
+
+        if bypass_prepared:
+            # Past the point of fallback: propagate any auxiliary launch or stream
+            # synchronization error directly rather than swallowing it or passing a no-op.
+            ret_aux = issue_pending_aux()
+            if ret_aux is not None:
+                pending_aux = ret_aux
+            if pending_aux is not None:
+                torch.cuda.current_stream(device).wait_stream(pending_aux)
+                pending_aux = None
+            _STATS.bypass_calls += 1
+            return None, None, pending_aux
 
         _STATS.passthrough_calls += 1
         return orig_fn(

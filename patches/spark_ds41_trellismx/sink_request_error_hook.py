@@ -179,6 +179,10 @@ def install_sink_request_error_hook(
         for req_id, val in list(after_map.items()):
             prev_val = before_snapshot.get(req_id)
             changed = (req_id not in before_snapshot) or (prev_val is not val)
+            if not changed:
+                # Never relabel pre-existing grammar/regex errors already present
+                # in grammar_compile_error_reqs prior to _quarantine_corrupted_sink_outputs.
+                continue
             if err_cls is not None and not isinstance(val, err_cls):
                 typed_err, did_coerce = coerce_to_request_error(
                     val,
@@ -190,7 +194,7 @@ def install_sink_request_error_hook(
                 if did_coerce:
                     coerced_count += 1
                     newly_quarantined.append((str(req_id), str(getattr(typed_err, "message", val))))
-            elif changed and err_cls is not None and isinstance(val, err_cls):
+            elif err_cls is not None and isinstance(val, err_cls):
                 if getattr(val, "code", "") == "numerical_corruption":
                     newly_quarantined.append((str(req_id), str(getattr(val, "message", ""))))
 

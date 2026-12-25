@@ -391,7 +391,7 @@ class EnvTemplateTests(unittest.TestCase):
             "DOCKER_LOG_MAX_SIZE=100m",
             "DOCKER_LOG_MAX_FILE=3",
             "MEMGUARD_ENABLE=1",
-            "MEMGUARD_MIN_AVAIL_MIB=1200",
+            "MEMGUARD_MIN_AVAIL_MIB=1280",
             "MEMGUARD_POLL_SEC=0.25",
             "TRANSPORT_MODE=roce",
             "NCCL_SOCKET_NTHREADS=1",
@@ -408,7 +408,7 @@ class EnvTemplateTests(unittest.TestCase):
             "SPARK_DS41F_ENGRAM_PACKED_DIR=",
             "VLLM_CUDA_PREALLOC_POOL_MIB=0",
             "MAX_CUDAGRAPH_CAPTURE_SIZE=60",
-            "CUDAGRAPH_CAPTURE_SIZES=1,2,4,6,8,12,16,18,24,30,36,42,48,54,60",
+            "CUDAGRAPH_CAPTURE_SIZES=1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,60",
             "PREFILL_LAYER_SEGMENTS_MIN_TOKENS=2048",
             "MAX_MODEL_LEN=524288",
             "MAX_NUM_SEQS=10",
@@ -433,7 +433,7 @@ class EnvTemplateTests(unittest.TestCase):
             "B12X_P8_UNIFORM_GEN2=1",
             "B12X_P8_FC1_PREFILL_CTAS_PER_SM=1",
             "B12X_P8_SELECT_TILE_M32_MAX=256",
-            "SPARK_LM_HEAD_FP8=auto",
+            "SPARK_LM_HEAD_FP8=0",
             "SPARK_ENGRAM_SLRU=1",
             "SPARK_ENGRAM_SLRU_BUDGET_MIB=128",
             "SPARK_TRELLISMX_OVERLAP_SHARED=1",
@@ -461,7 +461,17 @@ class EnvTemplateTests(unittest.TestCase):
             "AUTOSHED_DISARM_RUNNING=4",
             "AUTOSHED_DISARM_HOLD_S=10.0",
             "AUTOSHED_CTRL_PATHS=",
-            "OMP_NUM_THREADS=2",
+            "OMP_NUM_THREADS=1",
+            "OMP_WAIT_POLICY=PASSIVE",
+            "GOMP_SPINCOUNT=0",
+            "SPARK_MIXED_PREFILL_HIGH_C=3",
+            "SPARK_MIXED_PREFILL_CHUNK_HIGH_C=2048",
+            "SPARK_COPY_FIRST_PARTIAL=0",
+            "SPARK_COPY_DRAFTER_DUAL_WINDOW=0",
+            "SPARK_SCHEDULER_POLICY=priority",
+            "SPARK_PRIORITY_AGING_S=30",
+            "SPARK_UMA_ADMISSION_FLOOR_MIB=1536",
+            "SPARK_KV_PEER_PROBE_DEADLINE_MS=150",
             "KV_NVME_ENABLE=",
             "KV_NVME_CAPACITY_GIB=64",
             "KV_NVME_QUEUE_DEPTH=16",
@@ -505,11 +515,29 @@ class EngineeringToolingF4Tests(unittest.TestCase):
         self.assertEqual(rep["schema_version"], 1)
         self.assertIn(rep["overall"], ("ready", "partial", "unavailable"))
         names = {c["name"] for c in rep["checks"]}
+        by_name = {c["name"]: c for c in rep["checks"]}
         self.assertIn("plugin_hook", names)
         self.assertIn("cross_session_copy_hook", names)
         self.assertIn("expert_budget_hook", names)
         self.assertIn("attach_ledger", names)
         self.assertIn("expert_budget_kernel", names)
+        self.assertIn("scheduler_priority_hook", names)
+        self.assertIn("copy_drafter_dual_window_hook", names)
+        self.assertEqual(by_name["scheduler_priority_hook"]["status"], "ready")
+        self.assertEqual(by_name["copy_drafter_dual_window_hook"]["status"], "ready")
+
+    def test_v062_gateways_and_stack_version(self) -> None:
+        import api_gateway_v062
+        import kvpeer_v062
+
+        if str(ROOT / "patches") not in sys.path:
+            sys.path.insert(0, str(ROOT / "patches"))
+        from spark_ds41_trellismx import attach_ledger
+
+        self.assertEqual(attach_ledger.STACK_VERSION, "v0.6.2")
+        self.assertEqual(api_gateway_v062.run_offline_self_test(), 0)
+        kvpeer_res = kvpeer_v062.run_offline_self_test()
+        self.assertEqual(kvpeer_res["status"], "ok")
 
     def test_step_breakdown_interval_math_and_offline_self_test(self) -> None:
         self.assertEqual(step_breakdown.run_offline_self_test(), 0)

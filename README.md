@@ -3,14 +3,19 @@
 <p align="center">
   <b>English</b> · <a href="README_CN.md">简体中文</a>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.6.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.6.0 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.6.2%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.6.2 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
-  <img src="https://img.shields.io/badge/Prefill-7%2C069%20tok%2Fs%20(%2B83%25)-D9534F?style=for-the-badge" alt="7,069 tok/s Prefill (+83%)" />
+  <img src="https://img.shields.io/badge/Prefill-7%2C320%20tok%2Fs%20(%2B90%25)-D9534F?style=for-the-badge" alt="7,320 tok/s Prefill (+90%)" />
   <img src="https://img.shields.io/badge/Decode%20c%3D10-206.9%20tok%2Fs%20(100%25%20Lossless)-8A2BE2?style=for-the-badge" alt="206.9 tok/s c=10 Decode" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
 </p>
 
 Serve **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (763.2B total: 552B MoE CED + 196.6B Engram + 14.2B DSpark MTP + native ViT/Aligner) across **two NVIDIA DGX Sparks** (GB10 `sm_121a`, 2 × 121.69 GiB usable UMA, dual-rail 200GbE ConnectX-7 RoCEv2 or routed TCP-Ring, `TP=2`) — or scale horizontally across **`N` Spark pairs** with **3-Layer Multi-Pair Cache Reuse** — through an OpenAI-compatible API at **full 512K context** and **multimodal text + image + PyAV video**.
+
+- **`v0.6.2` `ExchangeLease` Race-Free `BandedSP`+`PrepackSP` (`7,240–7,320 tok/s` `100/100` Bit-Exact) + Native Priority Preemption (`-65%` Warm-87K TTFT) + `+40.1%` Mixed Decode + `<19 MiB` `mmap` `kvpeer` + `0 ms` Binary Recall (`+908 MiB` Safer UMA):** Silicon-qualified 2-layer `:v0.6.2` overlay (`docker/Dockerfile.v062`, `23` runtime hooks, `off=0, fallbacks=0`, [`RESULTS-V0.6.2.md`](results/RESULTS-V0.6.2.md)):
+  - **100/100 Bit-Exact `7,240–7,320 tok/s` Cold Prefill (`13K` → `464K`):** CUDA-event-fenced `ExchangeLease` + disjoint `DirectMesh` sub-arena `BandedSP` + decoupled `PrepackSP` + Layer-20 `_PausedCandidateSnapshot` (`patches/v061_upstream/`) deliver **`6,217–6,363 tok/s`** at `13K` (`+16.6%..+19.3%` vs `:v0.6.1`), **`7,240–7,320 tok/s`** at `103K–109K` (`+12.2%..+13.4%`), **`7,244 / 7,181 tok/s`** at `180K / 361K`, and **`463.8K` Cold NIAH in `66.76 s` (`6,948 tok/s`) → Hot RAM APC `1.082 s` (`428.6K tok/s`, `99.95%` hit, `PASS`)** with **`0` greedy mismatches (`max_lp0_diff = 0.00000`)** and **`6/6` exact Layer-20 interleaved pause/resume**!
+  - **Native Integer Priority Preemption & `+40.1%` Mixed-Load Decode:** Fixes vLLM RAM prefix blindness (`self.connector is None`) and adds `-10/0/+5/+10` segment & boundary-straddling preemption (`scheduler_priority_hook.py`) + split-lane `api_gateway_v062.py`, cutting `-10` router TTFT **`1.542 → 0.770 s` (`-50.0%`, `3/3 <1.0s`)**, warm `87K` chat TTFT behind active `30K` compaction **`7.176 → 2.529 s` (`-64.8%`, `3/3 <3.0s`)**, and `8,192`-straddling tails **`7.98 → 1.75–2.02 s` (`-75%..-78%`)**; 2-tier dynamic chunking (`8192/4096/2048`) lifts concurrent `c=4` decode during `110K` cold prefill **`+40.1%` (`15.55 → 21.79 tok/s/req`)** and cuts `p95` ITL **`-35.0%` (`206.2 → 134.1 ms`)**!
+  - **`<19 MiB` Zero-Dict `kvpeer_v062.py`, `DS41QHB2` `0 ms`-Stall Binary Recall & `+908 MiB` Rank-0 UMA Floor:** `mmap` `DS41KVI1` peer sidecar indexes `260K` blocks in **`18.16 MiB` `RssAnon`** (passes `--memory 48m` cgroup 300-conn burst at `15.26 MiB`, `0` OOMs); `DS41QHB2` binary recall serves `2,000/2,000` cross-process hits in **`0.149 ms` p50 (`0.00 ms` main-thread stall, `0.461 MiB` snapshot)**; 16-bucket `[1..60]` CUDA graphs + PEP-562 lazy autoload (`-17.3 MiB`/proc) + `OMP_NUM_THREADS=1` + `SPARK_LM_HEAD_FP8=0` (0-ULP BF16) raise Rank-0 worst-case free UMA from `1,084.7 MiB` (`:v0.6.1`) to **`1,777.3–3,859.6 MiB`** (`0` `memguard` trips, `0` reboots, [`bench-v0.6.2-armG-final.json`](results/bench-v0.6.2-armG-final.json), [`quality-gates-v0.6.2.json`](results/quality-gates-v0.6.2.json)).
 
 - **`v0.6.0` Zero-Copy P8 DirectMesh RoCE + Banded SP + Register Prepack + Dynamic Mixed-Prefill (`+83.3%` Prefill / `206.9 tok/s` `c=10` / `7,003 tok/s` @ `396K`, 100% Lossless):** Custom `sm_121a` CUDA kernels fusing `b12x` P8 directly into SparkNet DirectMesh RoCE (`p8_direct_roce.py`, Blackwell PDL, 0-ULP), 10-band overlapped SP reduction (`SPARK_TRELLISMX_BANDED_SP=1`), zero-copy SP-MXFP8 → P8 register prepack (`p8_prepack_input.py`, `-3.20 GB` DRAM / `8192`-tok chunk, `0.415 ms`, **0-ULP bit-exact**), `ADAPTIVE_VERIFICATION_C1_SCALE=1.09375`, dynamic mixed-batch chunking (`SPARK_DYNAMIC_MIXED_PREFILL=1`, `PREFILL_LAYER_SEGMENTS_MIN_TOKENS=2048`), short-context Lightning Indexer bypass, and `CopyFirst` DSpark skip ([`RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md)):
   - **Broke `7,000+ tok/s` Cold Prefill Across `106K`–`396K`:** **`6,242 tok/s`** at `14K` (`+20.3%` vs `v0.5.0`), **`7,044–7,069 tok/s`** at `106K` (**`14.94 s`**!), **`7,040 tok/s`** at `211K` (**`29.998 s`**, `+83.3%` vs `v0.4.3`), and **`395.7K` Cold NIAH in `56.50 s` (`7,003.1 tok/s`) → Hot RAM APC `0.985 s` (`401.8K tok/s`, `99.96%` hit, `PASS`)**!
@@ -47,7 +52,7 @@ Zero-Sync qhash (T=0)        │ JSON COPY=0 101.1 tok/s ███████�
 | **Mixed `c=4` Dec + Cold `110K` PF** (`PF \| Dec/req \| p50`) | `3,094` \| — \| `p99 406ms` | `4,370` \| `11.85` \| `198.8 ms` | **`4,628–4,750`** \| **`16.8–17.7/req`** \| **`139.4–140.8 ms`** | **PF `+8.7%` \| Dec `+49%` \| p50 `-30%`** |
 | **RAM KV & Post-396K Free UMA (Head/Worker)** | `579.2K` · `2.14 / 3.29 GiB` | `741.6K` · `3.63 / 4.87 GiB` | **`741.6K` (`1.41×`) · `3.57 / 4.58 GiB`** | **1-Layer Image · `5/5` Gates PASS** |
 
-*(Full `v0.6.0` Phase 0–2C A/B tables, CUDA 13.5 vs 13.3 comparison & raw JSONs in [`results/RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md); copy-pasteable `curl` & CLI recipes for all 6 speed showcase examples live in [`docs/SPEED_SHOWCASE.md`](docs/SPEED_SHOWCASE.md).)*
+*(Full `v0.6.2` `ExchangeLease` bit-exact ladder, priority preemption, `<19 MiB` `kvpeer_v062` & `DS41QHB2` proofs live in [`results/RESULTS-V0.6.2.md`](results/RESULTS-V0.6.2.md); `v0.6.0` Phase 0–2C A/B tables & CUDA 13.5 vs 13.3 comparison live in [`results/RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md); copy-pasteable `curl` & CLI recipes live in [`docs/SPEED_SHOWCASE.md`](docs/SPEED_SHOWCASE.md).)*
 
 ## Speed Showcase & Real-World Examples (`v0.4.0–v0.5.0` Real Silicon)
 
@@ -111,19 +116,24 @@ cp .env.example .env             # set HEAD_CX7_IP, WORKER_CX7_IP, WORKER_HOST, 
 **Multimodal Production (`ENABLE_VISION=1` + `SLRU=64M`), F4 Engineering Diagnostics & F5 Multi-Pair Router:**
 
 ```bash
-# Multimodal 524K serving (v0.5.0 defaults: M=8320, LPTT=8192, KV=1.20G = 741.6K RAM KV, DirectMesh + AB_FFN + Carveout!)
+# Multimodal 524K serving (conservative 0-ULP repo defaults: priority scheduler, 16-bucket CG [1..60], OMP=1, memguard=1280 MiB)
 ENABLE_VISION=1 ./start.sh serve
+
+# Silicon-qualified v0.6.2 Arm G production preset (7,240–7,320 tok/s 100/100 bit-exact BandedSP+PrepackSP + DualWindow CopyDrafter)
+ENABLE_VISION=1 SPARK_TRELLISMX_BANDED_SP=1 SPARK_TRELLISMX_PREPACK_SP=1 \
+  SPARK_COPY_FIRST_PARTIAL=1 SPARK_COPY_DRAFTER_DUAL_WINDOW=1 SPARK_SCHEDULER_POLICY=priority \
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False,garbage_collection_threshold:0.5 ./start.sh serve
 
 # Low-latency mixed-load preset (cuts mixed c=4 + 110K prefill decode p99 ITL to 183.3 ms, 4.66/5.49 GiB free UMA)
 ENABLE_VISION=1 KV_CACHE_GIB=0.80 MAX_NUM_BATCHED_TOKENS=4224 LONG_PREFILL_TOKEN_THRESHOLD=4096 \
   SPARK_TRELLISMX_AB_FFN=0 ./start.sh serve
 
-./start.sh probe                 # zero-GPU static pre-flight check (14 hook modules / 17 runtime hooks, 6 libs, AST)
+./start.sh probe                 # zero-GPU static pre-flight check (16 hook modules / 23 runtime hooks, 6 libs, AST)
 ./start.sh attach                # live runtime hook ledger via GET /v1/spark/status or SPARK_ATTACH_DIR
-./start.sh seed-recall --paths . # seed hot repo files, tool schemas, or prompt/output pairs into qhash/n-gram (2s reload)
+./start.sh seed-recall --paths . # seed hot repo files, tool schemas, or prompt/output pairs into DS41QHB2 binary recall
 ./start.sh breakdown <traces>    # multi-rank Chrome trace decode-step & critical-path RoCE skew analyzer
 ./start.sh tune --mode plan      # business-workload ablation tuner (plan|run|report|auto -> best.env)
-./start.sh router                # Layer 1 multi-pair prefix-affinity + bounded-load SSE router
+./start.sh router                # Layer 1 multi-pair prefix-affinity + bounded-load SSE router (pair with scripts/kvpeer_v062.py & api_gateway_v062.py)
 ./start.sh autoshed              # hysteresis queue-relief expert_budget daemon (lossless when idle)
 DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # CPU-only CI validation on macOS or Linux
 ```
@@ -136,19 +146,20 @@ DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # CPU-only CI valida
 |---|---|---|
 | `PROFILE` | `ram-3.04bpw` | `ram-3.04bpw` (40L Uniform TrellisMX + 3L DSpark, `M=8320, LPTT=8192, KV=1.20G`) \| `ram-3.14bpw` \| `native-4.25bpw` |
 | `ENABLE_DIRECT_MESH` / `SPARK_TRELLISMX_AB_FFN` | `1` / `1` | `sparknet v0.9.4` Zero-SM DirectMesh RoCE (`VLLM_DISABLE_PYNCCL=1`) + `AB_FFN` overlapped SP prefill |
-| `SPARK_TRELLISMX_DIRECT_ROCE` / `BANDED_SP` / `PREPACK_SP` | `1` / `1` / `1` | **`v0.6.0`:** Zero-copy P8 → DirectMesh PDL (`0`-ULP), 10-band SP overlap, zero-copy SP-MXFP8 register prepack (`7,069 tok/s`) |
-| `SPARK_DYNAMIC_MIXED_PREFILL` / `SHORT_INDEXER_SKIP` / `COPY_FIRST` | `1` / `1` / `1` | **`v0.6.0`:** Dynamic `4096` mixed chunk + `min_tokens=2048` (`+49%` mixed dec), short indexer skip, CopyFirst DSpark skip |
-| `ADAPTIVE_VERIFICATION_ROW_COST` / `C1_SCALE` | `0.08` / `1.09375` | **`v0.6.0`:** GB10 Phase-0 Pareto optimum (`206.9 tok/s` `c=10`, `+12.4%` `c=1`, `0` loss) |
-| `SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS` / `ENABLE_PREFILL_LAYER_SEGMENTS` | `1` / `1` | Reclaims `+1.35 GiB/rank` UMA + 2-layer prefill preemption (`[2..38]`, cuts mixed p99 ITL `-35%`..`-55%`) |
+| `SPARK_TRELLISMX_DIRECT_ROCE` / `BANDED_SP` / `PREPACK_SP` | `1` / `0` / `0` | **`v0.6.2`:** Zero-copy P8 → DirectMesh PDL (`0`-ULP); opt-in `ExchangeLease` 10-band SP + decoupled register prepack (`1`/`1` in qualified Arm G → `7,240–7,320 tok/s`, `100/100` bit-exact) |
+| `SPARK_DYNAMIC_MIXED_PREFILL` / `SHORT_INDEXER_SKIP` / `COPY_FIRST` | `1` / `1` / `1` | **`v0.6.2`:** 2-tier `8192/4096/2048` mixed chunking (`+40.1%` mixed dec, `-35%` p95 ITL), short indexer skip, CopyFirst + opt-in `PARTIAL` & `COPY_DRAFTER_DUAL_WINDOW` (`[0..16,384)` head index) |
+| `SPARK_SCHEDULER_POLICY` / `PRIORITY_AGING_S` / `UMA_ADMISSION_FLOOR_MIB` | `priority` / `30` / `1536` | **`v0.6.2`:** Native `-10/0/+5/+10` priority preemption + RAM prefix-blindness fix (`-64.8%` warm-87K TTFT) + proactive UMA admission guard + `OMP_NUM_THREADS=1` |
+| `ADAPTIVE_VERIFICATION_ROW_COST` / `C1_SCALE` | `0.08` / `1.09375` | **`v0.6.0`:** GB10 Phase-0 Pareto optimum (`206.9 tok/s` `c=10`, `+12.4%` `c=1`, `0` loss) + 16-bucket `[1..60]` CUDA graphs |
+| `SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS` / `ENABLE_PREFILL_LAYER_SEGMENTS` | `1` / `1` | Reclaims `+1.35 GiB/rank` UMA + 2-layer prefill preemption (`[2..38]`, Layer-20 `_PausedCandidateSnapshot` exact) |
 | `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128` (`64` vis) | `1` = ViT + PyAV video (`3/3 PASS` at full `524K` & `KV=1.20G` with `v0.5.0` carveout); `0` = text-only (`SLRU=128 MiB`) |
-| `KV_NVME_ENABLE` / `KV_NVME_SPEC_NAME` | `1` / `TrellisMXNVMeOffloadingSpec` | Zero-dep `io_uring` `O_DIRECT` persistent NVMe 500K KV ring (auto SWA geometry namespace + `POST /v1/kv/prewarm`) |
-| `SPARK_CROSS_SESSION_COPY` / `QHASH` / `NONGREEDY` | `0` / `1` / `1` | Zero-host-sync pinned-ring recall + 4-level `qhash` + lossless `T>0` (`0` = multi-tenant default; `1` = single-tenant `2.85×` boost) |
+| `KV_NVME_ENABLE` / `KV_NVME_SPEC_NAME` | `1` / `TrellisMXNVMeOffloadingSpec` | Zero-dep `io_uring` `O_DIRECT` persistent NVMe 500K KV ring (scheduler-fenced `(job_id, generation, op_id)` + `POST /v1/kv/prewarm`) |
+| `SPARK_CROSS_SESSION_COPY` / `QHASH` / `NONGREEDY` | `0` / `1` / `1` | Zero-host-sync pinned-ring recall + `DS41QHB2` `0 ms`-stall binary snapshots + lossless `T>0` (`0` = multi-tenant default; `1` = single-tenant `2.85×` boost) |
 | `SPARK_EXPERT_BUDGET` / `P` / `CTRL` | `0` / `0.95` / `""` | Opt-in single-CTA `sm_121a` batch hot-expert budget (`0` = 100% lossless default; `CTRL` enables zero-reboot live switching) |
-| `COPY_DRAFTS_MAX_DRAFTS` / `B12X_P8_UNIFORM_GEN2` | `31` / `1` | Sparse 54-graph CopyDrafter=31 (`210.7`/`395.0 tok/s`) + Gen-2 48-SM P8 (`+8%–25.3%`; keep `FC1_PREFILL_CTAS_PER_SM=1`) |
-| `SPARK_LM_HEAD_FP8` / `OVERLAP_SHARED` / `FUSED_SP_DEQUANT` | `auto` / `1` / `1` | Online MXFP8 `lm_head` (`-315 MiB/rank`, `-12.1%` step) + decode `aux_stream` overlap + single-pass SP dequant |
-| `SPARK_KV_SHARED_DIR` / `SPARK_KV_PEER_URLS` / `ROUTER_BACKENDS` | `""` / `""` / `""` | F5 3-layer multi-pair cache reuse: L3 shared KV bind-mount, peer `SKVB` HTTP fetch, and `./start.sh router` (`:8080`) |
+| `COPY_DRAFTS_MAX_DRAFTS` / `B12X_P8_UNIFORM_GEN2` | `31` / `1` | Sparse `CopyDrafter=31` (`210.7`/`395.0 tok/s`) + Gen-2 48-SM P8 (`+8%–25.3%`; keep `FC1_PREFILL_CTAS_PER_SM=1`) |
+| `SPARK_LM_HEAD_FP8` / `OVERLAP_SHARED` / `FUSED_SP_DEQUANT` | `0` / `1` / `1` | **`0` = strict 0-ULP BF16 `lm_head` default** (`auto`/`carveout_mxfp8` opt-in `-315 MiB/rank`) + decode `aux_stream` overlap + single-pass SP dequant |
+| `SPARK_KV_SHARED_DIR` / `SPARK_KV_PEER_URLS` / `ROUTER_BACKENDS` | `""` / `""` / `""` | F5 3-layer multi-pair cache reuse: L3 shared KV, `<19 MiB` `mmap` `scripts/kvpeer_v062.py` (`150 ms` deadline), and `./start.sh router` / `api_gateway_v062.py` |
 | `APISERVER_MODE` / `APISERVER_MEMORY_LIMIT` | `colocated` / `8g` | `offnode` runs CPU `APIServer` (`--memory 8g`) on a 3rd host (`+1.57 GiB` Head UMA); `TRANSPORT_MODE=tcp-ring` for L3 200GbE |
-| `DOCKER_MEMORY_LIMIT` / `MEMGUARD_MIN_AVAIL_MIB` | `112g` / `1200` | Hard cgroup cap + zero-fork `/proc/meminfo` watchdog (`0.25s` poll) guarding GB10 CUDA `nvmap` cgroup bypass |
+| `DOCKER_MEMORY_LIMIT` / `MEMGUARD_MIN_AVAIL_MIB` | `112g` / `1280` | Hard cgroup cap + zero-fork `/proc/meminfo` watchdog (`0.25s` poll, `1280 MiB` floor) guarding GB10 CUDA `nvmap` cgroup bypass |
 
 ---
 
@@ -159,15 +170,15 @@ start.sh, .env.example          Single-entrypoint TP=2 & multi-pair CLI (3 profi
 docs/ARCHITECTURE.md            Empirical quant study, UMA ledger, b12x/NVMe/expert_budget benchmarks, GB10 quirks
 docs/SPEED_SHOWCASE.md          Visual real-silicon speed showcase & copy-pasteable v0.4.0 examples
 docs/MULTI_PAIR_CLUSTER.md      3-layer multi-pair Spark cache reuse, transfer physics & router topologies
-CHANGELOG.md                    Verified v0.1.0 -> v0.4.1 silicon release history & 14h soak summary
-csrc/                           sm_121a CUDA & C++17 io_uring kernels (expert_budget_kernel, kv_nvme_store,
+CHANGELOG.md                    Verified v0.1.0 -> v0.6.2 silicon release history & 14h soak summary
+csrc/                           sm_121a CUDA & C++17 io_uring/mmap kernels (expert_budget_kernel, kv_nvme_store,
                                 engram_lru_cache, b12x_gb10_opt.patch, fused_hadamard_mxfp8, trellismx_viterbi, DS41EPK2)
-patches/                        -1214 encoding patch + 16-hook vLLM/spark-ds41f/b12x runtime stack & F5 L2/L3 sync
+patches/                        -1214 encoding patch + v061_upstream sync + 23-hook vLLM/spark-ds41f/b12x runtime stack
 tools/                          ring_download.py, collect_hessians.py, quantize_trellismx.py, pack_expert_store.py
 scripts/                        benchmark_1214.py, eval_realworld_scenarios.py, spark_probe.py, step_breakdown.py,
-                                spark_tune.py, prefix_router.py, expert_budget_autoshed.py, ci-validate.sh
+                                spark_tune.py, prefix_router.py, api_gateway_v062.py, kvpeer_v062.py, expert_budget_autoshed.py, ci-validate.sh
 evals/, tests/, results/        Quality/NIAH/DSML gate, offline/GPU test suites, raw JSON/MD proof artifacts
-docker/Dockerfile.v06           Reproducible v0.6.0 spark-ds41f-1221 + DirectMesh + P8 DirectRoCE/Prepack + b12x + PyAV container build
+docker/Dockerfile.v062          2-layer BuildKit overlay on :v0.6.0 (ExchangeLease BandedSP/PrepackSP, Priority, kvpeer, DS41QHB2)
 ```
 
 ## License & Credits

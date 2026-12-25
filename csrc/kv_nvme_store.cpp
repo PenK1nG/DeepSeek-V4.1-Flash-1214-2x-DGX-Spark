@@ -193,36 +193,68 @@ struct CudaApi {
     using FnGetLastError    = int (*)();
     using FnGetDevice       = int (*)(int*);
     using FnSetDevice       = int (*)(int);
+    using FnGetDeviceCount  = int (*)(int*);
 
-    void*             handle          = nullptr;
-    FnHostRegister    host_register   = nullptr;
-    FnHostUnregister  host_unregister = nullptr;
-    FnHostGetDevPtr   host_get_dev    = nullptr;
-    FnPtrGetAttrs     ptr_get_attrs   = nullptr;
-    FnMemcpyAsync     memcpy_async    = nullptr;
-    FnStreamCreateFlg stream_create   = nullptr;
-    FnStreamSync      stream_sync     = nullptr;
-    FnStreamDestroy   stream_destroy  = nullptr;
-    FnGetLastError    get_last_error  = nullptr;
-    FnGetDevice       get_device      = nullptr;
-    FnSetDevice       set_device      = nullptr;
-    bool              loaded          = false;
+    void*             handle           = nullptr;
+    FnHostRegister    host_register    = nullptr;
+    FnHostUnregister  host_unregister  = nullptr;
+    FnHostGetDevPtr   host_get_dev     = nullptr;
+    FnPtrGetAttrs     ptr_get_attrs    = nullptr;
+    FnMemcpyAsync     memcpy_async     = nullptr;
+    FnStreamCreateFlg stream_create    = nullptr;
+    FnStreamSync      stream_sync      = nullptr;
+    FnStreamDestroy   stream_destroy   = nullptr;
+    FnGetLastError    get_last_error   = nullptr;
+    FnGetDevice       get_device       = nullptr;
+    FnSetDevice       set_device       = nullptr;
+    FnGetDeviceCount  get_device_count = nullptr;
+    bool              loaded           = false;
 
     static CudaApi& get() {
         static CudaApi inst;
         return inst;
     }
 
-    bool is_device_or_managed_ptr(const void* p) const {
-        if (!loaded || !ptr_get_attrs || !p) return false;
+    // Classify pointer under CUDA runtime:
+    //   1 -> CUDA device or managed pointer (must use cudaMemcpyAsync via pinned bounce)
+    //   0 -> plain host or CUDA-registered host pointer
+    //  -1 -> CUDA runtime / pointer attribute error (MUST fail closed, never std::memcpy)
+    int classify_ptr(const void* p) const {
+        if (!p || !loaded || !ptr_get_attrs) return 0;
         CudaPointerAttrV10 attr{};
         int rc = ptr_get_attrs(&attr, p);
         if (rc != 0) {
-            // Clear sticky CUDA error for plain host pointers on older drivers
             if (get_last_error) (void)get_last_error();
-            return false;
+            return -1;
         }
-        return attr.type == 2 || attr.type == 3;
+        return (attr.type == 2 || attr.type == 3) ? 1 : 0;
+    }
+
+    // Detect GPU presence for fail-closed store open when register_cuda=1:
+    //   1 -> active GPU device present
+    //   0 -> CPU-only environment (no GPU hardware / driver)
+    //  -1 -> GPU device node present or CUDA runtime returned an unexpected error
+    int detect_gpu_presence() const {
+        if (loaded && get_device_count) {
+            int count = 0;
+            int rc = get_device_count(&count);
+            if (rc == 0) {
+                return (count > 0) ? 1 : 0;
+            }
+            // 100 = cudaErrorNoDevice, 35 = cudaErrorInsufficientDriver
+            if (rc == 100 || rc == 35) {
+                if (get_last_error) (void)get_last_error();
+                return 0;
+            }
+            if (get_last_error) (void)get_last_error();
+            return -1;
+        }
+#if defined(__linux__)
+        if (::access("/dev/nvidia0", F_OK) == 0) {
+            return -1;
+        }
+#endif
+        return 0;
     }
 
 private:
@@ -238,18 +270,20 @@ private:
         auto r9 = reinterpret_cast<FnGetLastError>(dlsym(h, "cudaGetLastError"));
         auto r10 = reinterpret_cast<FnGetDevice>(dlsym(h, "cudaGetDevice"));
         auto r11 = reinterpret_cast<FnSetDevice>(dlsym(h, "cudaSetDevice"));
+        auto r12 = reinterpret_cast<FnGetDeviceCount>(dlsym(h, "cudaGetDeviceCount"));
         if (r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8) {
-            host_register   = r1;
-            host_unregister = r2;
-            host_get_dev    = r3;
-            ptr_get_attrs   = r4;
-            memcpy_async    = r5;
-            stream_create   = r6;
-            stream_sync     = r7;
-            stream_destroy  = r8;
-            get_last_error  = r9;
-            get_device      = r10;
-            set_device      = r11;
+            host_register    = r1;
+            host_unregister  = r2;
+            host_get_dev     = r3;
+            ptr_get_attrs    = r4;
+            memcpy_async     = r5;
+            stream_create    = r6;
+            stream_sync      = r7;
+            stream_destroy   = r8;
+            get_last_error   = r9;
+            get_device       = r10;
+            set_device       = r11;
+            get_device_count = r12;
             loaded = true;
             return true;
         }
@@ -351,7 +385,10 @@ public:
             io_uring_queue_exit(&ring_);
             initialized_ = false;
         }
+        aborted_inflight_ = false;
     }
+
+    bool aborted_inflight() const { return aborted_inflight_; }
 
     int run_ops(int fd, std::vector<RwOpState>& ops, uint32_t max_qd, bool is_write, uint64_t* bytes_out) {
         const size_t total = ops.size();
@@ -387,6 +424,7 @@ public:
             int rc = io_uring_submit_and_wait(&ring_, 1);
             if (rc < 0) {
                 if (rc == -EINTR) continue;
+                aborted_inflight_ = true;
                 return rc;
             }
             unsigned head = 0;
@@ -417,7 +455,10 @@ public:
                 for (size_t idx : retries) {
                     if (!enqueue_one(idx)) {
                         int s = io_uring_submit(&ring_);
-                        if (s < 0 && s != -EINTR) return s;
+                        if (s < 0 && s != -EINTR) {
+                            if (in_flight > 0) aborted_inflight_ = true;
+                            return s;
+                        }
                         enqueue_one(idx);
                     }
                 }
@@ -434,6 +475,7 @@ public:
 private:
     struct io_uring ring_{};
     bool initialized_ = false;
+    bool aborted_inflight_ = false;
 };
 
 #else  // Raw Linux io_uring syscalls (zero external dependencies)
@@ -513,7 +555,10 @@ public:
         cq_ptr_ = nullptr;
         if (sq_ptr_) { munmap(sq_ptr_, sring_sz_); sq_ptr_ = nullptr; }
         if (ring_fd_ >= 0) { ::close(ring_fd_); ring_fd_ = -1; }
+        aborted_inflight_ = false;
     }
+
+    bool aborted_inflight() const { return aborted_inflight_; }
 
     int run_ops(int fd, std::vector<RwOpState>& ops, uint32_t max_qd, bool is_write, uint64_t* bytes_out) {
         const size_t total = ops.size();
@@ -572,6 +617,7 @@ public:
             int rc = flush_enter(1);
             if (rc < 0) {
                 if (rc == -EINTR) continue;
+                aborted_inflight_ = true;
                 return rc;
             }
             uint32_t cq_head = *cq_head_;
@@ -603,7 +649,10 @@ public:
                 for (size_t idx : retries) {
                     if (!enqueue_one(idx)) {
                         int s = flush_enter(0);
-                        if (s < 0 && s != -EINTR) return s;
+                        if (s < 0 && s != -EINTR) {
+                            if (in_flight > 0) aborted_inflight_ = true;
+                            return s;
+                        }
                         enqueue_one(idx);
                     }
                 }
@@ -636,6 +685,7 @@ private:
     uint32_t* cq_tail_ = nullptr;
     uint32_t cq_mask_ = 0;
     struct io_uring_cqe* cqes_ = nullptr;
+    bool aborted_inflight_ = false;
 };
 
 #endif  // DS41_HAVE_LIBURING
@@ -647,6 +697,7 @@ public:
     static constexpr int32_t kKind = 3;
     int init(uint32_t) { return 0; }
     void close() {}
+    bool aborted_inflight() const { return false; }
     int run_ops(int fd, std::vector<RwOpState>& ops, uint32_t, bool is_write, uint64_t* bytes_out) {
         uint64_t bytes_done = 0;
         for (auto& r : ops) {
@@ -930,7 +981,13 @@ struct DS41KvStore {
             snap_write_cursor = write_cursor;
             snap_generation   = generation;
         }
-        // index_mu is now RELEASED before CRC32C, write(), fsync(), and rename().
+        // index_mu is now RELEASED before sorting, CRC32C, write(), fsync(), and rename().
+        // Sort ascending by 32B SHA-256 key so mmap readers (`kvpeer_v062` / `DS41KvRoIndex`)
+        // can binary-search directly in-place with zero heap allocation (reserved[0] = 1).
+        std::sort(recs.begin(), recs.end(), [](const PersistedIdxRecord& a, const PersistedIdxRecord& b) {
+            return std::memcmp(a.key, b.key, DS41_KV_KEY_BYTES) < 0;
+        });
+
         PersistedIdxHeader hdr{};
         std::memcpy(hdr.magic, kIdxMagic, 8);
         hdr.version        = kIdxVersion;
@@ -939,6 +996,7 @@ struct DS41KvStore {
         hdr.write_cursor   = snap_write_cursor;
         hdr.generation     = snap_generation;
         hdr.num_entries    = static_cast<uint64_t>(recs.size());
+        hdr.reserved[0]    = 1u;  // kIdxFlagSorted
         hdr.table_crc32c   = recs.empty() ? 0u : crc32c_compute(recs.data(), recs.size() * sizeof(PersistedIdxRecord));
         hdr.header_crc32c  = 0;
         hdr.header_crc32c  = crc32c_compute(&hdr, sizeof(hdr));
@@ -1010,7 +1068,16 @@ struct DS41KvStore {
     // ----- Run io_uring or POSIX fallback -----
     int run_disk_ops(std::vector<RwOpState>& ops, bool is_write, uint64_t* bytes_out) {
         if (!uring_fallback_posix) {
-            return uring.run_ops(fd, ops, queue_depth, is_write, bytes_out);
+            int rc = uring.run_ops(fd, ops, queue_depth, is_write, bytes_out);
+            if (rc < 0 && uring.aborted_inflight()) {
+                // Closing the io_uring fd synchronously cancels/drains any kernel SQEs
+                // so bounce buffers are never referenced after run_disk_ops returns.
+                uring.close();
+                if (uring.init(queue_depth) != 0) {
+                    uring_fallback_posix = true;
+                }
+            }
+            return rc;
         }
         uint64_t total = 0;
         for (auto& r : ops) {
@@ -1094,12 +1161,18 @@ struct DS41KvStore {
                 if (it.seg_count == 1) {
                     const auto& seg = job.segments[it.seg_begin];
                     auto* raw_p = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(seg.ptr));
-                    if (raw_p != nullptr &&
-                        (seg.ptr % block_align) == 0 &&
-                        (seg.size_bytes % block_align) == 0 &&
-                        !(cuda_active && cuda.is_device_or_managed_ptr(raw_p))) {
-                        can_zc = true;
-                        zc_ptr = raw_p;
+                    if (raw_p != nullptr) {
+                        int ptr_cls = cuda_active ? cuda.classify_ptr(raw_p) : 0;
+                        if (ptr_cls < 0) {
+                            first_err = -EFAULT;
+                            break;
+                        }
+                        if (ptr_cls == 0 &&
+                            (seg.ptr % block_align) == 0 &&
+                            (seg.size_bytes % block_align) == 0) {
+                            can_zc = true;
+                            zc_ptr = raw_p;
+                        }
                     }
                 }
 
@@ -1124,8 +1197,16 @@ struct DS41KvStore {
                     for (uint32_t s = 0; s < it.seg_count; ++s) {
                         const auto& seg = job.segments[it.seg_begin + s];
                         const void* src_p = reinterpret_cast<const void*>(static_cast<uintptr_t>(seg.ptr));
-                        if (!src_p || seg.size_bytes == 0) continue;
-                        if (cuda_active && cuda.is_device_or_managed_ptr(src_p)) {
+                        if (!src_p || seg.size_bytes == 0) {
+                            first_err = -EINVAL;
+                            break;
+                        }
+                        int ptr_cls = cuda_active ? cuda.classify_ptr(src_p) : 0;
+                        if (ptr_cls < 0) {
+                            first_err = -EFAULT;
+                            break;
+                        }
+                        if (ptr_cls > 0) {
                             int crc_rc = cuda.memcpy_async(
                                 io_buf + dst_off, src_p, seg.size_bytes, kCudaMemcpyDeviceToHost, cuda_stream);
                             if (crc_rc != 0) {
@@ -1162,15 +1243,17 @@ struct DS41KvStore {
                 i++;
             }
 
-            if (first_err != 0 || wave.empty()) break;
-
+            // Always drain any queued D2H copies into bounce[cur_buf] BEFORE exiting
+            // on error so no in-flight DMA outlives this wave or store teardown.
             if (need_cuda_sync && cuda_stream) {
                 int s_rc = cuda.stream_sync(cuda_stream);
-                if (s_rc != 0) {
+                need_cuda_sync = false;
+                if (s_rc != 0 && first_err == 0) {
                     first_err = -EIO;
-                    break;
                 }
             }
+
+            if (first_err != 0 || wave.empty()) break;
 
             // Compute CRC32C over exact payload bytes before disk write
             for (auto& we : wave) {
@@ -1304,13 +1387,20 @@ struct DS41KvStore {
                 if (it.seg_count == 1) {
                     const auto& seg = job.segments[it.seg_begin];
                     auto* raw_p = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(seg.ptr));
-                    if (raw_p != nullptr &&
-                        (seg.ptr % block_align) == 0 &&
-                        (seg.size_bytes % block_align) == 0 &&
-                        res.entry.aligned_bytes == seg.size_bytes &&
-                        !(cuda_active && cuda.is_device_or_managed_ptr(raw_p))) {
-                        can_zc = true;
-                        zc_ptr = raw_p;
+                    if (raw_p != nullptr) {
+                        int ptr_cls = cuda_active ? cuda.classify_ptr(raw_p) : 0;
+                        if (ptr_cls < 0) {
+                            if (first_err == 0) first_err = -EFAULT;
+                            i++;
+                            continue;
+                        }
+                        if (ptr_cls == 0 &&
+                            (seg.ptr % block_align) == 0 &&
+                            (seg.size_bytes % block_align) == 0 &&
+                            res.entry.aligned_bytes == seg.size_bytes) {
+                            can_zc = true;
+                            zc_ptr = raw_p;
+                        }
                     }
                 }
 
@@ -1364,8 +1454,18 @@ struct DS41KvStore {
                     for (uint32_t s = 0; s < it.seg_count; ++s) {
                         const auto& seg = job.segments[it.seg_begin + s];
                         void* dst_p = reinterpret_cast<void*>(static_cast<uintptr_t>(seg.ptr));
-                        if (!dst_p || seg.size_bytes == 0) continue;
-                        if (cuda_active && cuda.is_device_or_managed_ptr(dst_p)) {
+                        if (!dst_p || seg.size_bytes == 0) {
+                            copy_ok = false;
+                            if (first_err == 0) first_err = -EINVAL;
+                            break;
+                        }
+                        int ptr_cls = cuda_active ? cuda.classify_ptr(dst_p) : 0;
+                        if (ptr_cls < 0) {
+                            copy_ok = false;
+                            if (first_err == 0) first_err = -EFAULT;
+                            break;
+                        }
+                        if (ptr_cls > 0) {
                             int crc_rc = cuda.memcpy_async(
                                 dst_p, we.io_buf + src_off, seg.size_bytes, kCudaMemcpyHostToDevice, cuda_stream);
                             if (crc_rc != 0) {
@@ -1596,6 +1696,16 @@ DS41KvStore* ds41_kv_store_open(const DS41KvConfig* cfg) {
     st->bounce_half_bytes = half_bytes;
 
     int want_cuda = cfg->register_cuda ? 1 : 0;
+    int gpu_presence = want_cuda ? CudaApi::get().detect_gpu_presence() : 0;
+    if (want_cuda && gpu_presence < 0) {
+        // Fail closed when CUDA runtime / device state is broken on a GPU node:
+        // never silently degrade to std::memcpy on device pointers.
+        st->uring.close();
+        ::close(st->fd);
+        delete st;
+        errno = EIO;
+        return nullptr;
+    }
     bool cuda_ok = false;
     if (want_cuda && CudaApi::get().loaded) {
         if (ds41_kv_uma_alloc(half_bytes, 1, &st->bounce[0]) == 0 &&
@@ -1610,6 +1720,15 @@ DS41KvStore* ds41_kv_store_open(const DS41KvConfig* cfg) {
             ds41_kv_uma_free(&st->bounce[0]);
             ds41_kv_uma_free(&st->bounce[1]);
         }
+    }
+    if (want_cuda && gpu_presence > 0 && !cuda_ok) {
+        // Active GPU hardware detected, so failing CUDA bounce registration or stream
+        // creation MUST fail closed rather than risking host memcpy on device pointers.
+        st->uring.close();
+        ::close(st->fd);
+        delete st;
+        errno = EIO;
+        return nullptr;
     }
     if (!cuda_ok) {
         if (ds41_kv_uma_alloc(half_bytes, 0, &st->bounce[0]) != 0 ||
@@ -1698,6 +1817,7 @@ static uint64_t enqueue_flat_batch(
     job.items.resize(count);
     job.segments.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
+        if (ptrs[i] == 0 || sizes[i] == 0) return 0;
         std::memcpy(job.items[i].key.bytes.data(),
                     keys_flat + static_cast<size_t>(i) * DS41_KV_KEY_BYTES,
                     DS41_KV_KEY_BYTES);
@@ -1736,15 +1856,18 @@ static uint64_t enqueue_vbatch(
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t s0 = seg_offsets[i];
         uint32_t s1 = seg_offsets[i + 1];
-        if (s1 < s0 || s1 > total_segs) return 0;
+        if (s1 <= s0 || s1 > total_segs) return 0;
         std::memcpy(job.items[i].key.bytes.data(),
                     keys_flat + static_cast<size_t>(i) * DS41_KV_KEY_BYTES,
                     DS41_KV_KEY_BYTES);
         job.items[i].seg_begin = s0;
         job.items[i].seg_count = s1 - s0;
         uint64_t sum = 0;
-        for (uint32_t s = s0; s < s1; ++s) sum += segments[s].size_bytes;
-        if (sum > UINT32_MAX) return 0;
+        for (uint32_t s = s0; s < s1; ++s) {
+            if (segments[s].ptr == 0 || segments[s].size_bytes == 0) return 0;
+            sum += segments[s].size_bytes;
+        }
+        if (sum == 0 || sum > UINT32_MAX) return 0;
         job.items[i].total_bytes = static_cast<uint32_t>(sum);
     }
     uint64_t jid = store->next_job_id.fetch_add(1, std::memory_order_relaxed);
@@ -1858,6 +1981,377 @@ void ds41_kv_store_get_stats(DS41KvStore* store, DS41KvStats* out_stats) {
     out_stats->backend_kind    = store->uring_fallback_posix ? 3 : UringRwBackend::kKind;
     out_stats->direct_active   = store->direct_active;
     out_stats->cuda_active     = store->cuda_active;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Dict Read-Only mmap Index & O_DIRECT Ring Block Reader (`kvpeer_v062`)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct RoIdxSnapshot {
+    void*    map_base      = nullptr;
+    size_t   map_size      = 0;
+    uint32_t block_align   = kMinBlockAlign;
+    uint64_t capacity_bytes = 0;
+    uint64_t generation    = 0;
+    uint32_t num_entries   = 0;
+    bool     sorted_direct = true;
+    const PersistedIdxRecord* recs = nullptr;
+    std::vector<uint32_t> perm;  // Empty (0 bytes!) when hdr.reserved[0] & 1
+    uint32_t prefix_dir[257]{};
+
+    ~RoIdxSnapshot() {
+        if (map_base && map_base != MAP_FAILED && map_size > 0) {
+            ::munmap(map_base, map_size);
+        }
+    }
+
+    inline const PersistedIdxRecord& record_at(uint32_t rank) const noexcept {
+        return sorted_direct ? recs[rank] : recs[perm[rank]];
+    }
+
+    const PersistedIdxRecord* find_key(const uint8_t* key32) const noexcept {
+        if (!recs || num_entries == 0) return nullptr;
+        const uint32_t b0 = key32[0];
+        uint32_t lo = prefix_dir[b0];
+        uint32_t hi = prefix_dir[b0 + 1];
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            const PersistedIdxRecord& cand = record_at(mid);
+            int cmp = std::memcmp(cand.key, key32, DS41_KV_KEY_BYTES);
+            if (cmp < 0) {
+                lo = mid + 1;
+            } else if (cmp > 0) {
+                hi = mid;
+            } else {
+                return &cand;
+            }
+        }
+        return nullptr;
+    }
+};
+
+inline uint64_t stat_mtime_ns(const struct stat& st) noexcept {
+#if defined(__APPLE__)
+    return static_cast<uint64_t>(st.st_mtimespec.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(st.st_mtimespec.tv_nsec);
+#elif defined(__linux__)
+    return static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(st.st_mtim.tv_nsec);
+#else
+    return static_cast<uint64_t>(st.st_mtime) * 1000000000ULL;
+#endif
+}
+
+}  // namespace
+
+struct DS41KvRoIndex {
+    std::string ring_path;
+    std::string idx_path;
+    int         ring_fd       = -1;
+    int         direct_active = 0;
+
+    std::mutex  mu;
+    uint64_t    last_mtime_ns = 0;
+    uint64_t    last_size     = 0;
+    uint64_t    last_ino      = 0;
+    std::shared_ptr<RoIdxSnapshot> snap;
+
+    void ensure_ring_open_locked() {
+        if (ring_fd >= 0) return;
+#if defined(__linux__) && defined(O_DIRECT)
+        ring_fd = ::open(ring_path.c_str(), O_RDONLY | O_DIRECT);
+        if (ring_fd >= 0) {
+            direct_active = 1;
+            return;
+        }
+#endif
+        ring_fd = ::open(ring_path.c_str(), O_RDONLY);
+        direct_active = 0;
+    }
+};
+
+int ds41_kv_ro_index_refresh(DS41KvRoIndex* ro);
+
+DS41KvRoIndex* ds41_kv_ro_index_open(const char* ring_path) {
+    if (!ring_path || !ring_path[0]) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    auto* ro = new (std::nothrow) DS41KvRoIndex();
+    if (!ro) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    ro->ring_path = ring_path;
+    ro->idx_path  = ro->ring_path + ".idx";
+    (void)ds41_kv_ro_index_refresh(ro);
+    return ro;
+}
+
+void ds41_kv_ro_index_close(DS41KvRoIndex* ro) {
+    if (!ro) return;
+    {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        ro->snap.reset();
+        if (ro->ring_fd >= 0) {
+            ::close(ro->ring_fd);
+            ro->ring_fd = -1;
+        }
+    }
+    delete ro;
+}
+
+int ds41_kv_ro_index_refresh(DS41KvRoIndex* ro) {
+    if (!ro) return -EINVAL;
+    struct stat sb{};
+    if (::stat(ro->idx_path.c_str(), &sb) != 0) {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        ro->snap.reset();
+        ro->last_mtime_ns = 0;
+        ro->last_size     = 0;
+        ro->last_ino      = 0;
+        return -ENOENT;
+    }
+    const uint64_t mtime_ns = stat_mtime_ns(sb);
+    const uint64_t fsize    = static_cast<uint64_t>(sb.st_size);
+    const uint64_t ino      = static_cast<uint64_t>(sb.st_ino);
+
+    {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        if (ro->snap && ro->last_mtime_ns == mtime_ns &&
+            ro->last_size == fsize && ro->last_ino == ino) {
+            return 0;
+        }
+    }
+
+    if (fsize < sizeof(PersistedIdxHeader)) {
+        return -EBADMSG;
+    }
+
+    int ifd = ::open(ro->idx_path.c_str(), O_RDONLY);
+    if (ifd < 0) return -errno;
+
+    struct stat sb_fd{};
+    if (::fstat(ifd, &sb_fd) != 0 || static_cast<uint64_t>(sb_fd.st_size) < sizeof(PersistedIdxHeader)) {
+        ::close(ifd);
+        return -EBADMSG;
+    }
+    const size_t map_len = static_cast<size_t>(sb_fd.st_size);
+    void* base = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, ifd, 0);
+    ::close(ifd);
+    if (base == MAP_FAILED) {
+        return -errno;
+    }
+
+    auto next_snap = std::make_shared<RoIdxSnapshot>();
+    next_snap->map_base = base;
+    next_snap->map_size = map_len;
+
+    PersistedIdxHeader hdr{};
+    std::memcpy(&hdr, base, sizeof(hdr));
+    if (std::memcmp(hdr.magic, kIdxMagic, 8) != 0 ||
+        hdr.version != kIdxVersion ||
+        hdr.block_align < kMinBlockAlign ||
+        (hdr.block_align & (hdr.block_align - 1u)) != 0u ||
+        hdr.capacity_bytes < hdr.block_align ||
+        hdr.num_entries > UINT32_MAX) {
+        return -EBADMSG;
+    }
+
+    PersistedIdxHeader hdr_check = hdr;
+    hdr_check.header_crc32c = 0;
+    if (crc32c_compute(&hdr_check, sizeof(hdr_check)) != hdr.header_crc32c) {
+        return -EBADMSG;
+    }
+
+    const uint64_t expected_bytes =
+        sizeof(PersistedIdxHeader) + hdr.num_entries * sizeof(PersistedIdxRecord);
+    if (map_len < expected_bytes) {
+        return -EBADMSG;
+    }
+
+    const auto* recs = reinterpret_cast<const PersistedIdxRecord*>(
+        static_cast<const uint8_t*>(base) + sizeof(PersistedIdxHeader));
+    const uint32_t n = static_cast<uint32_t>(hdr.num_entries);
+    if (n > 0) {
+        if (crc32c_compute(recs, static_cast<size_t>(n) * sizeof(PersistedIdxRecord)) != hdr.table_crc32c) {
+            return -EBADMSG;
+        }
+    } else if (hdr.table_crc32c != 0u) {
+        return -EBADMSG;
+    }
+
+    bool is_sorted = (hdr.reserved[0] & 1u) != 0u;
+    if (!is_sorted && n > 1) {
+        is_sorted = true;
+        for (uint32_t i = 1; i < n; ++i) {
+            if (std::memcmp(recs[i - 1].key, recs[i].key, DS41_KV_KEY_BYTES) > 0) {
+                is_sorted = false;
+                break;
+            }
+        }
+    } else if (n <= 1) {
+        is_sorted = true;
+    }
+
+    next_snap->block_align    = hdr.block_align;
+    next_snap->capacity_bytes = hdr.capacity_bytes;
+    next_snap->generation     = hdr.generation;
+    next_snap->num_entries    = n;
+    next_snap->recs           = recs;
+    next_snap->sorted_direct  = is_sorted;
+
+    if (!is_sorted) {
+        next_snap->perm.resize(n);
+        for (uint32_t i = 0; i < n; ++i) next_snap->perm[i] = i;
+        std::sort(next_snap->perm.begin(), next_snap->perm.end(),
+                  [recs](uint32_t a, uint32_t b) {
+                      return std::memcmp(recs[a].key, recs[b].key, DS41_KV_KEY_BYTES) < 0;
+                  });
+    }
+
+    // Build 257-entry 1-byte prefix directory (1 KiB) for O(log(N/256)) search
+    uint32_t cur = 0;
+    for (uint32_t b = 0; b < 256u; ++b) {
+        next_snap->prefix_dir[b] = cur;
+        while (cur < n && next_snap->record_at(cur).key[0] == static_cast<uint8_t>(b)) {
+            cur++;
+        }
+    }
+    next_snap->prefix_dir[256] = n;
+#if defined(MADV_DONTNEED)
+    // Release transient file-backed page-cache pages scanned during CRC32C check
+    // so swapping snapshots never retains 2x 16 MiB resident mappings at once.
+    (void)::madvise(base, map_len, MADV_DONTNEED);
+#endif
+
+    {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        ro->ensure_ring_open_locked();
+        ro->snap          = std::move(next_snap);
+        ro->last_mtime_ns = stat_mtime_ns(sb_fd);
+        ro->last_size     = static_cast<uint64_t>(sb_fd.st_size);
+        ro->last_ino      = static_cast<uint64_t>(sb_fd.st_ino);
+    }
+    return 0;
+}
+
+uint64_t ds41_kv_ro_index_count(DS41KvRoIndex* ro) {
+    if (!ro) return 0;
+    std::shared_ptr<RoIdxSnapshot> s;
+    {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        s = ro->snap;
+    }
+    return s ? static_cast<uint64_t>(s->num_entries) : 0ULL;
+}
+
+uint32_t ds41_kv_ro_index_has_batch(
+    DS41KvRoIndex* ro,
+    const uint8_t* keys_flat,
+    uint32_t count,
+    uint8_t* out_present) {
+    if (!ro || !keys_flat || !out_present || count == 0) return 0;
+    std::shared_ptr<RoIdxSnapshot> s;
+    {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        s = ro->snap;
+    }
+    if (!s || s->num_entries == 0) {
+        std::memset(out_present, 0, count);
+        return 0;
+    }
+    uint32_t hits = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* k = keys_flat + static_cast<size_t>(i) * DS41_KV_KEY_BYTES;
+        const PersistedIdxRecord* rec = s->find_key(k);
+        const bool ok = (rec != nullptr &&
+                         rec->aligned_bytes >= rec->payload_bytes &&
+                         rec->offset + rec->aligned_bytes <= s->capacity_bytes);
+        out_present[i] = ok ? 1u : 0u;
+        if (ok) hits++;
+    }
+    return hits;
+}
+
+int64_t ds41_kv_ro_index_read_block(
+    DS41KvRoIndex* ro,
+    const uint8_t* key32,
+    uint8_t* dst_buf,
+    size_t dst_cap) {
+    if (!ro || !key32) return -EINVAL;
+    std::shared_ptr<RoIdxSnapshot> s;
+    int rfd = -1;
+    int direct = 0;
+    {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        ro->ensure_ring_open_locked();
+        s      = ro->snap;
+        rfd    = ro->ring_fd;
+        direct = ro->direct_active;
+    }
+    if (!s || s->num_entries == 0) return -ENOENT;
+    const PersistedIdxRecord* rec = s->find_key(key32);
+    if (!rec) return -ENOENT;
+    if (rec->payload_bytes == 0 ||
+        rec->aligned_bytes < rec->payload_bytes ||
+        (rec->offset % s->block_align) != 0 ||
+        (rec->aligned_bytes % s->block_align) != 0 ||
+        rec->offset + rec->aligned_bytes > s->capacity_bytes) {
+        return -EBADMSG;
+    }
+    if (!dst_buf || dst_cap < rec->payload_bytes) {
+        return (dst_buf == nullptr && dst_cap == 0)
+                   ? static_cast<int64_t>(rec->payload_bytes)
+                   : -ENOSPC;
+    }
+    if (rfd < 0) return -ENOENT;
+
+    // 4 KiB-aligned scratch read buffer for O_DIRECT ring reads (zero page-cache pollution)
+    const size_t aligned_len = static_cast<size_t>(rec->aligned_bytes);
+    void* scratch = nullptr;
+    if (posix_memalign(&scratch, std::max<size_t>(s->block_align, kMinBlockAlign), aligned_len) != 0 || !scratch) {
+        return -ENOMEM;
+    }
+
+    auto* p = static_cast<uint8_t*>(scratch);
+    size_t rem = aligned_len;
+    uint64_t off = rec->offset;
+    while (rem > 0) {
+        ssize_t got = ::pread(rfd, p, rem, static_cast<off_t>(off));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            int err = -errno;
+            std::free(scratch);
+            return err;
+        }
+        if (got == 0) {
+            std::free(scratch);
+            return -EIO;
+        }
+        p += got;
+        off += static_cast<uint64_t>(got);
+        rem -= static_cast<size_t>(got);
+    }
+
+#if defined(__linux__)
+    if (!direct) {
+        (void)::posix_fadvise(rfd, static_cast<off_t>(rec->offset), static_cast<off_t>(aligned_len), POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)direct;
+#endif
+
+    const uint32_t got_crc = crc32c_compute(scratch, rec->payload_bytes);
+    if (got_crc != rec->crc32c) {
+        std::free(scratch);
+        return -EBADMSG;
+    }
+    std::memcpy(dst_buf, scratch, rec->payload_bytes);
+    std::free(scratch);
+    return static_cast<int64_t>(rec->payload_bytes);
 }
 
 }  // extern "C"

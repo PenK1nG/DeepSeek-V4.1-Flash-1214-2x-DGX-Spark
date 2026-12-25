@@ -67,6 +67,27 @@ DEFAULT_SPARSE_VARLEN_BUCKETS: tuple[int, ...] = (
     64,
 )
 
+# Production v0.6.2 16-bucket cap=60 CUDA graph ladder freeing ~270 MiB of GB10
+# UMA vs max=86 dense/tail capture while preserving 1..6 exact single-req DSpark.
+V062_CAP60_16_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    8,
+    10,
+    12,
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    60,
+)
+
 _HOOK_INSTALLED: bool = False
 
 
@@ -104,12 +125,36 @@ class SparseCudaGraphConfig:
     buckets: tuple[int, ...] = DEFAULT_SPARSE_VARLEN_BUCKETS
     tail_stride: int = 16
     exact_up_to_uniform: bool = True
+    explicit_buckets: bool = False
+    max_capture_cap: int | None = None
 
     @classmethod
     def from_env(cls) -> "SparseCudaGraphConfig":
         enabled = _env_bool("SPARK_SPARSE_CUDAGRAPH", True)
         force = _env_bool("SPARK_SPARSE_CUDAGRAPH_FORCE", False)
-        buckets = parse_bucket_csv(os.environ.get("SPARK_SPARSE_CUDAGRAPH_BUCKETS"))
+        raw_sparse = os.environ.get("SPARK_SPARSE_CUDAGRAPH_BUCKETS")
+        raw_cg_sizes = os.environ.get("CUDAGRAPH_CAPTURE_SIZES")
+        if raw_sparse is not None and raw_sparse.strip():
+            buckets = parse_bucket_csv(raw_sparse)
+            explicit_buckets = True
+        elif raw_cg_sizes is not None and raw_cg_sizes.strip():
+            buckets = parse_bucket_csv(raw_cg_sizes)
+            explicit_buckets = True
+        else:
+            buckets = DEFAULT_SPARSE_VARLEN_BUCKETS
+            explicit_buckets = False
+
+        raw_cap = os.environ.get("SPARK_SPARSE_CUDAGRAPH_MAX_TOKENS")
+        if raw_cap is None or not raw_cap.strip():
+            raw_cap = os.environ.get("MAX_CUDAGRAPH_CAPTURE_SIZE")
+        max_cap: int | None = None
+        if raw_cap is not None and raw_cap.strip():
+            parsed_cap = int(raw_cap.strip())
+            if parsed_cap > 0:
+                max_cap = parsed_cap
+        elif explicit_buckets and buckets:
+            max_cap = max(buckets)
+
         stride_raw = os.environ.get("SPARK_SPARSE_CUDAGRAPH_TAIL_STRIDE", "16").strip()
         tail_stride = max(1, int(stride_raw)) if stride_raw else 16
         exact_uniform = _env_bool("SPARK_SPARSE_CUDAGRAPH_EXACT_UNIFORM", True)
@@ -119,6 +164,8 @@ class SparseCudaGraphConfig:
             buckets=buckets,
             tail_stride=tail_stride,
             exact_up_to_uniform=exact_uniform,
+            explicit_buckets=explicit_buckets,
+            max_capture_cap=max_cap,
         )
 
 
@@ -133,21 +180,32 @@ def compute_sparse_varlen_decode_shapes(
     """Compute a compact ``(num_reqs, num_tokens)`` schedule for varlen decode graphs.
 
     Guarantees:
-    - Exact 1-by-1 coverage for ``1 .. min(uniform_query_len, max_capture_tokens)``
-      so standard single-stream adaptive DSpark incurs zero graph padding waste.
-    - Exact coverage for ``decode_query_len`` (when ``<= max_capture_tokens``) so
-      a single-request maximum CopyDrafter-31 burst (32 rows) hits an exact graph.
-    - All configured sparse buckets ``<= upper_cap`` plus ``tail_stride`` multiples
-      beyond the largest bucket up to ``upper_cap``.
-    - Strictly capped to ``min(max_capture_tokens, max_num_reqs * decode_query_len)``.
+    - When ``config.explicit_buckets`` is True (from ``SPARK_SPARSE_CUDAGRAPH_BUCKETS``
+      or ``CUDAGRAPH_CAPTURE_SIZES``), emits ONLY the explicitly configured buckets
+      ``<= upper_cap`` and strictly honors ``MAX_CUDAGRAPH_CAPTURE_SIZE`` /
+      ``max(buckets)`` without injecting ``64, 72, 80, 86`` tail shapes.
+    - Otherwise: exact 1-by-1 coverage for ``1 .. min(uniform_query_len, upper_cap)``,
+      exact coverage for ``decode_query_len``, configured sparse buckets, and
+      ``tail_stride`` multiples up to ``upper_cap``.
     """
     cfg = config or SparseCudaGraphConfig.from_env()
     if max_num_reqs <= 0 or decode_query_len <= 0 or max_capture_tokens <= 0:
         return ()
 
-    upper_cap = min(int(max_capture_tokens), int(max_num_reqs) * int(decode_query_len))
+    effective_max_capture = int(max_capture_tokens)
+    if cfg.max_capture_cap is not None and cfg.max_capture_cap > 0:
+        effective_max_capture = min(effective_max_capture, int(cfg.max_capture_cap))
+
+    upper_cap = min(effective_max_capture, int(max_num_reqs) * int(decode_query_len))
     if upper_cap <= 0:
         return ()
+
+    if cfg.explicit_buckets:
+        token_counts = {int(b) for b in cfg.buckets if 1 <= int(b) <= upper_cap}
+        return tuple(
+            (min(num_tokens, int(max_num_reqs)), num_tokens)
+            for num_tokens in sorted(token_counts)
+        )
 
     base_width = (
         int(uniform_query_len)
@@ -155,7 +213,7 @@ def compute_sparse_varlen_decode_shapes(
         else min(int(decode_query_len), 6)
     )
 
-    token_counts: set[int] = set()
+    token_counts = set()
 
     # 1. Exact 1-by-1 coverage for c=1 standard DSpark adaptive verification (e.g. 1..6)
     if cfg.exact_up_to_uniform:
@@ -254,7 +312,7 @@ def _should_apply_sparse(
 ) -> bool:
     if not cfg.enabled:
         return False
-    if cfg.force_for_narrow:
+    if cfg.force_for_narrow or cfg.explicit_buckets or cfg.max_capture_cap is not None:
         return True
     # Trigger automatically whenever CopyDrafter or Chained DSpark widens
     # decode_query_len beyond the ordinary uniform DSpark width (e.g. > 6).

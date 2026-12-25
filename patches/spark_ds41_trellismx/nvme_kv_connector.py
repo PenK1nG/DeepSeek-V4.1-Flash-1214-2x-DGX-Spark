@@ -42,8 +42,10 @@ Multi-Process Safety Invariant (Head TP0 + Scheduler on Same Node):
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from array import array
+import atexit
+from collections import OrderedDict, deque
+from collections.abc import Collection, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass
@@ -51,6 +53,7 @@ import hashlib
 import http.client
 import json
 import logging
+import mmap
 import os
 from pathlib import Path
 import queue
@@ -58,10 +61,12 @@ import re
 import secrets
 import socket
 import struct
+import sys
 import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
+import weakref
 import zlib
 
 logger = logging.getLogger(__name__)
@@ -173,17 +178,41 @@ _DS41_IDX_HDR_STRUCT = struct.Struct("<8sIIQQQQII8s")
 _DS41_IDX_REC_STRUCT = struct.Struct("<32sQIIIIQ")
 
 
-def _crc32c_pure_py(data: bytes | memoryview) -> int:
-    crc = 0xFFFFFFFF
-    for b in data:
-        crc ^= b
+def _build_crc32c_table() -> tuple[int, ...]:
+    tbl: list[int] = []
+    for i in range(256):
+        c = i
         for _ in range(8):
-            crc = (crc >> 1) ^ (0x82F63B78 if (crc & 1) else 0)
+            c = (0x82F63B78 ^ (c >> 1)) if (c & 1) else (c >> 1)
+        tbl.append(c)
+    return tuple(tbl)
+
+
+_CRC32C_TABLE: tuple[int, ...] = _build_crc32c_table()
+
+
+def _crc32c_pure_py(data: bytes | bytearray | memoryview) -> int:
+    crc = 0xFFFFFFFF
+    tbl = _CRC32C_TABLE
+    mv = data if isinstance(data, memoryview) else memoryview(data)
+    for b in mv.cast("B"):
+        crc = (crc >> 8) ^ tbl[(crc ^ b) & 0xFF]
     return (~crc) & 0xFFFFFFFF
 
 
-def _crc32c_verify_bytes(data: bytes | memoryview) -> int:
-    """Compute Castagnoli CRC32C via ``csrc.kv_nvme_store._crc32c_fast`` or pure Python."""
+def _crc32c_verify_bytes(data: bytes | bytearray | memoryview) -> int:
+    """Compute Castagnoli CRC32C via ``csrc.kv_nvme_store._crc32c_fast`` or table-driven stdlib."""
+    ro_lib = _get_kv_ro_index_lib()
+    if ro_lib is not None:
+        try:
+            mv = data if isinstance(data, memoryview) else memoryview(data)
+            n = mv.nbytes
+            if n == 0:
+                return 0
+            if isinstance(data, bytes):
+                return int(ro_lib.ds41_kv_crc32c(ctypes.c_char_p(data), ctypes.c_size_t(n)))
+        except Exception:
+            pass
     for mod_name in ("csrc.kv_nvme_store", "kv_nvme_store"):
         try:
             mod = __import__(mod_name, fromlist=["_crc32c_fast"])
@@ -195,65 +224,423 @@ def _crc32c_verify_bytes(data: bytes | memoryview) -> int:
     return _crc32c_pure_py(data)
 
 
-class _ReadOnlyRingIndexCache:
-    """Cross-process, lock-free cached reader for local ``DS41KVI1`` ``.idx`` & ``.idx.json`` rings.
+_KV_RO_LIB: Any = None
+_KV_RO_LIB_CHECKED: bool = False
+_KV_RO_LIB_LOCK = threading.Lock()
 
-    Enables Topology A (``SPARK_KV_PEER_URLS`` without ``SPARK_KV_SHARED_DIR``) inside vLLM v1's
-    separate ``APIServer`` OS process AND with native ``libkv_nvme_store.so`` workers. Every
-    block read performs post-``pread`` CRC32C/CRC32 verification so concurrent ring wraps return
-    ``None`` cleanly and never serve torn bytes.
+
+def _get_kv_ro_index_lib() -> Any:
+    """Optional loader for C ``ds41_kv_ro_index_*`` symbols in ``libkv_nvme_store.so``."""
+    global _KV_RO_LIB, _KV_RO_LIB_CHECKED
+    if _KV_RO_LIB_CHECKED:
+        return _KV_RO_LIB
+    with _KV_RO_LIB_LOCK:
+        if _KV_RO_LIB_CHECKED:
+            return _KV_RO_LIB
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates = [
+            os.environ.get("DS41_KV_NVME_LIB", "").strip(),
+            str(repo_root / "csrc" / "build" / "libkv_nvme_store.so"),
+            str(repo_root / "csrc" / "libkv_nvme_store.so"),
+            "/opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so",
+            "/opt/deepseek-v41-1214/csrc/libkv_nvme_store.so",
+            "/usr/local/lib/libkv_nvme_store.so",
+        ]
+        loaded = None
+        for cand in candidates:
+            if not cand or not os.path.isfile(cand):
+                continue
+            try:
+                lib = ctypes.CDLL(cand)
+                lib.ds41_kv_crc32c.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                lib.ds41_kv_crc32c.restype = ctypes.c_uint32
+                if hasattr(lib, "ds41_kv_ro_index_open"):
+                    lib.ds41_kv_ro_index_open.argtypes = [ctypes.c_char_p]
+                    lib.ds41_kv_ro_index_open.restype = ctypes.c_void_p
+                    lib.ds41_kv_ro_index_close.argtypes = [ctypes.c_void_p]
+                    lib.ds41_kv_ro_index_close.restype = None
+                    lib.ds41_kv_ro_index_refresh.argtypes = [ctypes.c_void_p]
+                    lib.ds41_kv_ro_index_refresh.restype = ctypes.c_int
+                    lib.ds41_kv_ro_index_count.argtypes = [ctypes.c_void_p]
+                    lib.ds41_kv_ro_index_count.restype = ctypes.c_uint64
+                    lib.ds41_kv_ro_index_has_batch.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_uint32,
+                        ctypes.c_void_p,
+                    ]
+                    lib.ds41_kv_ro_index_has_batch.restype = ctypes.c_uint32
+                    lib.ds41_kv_ro_index_read_block.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                    ]
+                    lib.ds41_kv_ro_index_read_block.restype = ctypes.c_int64
+                loaded = lib
+                break
+            except OSError:
+                continue
+        _KV_RO_LIB = loaded
+        _KV_RO_LIB_CHECKED = True
+        return loaded
+
+
+class _MmapBinaryIdxView(Mapping[str, tuple[int, int, int, str]]):
+    """Ref-counted zero-dict ``mmap`` view over a ``DS41KVI1`` ``.idx`` file (<1.5 MiB RSS at 260K keys).
+
+    Uses explicit reader leases (``acquire()`` / ``release()`` / ``retire()``) so
+    evicting or refreshing an ``.idx`` snapshot NEVER closes ``self._mm`` while an
+    unlocked reader is mid-lookup.
+    """
+
+    def __init__(
+        self,
+        mm: mmap.mmap | bytes,
+        *,
+        num_entries: int,
+        block_align: int,
+        capacity_bytes: int,
+        sorted_direct: bool,
+        perm: array | None,
+        prefix_dir: array,
+    ) -> None:
+        self._mm = mm
+        self._num_entries = int(num_entries)
+        self.block_align = int(block_align)
+        self.capacity_bytes = int(capacity_bytes)
+        self._sorted_direct = bool(sorted_direct)
+        self._perm = perm
+        self._prefix_dir = prefix_dir
+        self._ref_lock = threading.Lock()
+        self._refs: int = 1
+        self._retired: bool = False
+        self._closed: bool = False
+
+    def _close_mmap_now(self) -> None:
+        mm = self._mm
+        if isinstance(mm, mmap.mmap):
+            try:
+                mm.close()
+            except Exception:
+                pass
+
+    def acquire(self) -> bool:
+        with self._ref_lock:
+            if self._closed or (self._retired and self._refs <= 0):
+                return False
+            self._refs += 1
+            return True
+
+    def release(self) -> None:
+        do_close = False
+        with self._ref_lock:
+            if self._refs > 0:
+                self._refs -= 1
+            if self._retired and self._refs == 0 and not self._closed:
+                self._closed = True
+                do_close = True
+        if do_close:
+            self._close_mmap_now()
+
+    def retire(self) -> None:
+        do_close = False
+        with self._ref_lock:
+            if self._retired:
+                return
+            self._retired = True
+            if self._refs > 0:
+                self._refs -= 1
+            if self._refs == 0 and not self._closed:
+                self._closed = True
+                do_close = True
+        if do_close:
+            self._close_mmap_now()
+
+    def close(self) -> None:
+        self.retire()
+
+    def _rec_offset_for_rank(self, rank: int) -> int:
+        idx = rank if self._sorted_direct or self._perm is None else self._perm[rank]
+        return _DS41_IDX_HDR_STRUCT.size + idx * _DS41_IDX_REC_STRUCT.size
+
+    def _key_at_rank(self, rank: int) -> bytes:
+        if not self.acquire():
+            return b""
+        try:
+            pos = self._rec_offset_for_rank(rank)
+            return bytes(self._mm[pos : pos + 32])
+        finally:
+            self.release()
+
+    def lookup_raw_full(self, sha_raw: bytes) -> tuple[int, int, int, int, str] | None:
+        """Return ``(offset, payload_bytes, aligned_bytes, crc32c, 'crc32c')`` or ``None``."""
+        if len(sha_raw) != 32 or self._num_entries <= 0:
+            return None
+        if not self.acquire():
+            return None
+        try:
+            b0 = sha_raw[0]
+            lo = self._prefix_dir[b0]
+            hi = self._prefix_dir[b0 + 1]
+            mm = self._mm
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                pos = self._rec_offset_for_rank(mid)
+                cand = mm[pos : pos + 32]
+                if cand < sha_raw:
+                    lo = mid + 1
+                elif cand > sha_raw:
+                    hi = mid
+                else:
+                    _k, offset, payload_bytes, aligned_bytes, rec_crc, _flags, _lru = (
+                        _DS41_IDX_REC_STRUCT.unpack_from(mm, pos)
+                    )
+                    return (
+                        int(offset),
+                        int(payload_bytes),
+                        int(aligned_bytes),
+                        int(rec_crc),
+                        "crc32c",
+                    )
+            return None
+        finally:
+            self.release()
+
+    def contains_raw(self, sha_raw: bytes) -> bool:
+        return self.lookup_raw_full(sha_raw) is not None
+
+    def iter_raw_keys(self) -> Iterator[bytes]:
+        if not self.acquire():
+            return
+        try:
+            mm = self._mm
+            hdr = _DS41_IDX_HDR_STRUCT.size
+            rec_sz = _DS41_IDX_REC_STRUCT.size
+            for i in range(self._num_entries):
+                pos = hdr + i * rec_sz
+                yield bytes(mm[pos : pos + 32])
+        finally:
+            self.release()
+
+    def __len__(self) -> int:
+        return self._num_entries
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str) or not is_valid_sha256_hex(key):
+            return False
+        return self.lookup_raw_full(bytes.fromhex(key)) is not None
+
+    def __getitem__(self, key: str) -> tuple[int, int, int, str]:
+        if not is_valid_sha256_hex(key):
+            raise KeyError(key)
+        rec = self.lookup_raw_full(bytes.fromhex(key))
+        if rec is None:
+            raise KeyError(key)
+        offset, payload_bytes, _aligned_bytes, rec_crc, kind = rec
+        return (offset, payload_bytes, rec_crc, kind)
+
+    def __iter__(self) -> Iterator[str]:
+        for raw_k in self.iter_raw_keys():
+            yield raw_k.hex()
+
+
+def _pread_ring_direct_or_dontneed(
+    ring_path: str, offset: int, payload_len: int, aligned_len: int, block_align: int
+) -> bytes | None:
+    """Read ``payload_len`` bytes from ``ring_path`` using ``O_DIRECT`` or ``POSIX_FADV_DONTNEED``."""
+    if payload_len <= 0 or offset < 0:
+        return None
+    align = max(DS41_KV_ODIRECT_ALIGN, int(block_align or DS41_KV_ODIRECT_ALIGN))
+    o_direct = getattr(os, "O_DIRECT", 0)
+    if (
+        o_direct
+        and aligned_len >= payload_len
+        and (offset % align) == 0
+        and (aligned_len % align) == 0
+    ):
+        dfd = -1
+        scratch_mm: mmap.mmap | None = None
+        try:
+            dfd = os.open(str(ring_path), os.O_RDONLY | o_direct)
+            scratch_mm = mmap.mmap(-1, aligned_len, access=mmap.ACCESS_WRITE)
+            # Python 3.8+ os.preadv reads directly into an aligned page-backed mmap buffer!
+            if hasattr(os, "preadv"):
+                got = os.preadv(dfd, [scratch_mm], offset)
+                if got == aligned_len:
+                    return bytes(memoryview(scratch_mm)[:payload_len])
+        except OSError:
+            pass
+        finally:
+            if scratch_mm is not None:
+                try:
+                    scratch_mm.close()
+                except Exception:
+                    pass
+            if dfd >= 0:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+
+    fd = -1
+    try:
+        fd = os.open(str(ring_path), os.O_RDONLY)
+        blob = os.pread(fd, payload_len, offset)
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            adv_off = (offset // align) * align
+            adv_len = ((max(aligned_len, payload_len) + align - 1) // align) * align
+            try:
+                os.posix_fadvise(fd, adv_off, adv_len, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        return blob if len(blob) == payload_len else None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class _ReadOnlyRingIndexCache:
+    """Zero-dict ``mmap`` cached reader for local ``DS41KVI1`` ``.idx`` & ``.idx.json`` rings.
+
+    Eliminates the ~200 MiB 258K-entry Python ``dict`` allocation spike that caused
+    ``kvpeer`` OOMs under 256 MiB container limits while preserving post-``pread``
+    CRC32C/CRC32 verification and ``O_DIRECT`` / ``POSIX_FADV_DONTNEED`` hygiene.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # idx_path_str -> (mtime_ns, size, {sha_hex: (offset, payload_len, crc, crc_kind)})
-        self._cache: dict[str, tuple[int, int, dict[str, tuple[int, int, int, str]]]] = {}
+        # idx_path_str -> (mtime_ns, size, MappingView)
+        self._cache: dict[str, tuple[int, int, Mapping[str, tuple[int, int, int, str]]]] = {}
 
     def _load_binary_idx(
         self, idx_path: Path
-    ) -> dict[str, tuple[int, int, int, str]] | None:
+    ) -> _MmapBinaryIdxView | None:
+        fd = -1
+        mm_obj: mmap.mmap | bytes | None = None
         try:
-            raw = idx_path.read_bytes()
+            fd = os.open(str(idx_path), os.O_RDONLY)
+            st = os.fstat(fd)
+            fsize = int(st.st_size)
+            if fsize < _DS41_IDX_HDR_STRUCT.size:
+                return None
+            if fsize == _DS41_IDX_HDR_STRUCT.size:
+                mm_obj = os.pread(fd, fsize, 0)
+            else:
+                mm_obj = mmap.mmap(fd, fsize, access=mmap.ACCESS_READ)
         except OSError:
             return None
-        if len(raw) < _DS41_IDX_HDR_STRUCT.size:
-            return None
-        (
-            magic,
-            version,
-            _block_align,
-            _capacity_bytes,
-            _write_cursor,
-            _generation,
-            num_entries,
-            table_crc,
-            header_crc,
-            _reserved,
-        ) = _DS41_IDX_HDR_STRUCT.unpack_from(raw, 0)
-        if magic != _DS41_IDX_MAGIC or version != _DS41_IDX_VERSION:
-            return None
-        hdr_zeroed = bytearray(raw[: _DS41_IDX_HDR_STRUCT.size])
-        struct.pack_into("<I", hdr_zeroed, 52, 0)
-        if _crc32c_verify_bytes(hdr_zeroed) != header_crc:
-            return None
-        table = memoryview(raw)[_DS41_IDX_HDR_STRUCT.size :]
-        if len(table) != num_entries * _DS41_IDX_REC_STRUCT.size:
-            return None
-        if num_entries > 0 and _crc32c_verify_bytes(table) != table_crc:
-            return None
-        entries: dict[str, tuple[int, int, int, str]] = {}
-        rec_sz = _DS41_IDX_REC_STRUCT.size
-        for i in range(num_entries):
-            key_raw, offset, payload_bytes, _aligned_bytes, rec_crc, _flags, _lru_seq = (
-                _DS41_IDX_REC_STRUCT.unpack_from(table, i * rec_sz)
+        finally:
+            if fd >= 0:
+                fd_to_close = fd
+                fd = -1
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
+
+        try:
+            (
+                magic,
+                version,
+                block_align,
+                capacity_bytes,
+                _write_cursor,
+                _generation,
+                num_entries,
+                table_crc,
+                header_crc,
+                reserved,
+            ) = _DS41_IDX_HDR_STRUCT.unpack_from(mm_obj, 0)
+            if magic != _DS41_IDX_MAGIC or version != _DS41_IDX_VERSION:
+                if isinstance(mm_obj, mmap.mmap):
+                    mm_obj.close()
+                return None
+            hdr_zeroed = bytearray(mm_obj[: _DS41_IDX_HDR_STRUCT.size])
+            struct.pack_into("<I", hdr_zeroed, 52, 0)
+            if _crc32c_verify_bytes(hdr_zeroed) != header_crc:
+                if isinstance(mm_obj, mmap.mmap):
+                    mm_obj.close()
+                return None
+            expected_len = _DS41_IDX_HDR_STRUCT.size + int(num_entries) * _DS41_IDX_REC_STRUCT.size
+            if len(mm_obj) != expected_len:
+                if isinstance(mm_obj, mmap.mmap):
+                    mm_obj.close()
+                return None
+            if num_entries > 0:
+                mv = memoryview(mm_obj)[_DS41_IDX_HDR_STRUCT.size : expected_len]
+                try:
+                    crc_ok = _crc32c_verify_bytes(mv) == table_crc
+                finally:
+                    mv.release()
+                if not crc_ok:
+                    if isinstance(mm_obj, mmap.mmap):
+                        mm_obj.close()
+                    return None
+            elif table_crc != 0:
+                if isinstance(mm_obj, mmap.mmap):
+                    mm_obj.close()
+                return None
+
+            n = int(num_entries)
+            hdr_sz = _DS41_IDX_HDR_STRUCT.size
+            rec_sz = _DS41_IDX_REC_STRUCT.size
+            sorted_direct = bool(reserved[0] & 1) or n <= 1
+            if not sorted_direct:
+                is_sorted = True
+                prev_k = mm_obj[hdr_sz : hdr_sz + 32]
+                for i in range(1, n):
+                    pos = hdr_sz + i * rec_sz
+                    cur_k = mm_obj[pos : pos + 32]
+                    if prev_k > cur_k:
+                        is_sorted = False
+                        break
+                    prev_k = cur_k
+                sorted_direct = is_sorted
+
+            perm: array | None = None
+            if not sorted_direct:
+                order = list(range(n))
+                order.sort(key=lambda idx: mm_obj[hdr_sz + idx * rec_sz : hdr_sz + idx * rec_sz + 32])
+                perm = array("I", order)
+                del order
+
+            prefix_dir = array("I", [0] * 257)
+            cur = 0
+            if sorted_direct:
+                for b in range(256):
+                    prefix_dir[b] = cur
+                    while cur < n and mm_obj[hdr_sz + cur * rec_sz] == b:
+                        cur += 1
+            else:
+                assert perm is not None
+                for b in range(256):
+                    prefix_dir[b] = cur
+                    while cur < n and mm_obj[hdr_sz + perm[cur] * rec_sz] == b:
+                        cur += 1
+            prefix_dir[256] = n
+
+            return _MmapBinaryIdxView(
+                mm_obj,
+                num_entries=n,
+                block_align=int(block_align),
+                capacity_bytes=int(capacity_bytes),
+                sorted_direct=sorted_direct,
+                perm=perm,
+                prefix_dir=prefix_dir,
             )
-            entries[bytes(key_raw).hex()] = (
-                int(offset),
-                int(payload_bytes),
-                int(rec_crc),
-                "crc32c",
-            )
-        return entries
+        except Exception:
+            if isinstance(mm_obj, mmap.mmap):
+                try:
+                    mm_obj.close()
+                except Exception:
+                    pass
+            return None
 
     def _load_json_idx(
         self, idx_path: Path
@@ -275,7 +662,7 @@ class _ReadOnlyRingIndexCache:
             entries[k_hex.lower()] = (int(rec[0]), int(rec[1]), int(rec[3]), "crc32")
         return entries
 
-    def get_entries(self, ring_path: str) -> dict[str, tuple[int, int, int, str]]:
+    def get_entries(self, ring_path: str) -> Mapping[str, tuple[int, int, int, str]]:
         if not ring_path:
             return {}
         for suffix, is_bin in ((".idx", True), (".idx.json", False)):
@@ -292,36 +679,59 @@ class _ReadOnlyRingIndexCache:
                     return cached[2]
             parsed = self._load_binary_idx(idx_path) if is_bin else self._load_json_idx(idx_path)
             if parsed is not None:
+                to_retire: list[Any] = []
                 with self._lock:
-                    if len(self._cache) > 16:
+                    old = self._cache.get(key_s)
+                    if len(self._cache) > 16 and old is None:
+                        to_retire.extend(view for _, _, view in self._cache.values())
                         self._cache.clear()
+                    elif old is not None and old[2] is not parsed:
+                        to_retire.append(old[2])
                     self._cache[key_s] = (sig[0], sig[1], parsed)
+                for stale_view in to_retire:
+                    retire_fn = getattr(stale_view, "retire", None) or getattr(
+                        stale_view, "close", None
+                    )
+                    if callable(retire_fn):
+                        retire_fn()
                 return parsed
         return {}
+
+    def has_batch_raw(self, ring_path: str, sha_raws: list[bytes]) -> list[bool]:
+        if not ring_path or not sha_raws:
+            return [False] * len(sha_raws)
+        entries = self.get_entries(ring_path)
+        if isinstance(entries, _MmapBinaryIdxView):
+            return [entries.contains_raw(raw_k) for raw_k in sha_raws]
+        if not entries:
+            return [False] * len(sha_raws)
+        return [raw_k.hex() in entries for raw_k in sha_raws]
 
     def read_block(self, ring_path: str, sha_hex: str) -> bytes | None:
         if not ring_path or not is_valid_sha256_hex(sha_hex):
             return None
         entries = self.get_entries(ring_path)
-        rec = entries.get(sha_hex)
-        if rec is None:
-            return None
-        offset, payload_len, expected_crc, crc_kind = rec
+        if isinstance(entries, _MmapBinaryIdxView):
+            full_rec = entries.lookup_raw_full(bytes.fromhex(sha_hex))
+            if full_rec is None:
+                return None
+            offset, payload_len, aligned_len, expected_crc, crc_kind = full_rec
+            block_align = entries.block_align
+        else:
+            rec = entries.get(sha_hex)
+            if rec is None:
+                return None
+            offset, payload_len, expected_crc, crc_kind = rec
+            aligned_len = (
+                (payload_len + DS41_KV_ODIRECT_ALIGN - 1) // DS41_KV_ODIRECT_ALIGN
+            ) * DS41_KV_ODIRECT_ALIGN
+            block_align = DS41_KV_ODIRECT_ALIGN
         if payload_len <= 0 or offset < 0:
             return None
-        fd = -1
-        try:
-            fd = os.open(str(ring_path), os.O_RDONLY)
-            blob = os.pread(fd, payload_len, offset)
-        except OSError:
-            return None
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        if len(blob) != payload_len:
+        blob = _pread_ring_direct_or_dontneed(
+            ring_path, offset, payload_len, aligned_len, block_align
+        )
+        if blob is None or len(blob) != payload_len:
             return None
         actual_crc = (
             _crc32c_verify_bytes(blob)
@@ -417,8 +827,24 @@ def decode_skvb_batch(
 
 _CUDART_LIB: Any = None
 _CUDART_CHECKED: bool = False
+_CUDART_ERROR: bool = False
 _CUDART_LOCK = threading.Lock()
 _CUDA_MEMCPY_DEFAULT: int = 4
+
+
+def _is_torch_cuda_active() -> bool:
+    """Check whether PyTorch CUDA is already active in-process WITHOUT importing torch."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return False
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    is_avail = getattr(cuda_mod, "is_available", None)
+    if not callable(is_avail):
+        return False
+    try:
+        return bool(is_avail())
+    except Exception:
+        return False
 
 
 def _get_cudart() -> Any:
@@ -428,14 +854,18 @@ def _get_cudart() -> Any:
     reports no CUDA driver/device (so host-pointer tests & CPU-only tools work
     cleanly), and returns the loaded ``libcudart`` handle whenever a GPU device
     is present (in which case ``cudaMemcpy`` errors always fail closed).
+    If ``cudaGetDeviceCount`` returns an unexpected CUDA driver/runtime error
+    (other than ``cudaErrorNoDevice=100`` or ``cudaErrorInsufficientDriver=35``),
+    sets ``_CUDART_ERROR = True`` so callers fail closed instead of host-deref!
     """
-    global _CUDART_LIB, _CUDART_CHECKED
+    global _CUDART_LIB, _CUDART_CHECKED, _CUDART_ERROR
     if _CUDART_CHECKED:
         return _CUDART_LIB
     with _CUDART_LOCK:
         if _CUDART_CHECKED:
             return _CUDART_LIB
         loaded = None
+        saw_runtime_err = False
         for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12"):
             try:
                 lib = ctypes.CDLL(lib_name)
@@ -453,7 +883,16 @@ def _get_cudart() -> Any:
                         get_dev_cnt.restype = ctypes.c_int
                         dev_count = ctypes.c_int(0)
                         rc = int(get_dev_cnt(ctypes.byref(dev_count)))
-                        if rc != 0 or dev_count.value <= 0:
+                        if rc == 0:
+                            if dev_count.value <= 0:
+                                loaded = None
+                                break
+                        elif rc in (35, 100):
+                            # 35=cudaErrorInsufficientDriver, 100=cudaErrorNoDevice (CPU host)
+                            loaded = None
+                            break
+                        else:
+                            saw_runtime_err = True
                             loaded = None
                             break
                     except (TypeError, ValueError):
@@ -463,9 +902,15 @@ def _get_cudart() -> Any:
                 break
             except OSError:
                 continue
+        _CUDART_ERROR = saw_runtime_err
         _CUDART_LIB = loaded
         _CUDART_CHECKED = True
         return loaded
+
+
+def _is_cuda_active_or_broken() -> bool:
+    cudart = _get_cudart()
+    return cudart is not None or _CUDART_ERROR or _is_torch_cuda_active()
 
 
 def _copy_segments_to_bytes(
@@ -473,9 +918,10 @@ def _copy_segments_to_bytes(
 ) -> bytes | None:
     """Copy multi-segment KV block (host or CUDA UMA/device ptrs) into contiguous bytes.
 
-    Fail-closed safety invariant: once ``libcudart`` is available, a non-zero
-    ``cudaMemcpy`` error MUST return ``None`` rather than falling back to CPU
-    ``ctypes.string_at`` (which would dereference CUDA device pointers and crash).
+    Fail-closed safety invariant: whenever CUDA is active (or ``cudaGetDeviceCount``
+    reported a runtime error), a missing ``libcudart`` or non-zero ``cudaMemcpy``
+    MUST return ``None`` rather than falling back to CPU ``ctypes.string_at``
+    (which would dereference CUDA device pointers and crash).
     """
     total = sum(int(sz) for _, sz in segments)
     if total <= 0:
@@ -505,7 +951,8 @@ def _copy_segments_to_bytes(
                 return None
             pos += sz_i
         return bytes(buf)
-    if not allow_host_fallback:
+    if _CUDART_ERROR or _is_torch_cuda_active() or not allow_host_fallback:
+        logger.error("CUDA runtime active/broken without usable cudaMemcpy; refusing host deref fallback")
         return None
     return b"".join(ctypes.string_at(int(ptr), int(sz)) for ptr, sz in segments if int(sz) > 0)
 
@@ -515,9 +962,9 @@ def _copy_bytes_to_segments(
 ) -> bool:
     """Scatter contiguous bytes back into multi-segment KV pointers (host or CUDA).
 
-    Fail-closed safety invariant: once ``libcudart`` is available, a non-zero
-    ``cudaMemcpy`` error MUST return ``False`` rather than falling back to CPU
-    ``ctypes.memmove`` (which would dereference CUDA device pointers and crash).
+    Fail-closed safety invariant: whenever CUDA is active (or ``cudaGetDeviceCount``
+    reported a runtime error), a missing ``libcudart`` or non-zero ``cudaMemcpy``
+    MUST return ``False`` rather than falling back to CPU ``ctypes.memmove``.
     """
     total = sum(int(sz) for _, sz in segments)
     if len(blob) != total:
@@ -549,7 +996,8 @@ def _copy_bytes_to_segments(
                 return False
             pos += sz_i
         return True
-    if not allow_host_fallback:
+    if _CUDART_ERROR or _is_torch_cuda_active() or not allow_host_fallback:
+        logger.error("CUDA runtime active/broken without usable cudaMemcpy; refusing host memmove fallback")
         return False
     pos = 0
     for ptr, sz in segments:
@@ -655,6 +1103,7 @@ class _PeerHttpPool:
         for attempt in range(2):
             conn, from_pool = self._acquire()
             reusable = False
+            released = False
             try:
                 if conn.sock is None:
                     conn.connect()
@@ -680,6 +1129,7 @@ class _PeerHttpPool:
                     and has_len_or_chunked
                 )
                 self._release(conn, reusable)
+                released = True
                 if not (200 <= status < 300):
                     raise OSError(f"HTTP {status} from {self.host}:{self.port}{full_path}")
                 return status, data
@@ -690,12 +1140,16 @@ class _PeerHttpPool:
                 BrokenPipeError,
                 ConnectionResetError,
             ):
-                self._release(conn, False)
+                if not released:
+                    self._release(conn, False)
+                    released = True
                 if from_pool and attempt == 0:
                     continue
                 raise
             except Exception:
-                self._release(conn, False)
+                if not released:
+                    self._release(conn, False)
+                    released = True
                 raise
         raise OSError(f"Failed POST {full_path} to {self.host}:{self.port}")
 
@@ -791,6 +1245,7 @@ class SharedTierKVClient:
         )
 
         self._lock = threading.Lock()
+        self._tier_generation: int = 0
         self._peer_failures: dict[str, int] = {u: 0 for u in self.peer_urls}
         self._peer_backoff_until: dict[str, float] = {u: 0.0 for u in self.peer_urls}
         # sha_hex -> (owner_peer_indices, expires_at, confirmed_miss)
@@ -821,6 +1276,7 @@ class SharedTierKVClient:
         self.peer_fetch_fallback_hits = 0
         self.peer_fetch_missing = 0
         self.crc_errors = 0
+        self.l3_corrupt_unlinked = 0
         self.promoted_to_local_nvme = 0
 
     @classmethod
@@ -863,7 +1319,13 @@ class SharedTierKVClient:
 
     def clear_peer_cache(self) -> None:
         with self._lock:
+            self._tier_generation += 1
             self._peer_has_cache.clear()
+
+    def invalidate_key(self, sha_bytes: bytes) -> None:
+        if len(sha_bytes) == 32:
+            with self._lock:
+                self._peer_has_cache.pop(sha_bytes.hex(), None)
 
     def close(self) -> None:
         pool = self._probe_pool
@@ -895,7 +1357,20 @@ class SharedTierKVClient:
         if target is None:
             return False
         if target.is_file():
-            return True
+            try:
+                existing = decode_skv3_block(target.read_bytes(), verify_crc=self.verify_crc)
+            except OSError:
+                existing = None
+            if existing is not None:
+                return True
+            # Existing file is corrupt/truncated -> unlink and self-heal atomically below
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._lock:
+                self.crc_errors += 1
+                self.l3_corrupt_unlinked += 1
         node_tag = re.sub(
             r"[^A-Za-z0-9_-]",
             "_",
@@ -933,8 +1408,13 @@ class SharedTierKVClient:
             return None
         payload = decode_skv3_block(raw, verify_crc=self.verify_crc)
         if payload is None:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
             with self._lock:
                 self.crc_errors += 1
+                self.l3_corrupt_unlinked += 1
             return None
         with self._lock:
             self.l3_hits += 1
@@ -962,7 +1442,11 @@ class SharedTierKVClient:
             self.peer_errors += 1
             fails = self._peer_failures.get(url, 0) + 1
             self._peer_failures[url] = fails
-            if fails >= 3:
+            if fails == 3:
+                self._peer_backoff_until[url] = time.monotonic() + 2.0
+            elif fails == 4:
+                self._peer_backoff_until[url] = time.monotonic() + 5.0
+            elif fails >= 5:
                 self._peer_backoff_until[url] = time.monotonic() + 15.0
 
     def _headers(self, *, content_type: str = "application/json") -> dict[str, str]:
@@ -986,9 +1470,10 @@ class SharedTierKVClient:
             data = json.loads(raw.decode("utf-8"))
             self._record_peer_ok(peer_url)
             present = data.get("present") if isinstance(data, dict) else None
+            unconfirmed = bool(isinstance(data, dict) and data.get("unconfirmed"))
             if isinstance(present, list):
-                return peer_idx, {str(x).lower() for x in present}, True
-            return peer_idx, set(), True
+                return peer_idx, {str(x).lower() for x in present}, (not unconfirmed)
+            return peer_idx, set(), (not unconfirmed)
         except Exception:
             self._record_peer_err(peer_url)
             return peer_idx, set(), False
@@ -1009,6 +1494,7 @@ class SharedTierKVClient:
         to_query: list[tuple[bytes, str]] = []
         seen_hex: set[str] = set()
         with self._lock:
+            start_tier_gen = self._tier_generation
             for sha in sha_keys:
                 if len(sha) != 32:
                     continue
@@ -1062,20 +1548,23 @@ class SharedTierKVClient:
 
             done_at = time.monotonic()
             with self._lock:
-                if len(self._peer_has_cache) > 32_768:
+                gen_valid = self._tier_generation == start_tier_gen
+                if gen_valid and len(self._peer_has_cache) > 32_768:
                     self._peer_has_cache.clear()
                 for sha, sha_hex in chunk:
                     owners = tuple(sorted(peer_hits[sha_hex]))
                     if owners:
-                        self._peer_has_cache[sha_hex] = (
-                            owners,
-                            done_at + self.peer_hit_ttl_s,
-                            False,
-                        )
+                        if gen_valid:
+                            self._peer_has_cache[sha_hex] = (
+                                owners,
+                                done_at + self.peer_hit_ttl_s,
+                                False,
+                            )
                         results[sha] = (owners, True)
                     else:
                         ttl = self.peer_miss_ttl_s if all_ok else 0.25
-                        self._peer_has_cache[sha_hex] = ((), done_at + ttl, all_ok)
+                        if gen_valid:
+                            self._peer_has_cache[sha_hex] = ((), done_at + ttl, all_ok)
                         results[sha] = ((), all_ok)
         return results
 
@@ -1301,6 +1790,7 @@ class SharedTierKVClient:
                 "peer_fetch_fallback_hits": self.peer_fetch_fallback_hits,
                 "peer_fetch_missing": self.peer_fetch_missing,
                 "crc_errors": self.crc_errors,
+                "l3_corrupt_unlinked": self.l3_corrupt_unlinked,
                 "promoted_to_local_nvme": self.promoted_to_local_nvme,
             }
 
@@ -1359,11 +1849,10 @@ def has_local_or_shared_blocks(
             continue
     local_ring = _resolve_local_ring_path(ring_path)
     if local_ring and len(present) < len(valid_hex):
-        entries = _RO_RING_CACHE.get_entries(local_ring)
-        if entries:
-            for k_hex in valid_hex:
-                if k_hex in entries:
-                    present.add(k_hex)
+        ring_hits = _RO_RING_CACHE.has_batch_raw(local_ring, sha_raws)
+        for k_hex, is_hit in zip(valid_hex, ring_hits):
+            if is_hit:
+                present.add(k_hex)
     sdir = shared_dir if shared_dir is not None else os.environ.get("SPARK_KV_SHARED_DIR", "").strip()
     if sdir and len(present) < len(valid_hex):
         client = SharedTierKVClient(shared_dir=sdir)
@@ -1607,9 +2096,9 @@ class _PosixFallbackKVStore:
         ctypes.memmove(int(ptr), data, len(data))
 
     def _store_segments_locked(self, key: bytes, segments: list[tuple[int, int]]) -> int:
-        chunks = [self._read_ptr(ptr, sz) for ptr, sz in segments]
-        blob = b"".join(chunks)
-        payload_len = len(blob)
+        payload_len = sum(max(0, int(sz)) for _ptr, sz in segments)
+        if payload_len <= 0:
+            raise ValueError("KV block write requires positive segment payload")
         slot_len = self._align_up(max(1, payload_len))
         if slot_len > self.capacity_bytes:
             raise ValueError(
@@ -1620,15 +2109,28 @@ class _PosixFallbackKVStore:
         offset = self._write_cursor
         self._evict_overlapping(offset, offset + slot_len)
 
-        padded = blob + (b"\x00" * (slot_len - payload_len))
-        os.pwrite(self._fd, padded, offset)
+        crc = 0
+        cur_off = offset
+        for ptr, sz in segments:
+            sz_i = int(sz)
+            if sz_i <= 0:
+                continue
+            seg_view = memoryview((ctypes.c_ubyte * sz_i).from_address(int(ptr)))
+            try:
+                os.pwrite(self._fd, seg_view, cur_off)
+                crc = zlib.crc32(seg_view, crc) & 0xFFFFFFFF
+            finally:
+                seg_view.release()
+            cur_off += sz_i
+        pad_len = slot_len - payload_len
+        if pad_len > 0:
+            os.pwrite(self._fd, b"\x00" * pad_len, cur_off)
         if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
             try:
                 os.posix_fadvise(self._fd, offset, slot_len, os.POSIX_FADV_DONTNEED)
             except OSError:
                 pass
 
-        crc = zlib.crc32(blob) & 0xFFFFFFFF
         k_hex = key.hex()
         self._entries[k_hex] = (offset, payload_len, slot_len, crc)
         self._entries.move_to_end(k_hex)
@@ -1782,8 +2284,21 @@ def open_kv_nvme_store(
     register_cuda: bool = True,
     cpuset: str | None = None,
     prefer_native: bool = True,
+    allow_posix_fallback_on_cuda: bool = False,
 ) -> Any:
-    """Open Track A's native ``io_uring`` ``KVNVMeStore`` or fall back cleanly."""
+    """Open Track A's native ``io_uring`` ``KVNVMeStore`` or fall back cleanly on CPU hosts.
+
+    Fail-closed invariant: when ``register_cuda`` is True and a CUDA runtime /
+    GPU device is active in-process, native ``KVNVMeStore`` failure MUST raise
+    rather than falling back to ``_PosixFallbackKVStore`` (which dereferences
+    segment pointers on CPU via ``ctypes.string_at``).
+    """
+    cuda_must_fail_closed = (
+        bool(prefer_native)
+        and bool(register_cuda)
+        and not bool(allow_posix_fallback_on_cuda)
+        and _is_cuda_active_or_broken()
+    )
     if prefer_native:
         native_cls = load_native_kv_nvme_store_cls()
         if native_cls is not None:
@@ -1798,12 +2313,22 @@ def open_kv_nvme_store(
                     register_cuda=bool(register_cuda),
                     cpuset=cpuset,
                 )
-            except Exception:
+            except Exception as exc:
+                if cuda_must_fail_closed:
+                    raise RuntimeError(
+                        f"Native KVNVMeStore failed to open {ring_path} while CUDA is active; "
+                        "refusing unsafe host-deref POSIX fallback"
+                    ) from exc
                 logger.warning(
                     "Native KVNVMeStore failed to initialize for %s; falling back to POSIX ring",
                     ring_path,
                     exc_info=True,
                 )
+        elif cuda_must_fail_closed:
+            raise RuntimeError(
+                f"Native KVNVMeStore library unavailable for {ring_path} while CUDA is active; "
+                "refusing unsafe host-deref POSIX fallback"
+            )
     return _PosixFallbackKVStore(
         ring_path=str(ring_path),
         capacity_bytes=int(capacity_bytes),
@@ -1824,7 +2349,7 @@ def load_persisted_ring_keys(ring_path: str) -> set[bytes]:
     the binary index is absent or invalid.
     """
     keys: set[bytes] = set()
-    # 1. Prefer native binary DS41KVI1 `.idx` (via native loader or built-in parser)
+    # 1. Prefer native binary DS41KVI1 `.idx` (via native loader or mmap view)
     bin_idx = Path(f"{ring_path}.idx")
     if bin_idx.is_file():
         for mod_name in ("csrc.kv_nvme_store", "kv_nvme_store"):
@@ -1837,9 +2362,12 @@ def load_persisted_ring_keys(ring_path: str) -> set[bytes]:
                         return loaded
             except Exception:
                 continue
-        entries = _RO_RING_CACHE._load_binary_idx(bin_idx)
-        if entries:
-            return {bytes.fromhex(k_hex) for k_hex in entries}
+        view = _RO_RING_CACHE._load_binary_idx(bin_idx)
+        if view is not None:
+            try:
+                return set(view.iter_raw_keys())
+            finally:
+                view.close()
     # 2. Fallback to POSIX JSON index
     json_idx = Path(f"{ring_path}.idx.json")
     if json_idx.is_file():
@@ -1907,19 +2435,62 @@ except ImportError:
 class SparkNVMeLoadStoreSpec(_LoadStoreSpec):  # type: ignore[misc]
     """Load/store descriptor carrying content-addressed vLLM ``OffloadKey`` items
     plus optional cross-process ``peer_routes`` (``{sha256_bytes: (peer_idx, ...)}``)
-    populated by ``SparkNVMeOffloadingManager.prepare_load()`` in EngineCore and
-    consumed by ``SparkNVMeOffloadingWorker.submit_load()`` in Worker_TP0/TP1.
+    and ``generation`` fence across ``reset_cache()``.
     """
 
     def __init__(
         self,
         keys: list[Any],
         peer_routes: dict[bytes, tuple[int, ...]] | None = None,
+        generation: int | None = None,
+        op_id: int | None = None,
+        key_tokens: dict[bytes, tuple[int, int]] | None = None,
     ):
         self.keys = list(keys)
         self.peer_routes: dict[bytes, tuple[int, ...]] | None = (
             dict(peer_routes) if peer_routes else None
         )
+        self.generation: int | None = generation
+        self.op_id: int | None = op_id
+        self.key_tokens: dict[bytes, tuple[int, int]] | None = (
+            dict(key_tokens) if key_tokens else None
+        )
+
+
+_LEDGER_PUBLISH_LOCK = threading.Lock()
+_LAST_LEDGER_PUBLISH_MONO: float = 0.0
+
+
+def _publish_nvme_ledger_snapshot(*, force: bool = False) -> None:
+    """Publish live NVMe manager/worker snapshots into ``attach_ledger`` for off-node ``/v1/kv/stats``."""
+    global _LAST_LEDGER_PUBLISH_MONO
+    now = time.monotonic()
+    if not force and (now - _LAST_LEDGER_PUBLISH_MONO) < 2.0:
+        return
+    with _LEDGER_PUBLISH_LOCK:
+        if not force and (now - _LAST_LEDGER_PUBLISH_MONO) < 2.0:
+            return
+        _LAST_LEDGER_PUBLISH_MONO = now
+    try:
+        from .attach_ledger import record_hook_status
+
+        record_hook_status(
+            "nvme_kv_connector",
+            "on",
+            detail={
+                "nvme_managers": get_active_nvme_kv_stats(),
+                "nvme_workers": get_active_nvme_worker_stats(),
+            },
+            flush=False,
+        )
+    except Exception:
+        pass
+
+
+def _atexit_flush_worker_weak(wk_ref: "weakref.ReferenceType[SparkNVMeOffloadingWorker]") -> None:
+    wk = wk_ref()
+    if wk is not None:
+        wk._flush_index_safe()
 
 
 @dataclass(frozen=True)
@@ -1938,6 +2509,110 @@ def _req_key_from_context(req_context: Any) -> Any:
         if val is not None:
             return val
     return id(req_context)
+
+
+_REQ_CTX_SEQ_LOCK = threading.Lock()
+_NEXT_REQ_CTX_SEQ: int = 1
+_SLOTTED_CTX_SUBCLASSES: dict[type, type | None] = {}
+_REGISTERED_CTX_SEQS: OrderedDict[int, tuple[Any, int]] = OrderedDict()
+
+
+def _alloc_req_ctx_seq() -> int:
+    global _NEXT_REQ_CTX_SEQ
+    with _REQ_CTX_SEQ_LOCK:
+        seq = _NEXT_REQ_CTX_SEQ
+        _NEXT_REQ_CTX_SEQ += 1
+        return seq
+
+
+def _build_tagged_vllm_req_ctx(base_cls: Any, seq: int) -> Any:
+    """Instantiate a ``base_cls`` subclass carrying ``_spark_ctx_seq`` (works when ``base_cls`` has ``__slots__ = ()``)."""
+    with _REQ_CTX_SEQ_LOCK:
+        sub_cls = _SLOTTED_CTX_SUBCLASSES.get(base_cls, False)  # type: ignore[arg-type]
+        if sub_cls is False:
+            try:
+                sub_cls = type(
+                    "_SparkRequestOffloadingContext",
+                    (base_cls,),
+                    {"__slots__": ("_spark_ctx_seq", "__weakref__")},
+                )
+            except TypeError:
+                try:
+                    sub_cls = type(
+                        "_SparkRequestOffloadingContext",
+                        (base_cls,),
+                        {"__slots__": ("_spark_ctx_seq",)},
+                    )
+                except TypeError:
+                    sub_cls = None
+            _SLOTTED_CTX_SUBCLASSES[base_cls] = sub_cls
+    if sub_cls is not None:
+        ctx = sub_cls()
+        ctx._spark_ctx_seq = int(seq)
+        return ctx
+    ctx = base_cls()
+    try:
+        setattr(ctx, "_spark_ctx_seq", int(seq))
+    except Exception:
+        with _REQ_CTX_SEQ_LOCK:
+            _REGISTERED_CTX_SEQS[id(ctx)] = (ctx, int(seq))
+            while len(_REGISTERED_CTX_SEQS) > 32_768:
+                _REGISTERED_CTX_SEQS.popitem(last=False)
+    return ctx
+
+
+def _unregister_ctx_seq(req_context: Any) -> None:
+    if req_context is None or not _REGISTERED_CTX_SEQS:
+        return
+    cid = id(req_context)
+    with _REQ_CTX_SEQ_LOCK:
+        entry = _REGISTERED_CTX_SEQS.get(cid)
+        if entry is not None and entry[0] is req_context:
+            _REGISTERED_CTX_SEQS.pop(cid, None)
+
+
+class _FallbackRequestOffloadingContext(dict):
+    """Dict-compatible fallback ``RequestOffloadingContext`` with monotonic identity."""
+
+    def __init__(self, seq_id: int) -> None:
+        super().__init__()
+        self._spark_ctx_seq = int(seq_id)
+
+
+def _req_identity_tag(req_context: Any) -> tuple[str, Any] | None:
+    """Extract an explicit, stable request identity tag when available (None if anonymous)."""
+    if req_context is None:
+        return None
+    seq = getattr(req_context, "_spark_ctx_seq", None)
+    if seq is not None:
+        return ("seq", int(seq))
+    if _REGISTERED_CTX_SEQS:
+        cid = id(req_context)
+        with _REQ_CTX_SEQ_LOCK:
+            entry = _REGISTERED_CTX_SEQS.get(cid)
+            if entry is not None and entry[0] is req_context:
+                return ("seq", entry[1])
+    for attr in ("req_id", "request_id"):
+        val = getattr(req_context, attr, None)
+        if val is not None:
+            return ("rid", str(val))
+    if isinstance(req_context, Mapping):
+        for k in ("req_id", "request_id"):
+            val = req_context.get(k)
+            if val is not None:
+                return ("rid", str(val))
+    return None
+
+
+@dataclass
+class _PendingOpRecord:
+    generation: int
+    op_id: int
+    req_tag: tuple[str, Any] | None
+    trigger_tag: Any
+    is_store: bool
+    job_id: int | None = None
+    ambiguous: bool = False
 
 
 @dataclass
@@ -1992,10 +2667,10 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         if peer_probe_deadline_ms is None:
             try:
                 peer_probe_deadline_ms = float(
-                    os.environ.get("SPARK_KV_PEER_PROBE_DEADLINE_MS", "30.0")
+                    os.environ.get("SPARK_KV_PEER_PROBE_DEADLINE_MS", "150.0")
                 )
             except ValueError:
-                peer_probe_deadline_ms = 30.0
+                peer_probe_deadline_ms = 150.0
         self._peer_probe_deadline_s: float = max(0.002, min(5.0, float(peer_probe_deadline_ms) / 1000.0))
         self._max_pending_probes_per_step: int = max(32, int(max_pending_probes_per_step))
 
@@ -2003,9 +2678,20 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
             self.medium = _Medium.STORAGE
         # Fast non-blocking state guard (never held across network or disk I/O)
         self._lock = threading.Lock()
-        # Map 32-byte sha256 -> None (LRU order)
-        self._present: OrderedDict[bytes, None] = OrderedDict()
-        self._storing: set[bytes] = set()
+        self._next_op_id: int = 1
+        # Map 32-byte sha256 -> (generation, op_id) in LRU order
+        self._present: OrderedDict[bytes, tuple[int, int]] = OrderedDict()
+        # Map 32-byte sha256 -> (generation, op_id) when prepare_store ran in current generation
+        self._storing: dict[bytes, tuple[int, int]] = {}
+        # Scheduler-owned operation records & job_id -> (gen, op_id, is_store, shas) registry.
+        # Un-cleared across reset_cache() so overlapping pre-reset operations are either
+        # unambiguously matched via scheduler job_id / req_tag or rejected fail-closed on ambiguity!
+        self._pending_store_ops: dict[bytes, list[_PendingOpRecord]] = {}
+        self._pending_load_ops: dict[bytes, list[_PendingOpRecord]] = {}
+        self._job_spec_tokens: OrderedDict[
+            int, tuple[int, int, bool, tuple[bytes, ...]]
+        ] = OrderedDict()
+        self._staged_step_job_ids: list[int] = []
         # Async peer lookup state (guarded by _lock; probe I/O runs on _probe_executor)
         self._cache_generation: int = 0
         self._peer_cache: dict[bytes, _PeerLocationEntry] = {}
@@ -2022,6 +2708,10 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         self._total_misses = 0
         self._total_stores = 0
         self._total_evictions = 0
+        self._load_failures_total = 0
+        self._stale_store_drops_total = 0
+        self._ambiguous_completion_drops_total = 0
+        self._unmatched_load_drops_total = 0
         self._delta_hits = 0
         self._delta_misses = 0
         self._delta_stores = 0
@@ -2033,6 +2723,7 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         for k in load_persisted_ring_keys(self.ring_path):
             self._remember_sha(k)
         _ACTIVE_MANAGERS.append(self)
+        _publish_nvme_ledger_snapshot(force=True)
         logger.info(
             "SparkNVMeOffloadingManager initialized from %s (%d persisted blocks, shared_tier=%s, async_peer=%s)",
             self.ring_path,
@@ -2041,19 +2732,136 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
             self._async_peer_lookup and bool(self.shared_tier.peer_urls),
         )
 
-    def _remember_sha(self, sha_key: bytes) -> None:
+    def _remember_sha(
+        self,
+        sha_key: bytes,
+        *,
+        expected_generation: int | None = None,
+        op_id: int | None = None,
+    ) -> None:
         with self._lock:
-            self._present[sha_key] = None
+            if (
+                expected_generation is not None
+                and expected_generation != self._cache_generation
+            ):
+                return
+            eff_op = op_id
+            if eff_op is None:
+                eff_op = self._next_op_id
+                self._next_op_id += 1
+            self._present[sha_key] = (self._cache_generation, int(eff_op))
             self._present.move_to_end(sha_key)
             while len(self._present) > self.max_entries:
                 self._present.popitem(last=False)
                 self._total_evictions += 1
                 self._delta_evictions += 1
 
+    def bind_job_spec(
+        self, job_id: int, spec: Any, *, is_store: bool | None = None
+    ) -> None:
+        """Scheduler-owned binding of ``job_id -> (generation, op_id, is_store, shas)``."""
+        gen = getattr(spec, "generation", None)
+        op_id = getattr(spec, "op_id", None)
+        if gen is None or op_id is None:
+            return
+        jid = int(job_id)
+        g_int = int(gen)
+        op_int = int(op_id)
+        ktoks = getattr(spec, "key_tokens", None)
+        if isinstance(ktoks, Mapping) and ktoks:
+            shas = tuple(bytes(k) for k in ktoks.keys())
+        else:
+            raw_keys = getattr(spec, "keys", ()) or ()
+            shas = tuple(
+                offload_key_to_sha256(k, namespace=self.namespace) for k in raw_keys
+            )
+        with self._lock:
+            matched_store = False
+            matched_load = False
+            for sha in shas:
+                for rec in self._pending_store_ops.get(sha, ()):
+                    if rec.generation == g_int and rec.op_id == op_int:
+                        rec.job_id = jid
+                        matched_store = True
+                for rec in self._pending_load_ops.get(sha, ()):
+                    if rec.generation == g_int and rec.op_id == op_int:
+                        rec.job_id = jid
+                        matched_load = True
+            eff_store = (
+                bool(is_store)
+                if is_store is not None
+                else (matched_store or not matched_load)
+            )
+            self._job_spec_tokens[jid] = (g_int, op_int, eff_store, shas)
+            while len(self._job_spec_tokens) > 16_384:
+                self._job_spec_tokens.popitem(last=False)
+
+    register_job = bind_job_spec
+
+    def stage_step_end_job_ids(self, job_ids: Sequence[int]) -> None:
+        """Stage completed scheduler ``job_id`` list for the upcoming ``on_step_end`` call."""
+        with self._lock:
+            self._staged_step_job_ids = [int(j) for j in job_ids]
+
+    def clear_staged_step_end_job_ids(self) -> None:
+        with self._lock:
+            self._staged_step_job_ids.clear()
+
+    def evict_sha(
+        self,
+        sha_key: bytes,
+        *,
+        expected_generation: int | None = None,
+        max_op_id: int | None = None,
+    ) -> bool:
+        """Generation- and op_id-fenced eviction of a failed/corrupt block.
+
+        Never evicts state created in a newer ``_cache_generation`` or by a store
+        operation newer than ``max_op_id``.
+        """
+        did_evict = False
+        with self._lock:
+            if (
+                expected_generation is not None
+                and expected_generation != self._cache_generation
+            ):
+                return False
+            cur_pres = self._present.get(sha_key)
+            if cur_pres is not None:
+                p_gen, p_op = cur_pres
+                if (
+                    expected_generation is None or p_gen == expected_generation
+                ) and (max_op_id is None or p_op <= max_op_id):
+                    self._present.pop(sha_key, None)
+                    self._total_evictions += 1
+                    self._delta_evictions += 1
+                    did_evict = True
+            cur_stor = self._storing.get(sha_key)
+            if cur_stor is not None:
+                s_gen, s_op = cur_stor
+                if (
+                    expected_generation is None or s_gen == expected_generation
+                ) and (max_op_id is None or s_op <= max_op_id):
+                    self._storing.pop(sha_key, None)
+                    did_evict = True
+            p_entry = self._peer_cache.get(sha_key)
+            if p_entry is not None and (
+                expected_generation is None or p_entry.generation == expected_generation
+            ):
+                self._peer_cache.pop(sha_key, None)
+                did_evict = True
+        if did_evict or expected_generation is None:
+            self.shared_tier.invalidate_key(sha_key)
+        return did_evict
+
     def on_new_request(self, req_context: Any) -> Any:
-        return _RequestOffloadingContext() if _HAS_VLLM_OFFLOAD else {}
+        seq = _alloc_req_ctx_seq()
+        if _HAS_VLLM_OFFLOAD:
+            return _build_tagged_vllm_req_ctx(_RequestOffloadingContext, seq)
+        return _FallbackRequestOffloadingContext(seq)
 
     def on_request_finished(self, req_context: Any) -> None:
+        _unregister_ctx_seq(req_context)
         rk = _req_key_from_context(req_context)
         if rk is not None:
             with self._lock:
@@ -2273,21 +3081,234 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         src = _CacheHitSource.DISK if _HAS_VLLM_OFFLOAD else "DISK"
         return dict.fromkeys(unique_keys, src)
 
+    def _resolve_pending_op_locked(
+        self,
+        ops_map: dict[bytes, list[_PendingOpRecord]],
+        sha: bytes,
+        *,
+        is_store: bool,
+        job_id: int | None,
+        op_id: int | None,
+        generation: int | None,
+        req_tag: tuple[str, Any] | None,
+        trigger_tag: Any = None,
+    ) -> tuple[_PendingOpRecord | None, str]:
+        """Resolve completion ownership deterministically or fail closed on ambiguity.
+
+        Returns ``(record_or_None, status)`` where ``status`` is one of:
+        - ``"matched"``: uniquely identified operation record (consumed from ``ops_map``)
+        - ``"ambiguous"``: >=2 indistinguishable uncompleted operations exist for ``sha``
+          (or record was previously poisoned by ambiguity); marks colliding candidates
+          ``ambiguous=True`` so NO colliding untagged completion can publish or evict!
+        - ``"unmatched"``: no matching pending operation exists for ``sha``
+        """
+        recs = ops_map.get(sha)
+        if op_id is not None:
+            op_int = int(op_id)
+            if recs:
+                for idx, rec in enumerate(recs):
+                    if rec.op_id == op_int and (
+                        generation is None or rec.generation == int(generation)
+                    ):
+                        del recs[idx]
+                        if not recs:
+                            ops_map.pop(sha, None)
+                        return rec, "matched"
+            if generation is not None:
+                return (
+                    _PendingOpRecord(
+                        generation=int(generation),
+                        op_id=op_int,
+                        req_tag=req_tag,
+                        trigger_tag=trigger_tag,
+                        is_store=is_store,
+                        job_id=job_id,
+                    ),
+                    "matched",
+                )
+            return None, "unmatched"
+
+        if job_id is not None:
+            jid = int(job_id)
+            if recs:
+                for idx, rec in enumerate(recs):
+                    if rec.job_id == jid:
+                        del recs[idx]
+                        if not recs:
+                            ops_map.pop(sha, None)
+                        return rec, "matched"
+            return None, "unmatched"
+
+        if generation is not None:
+            g_int = int(generation)
+            cands = [r for r in (recs or ()) if r.generation == g_int]
+            if req_tag is not None and len(cands) > 1:
+                req_cands = [r for r in cands if r.req_tag == req_tag]
+                if req_cands:
+                    cands = req_cands
+            if len(cands) == 1:
+                rec = cands[0]
+                assert recs is not None
+                recs.remove(rec)
+                if not recs:
+                    ops_map.pop(sha, None)
+                if rec.ambiguous:
+                    return None, "ambiguous"
+                return rec, "matched"
+            if len(cands) > 1:
+                assert recs is not None
+                for r in cands:
+                    r.ambiguous = True
+                recs.remove(cands[0])
+                if not recs:
+                    ops_map.pop(sha, None)
+                return None, "ambiguous"
+            if g_int != self._cache_generation:
+                return (
+                    _PendingOpRecord(
+                        generation=g_int,
+                        op_id=-1,
+                        req_tag=req_tag,
+                        trigger_tag=trigger_tag,
+                        is_store=is_store,
+                    ),
+                    "matched",
+                )
+            return None, "unmatched"
+
+        # Completely untagged completion (no op_id, no job_id, no generation)
+        if not recs:
+            return None, "unmatched"
+
+        if req_tag is not None:
+            # Disambiguate ONLY if req_tag uniquely selects one explicit record and
+            # there are no anonymous (req_tag is None) wildcards that could also match.
+            cands = [
+                r for r in recs if r.req_tag == req_tag or r.req_tag is None
+            ]
+        else:
+            cands = list(recs)
+
+        if not cands:
+            return None, "unmatched"
+
+        if len(cands) > 1:
+            # Fail closed: multiple in-flight untagged operations for `sha` (e.g.
+            # store(K,g0) -> reset -> store(K,g1) completed out-of-order via untagged
+            # IOCompletion). Poison all colliding candidates and clear colliding _storing!
+            for r in cands:
+                r.ambiguous = True
+            if is_store:
+                live_tok = self._storing.get(sha)
+                if live_tok is not None and any(
+                    (r.generation, r.op_id) == live_tok for r in cands
+                ):
+                    self._storing.pop(sha, None)
+            recs.remove(cands[0])
+            if not recs:
+                ops_map.pop(sha, None)
+            return None, "ambiguous"
+
+        rec = cands[0]
+        recs.remove(rec)
+        if not recs:
+            ops_map.pop(sha, None)
+        if rec.ambiguous:
+            if is_store:
+                live_tok = self._storing.get(sha)
+                if live_tok == (rec.generation, rec.op_id):
+                    self._storing.pop(sha, None)
+            return None, "ambiguous"
+        return rec, "matched"
+
+    def _pop_staged_or_transfer_job_locked(
+        self, transfer: Any, *, is_store: bool, transfer_shas: tuple[bytes, ...]
+    ) -> tuple[int | None, tuple[int, int] | None]:
+        t_jid = getattr(transfer, "job_id", None)
+        if t_jid is not None:
+            jid = int(t_jid)
+            entry = self._job_spec_tokens.pop(jid, None)
+            if entry is not None:
+                return jid, (entry[0], entry[1])
+            return jid, None
+        # Check scheduler-staged job_ids from OffloadingConnectorScheduler.update_connector_output
+        for idx, cand_jid in enumerate(self._staged_step_job_ids):
+            entry = self._job_spec_tokens.get(cand_jid)
+            if entry is None:
+                continue
+            e_gen, e_op, e_store, e_shas = entry
+            if e_store == is_store and (not e_shas or e_shas == transfer_shas):
+                del self._staged_step_job_ids[idx]
+                self._job_spec_tokens.pop(cand_jid, None)
+                return cand_jid, (e_gen, e_op)
+        return None, None
+
     def on_step_end(self, context: Any) -> Any:
         """Complete finished worker loads/stores and return StepResult (vLLM 1221 contract)."""
         transfers = getattr(context, "transfers", ()) or ()
         for transfer in transfers:
-            if getattr(transfer, "trigger", None) is not None:
+            ok = bool(getattr(transfer, "success", True))
+            is_store = getattr(transfer, "trigger", None) is not None
+            t_keys = list(getattr(transfer, "keys", ()) or ())
+            t_shas = tuple(
+                offload_key_to_sha256(k, namespace=self.namespace) for k in t_keys
+            )
+            with self._lock:
+                t_jid, bound_tok = self._pop_staged_or_transfer_job_locked(
+                    transfer, is_store=is_store, transfer_shas=t_shas
+                )
+            if is_store:
+                spec_obj = getattr(transfer, "store_spec", None) or getattr(
+                    transfer, "dst_spec", None
+                )
+                t_gen = getattr(transfer, "generation", None)
+                t_op = getattr(transfer, "op_id", None)
+                if spec_obj is not None:
+                    if t_gen is None:
+                        t_gen = getattr(spec_obj, "generation", None)
+                    if t_op is None:
+                        t_op = getattr(spec_obj, "op_id", None)
+                if bound_tok is not None:
+                    if t_gen is None:
+                        t_gen = bound_tok[0]
+                    if t_op is None:
+                        t_op = bound_tok[1]
                 self.complete_store(
-                    transfer.keys,
+                    t_keys,
                     transfer.req_context,
                     trigger=transfer.trigger,
-                    success=bool(getattr(transfer, "success", True)),
+                    success=ok,
+                    generation=t_gen,
+                    op_id=t_op,
+                    job_id=t_jid,
                 )
             else:
-                self.complete_load(transfer.keys, transfer.req_context)
+                spec_obj = getattr(transfer, "load_spec", None) or getattr(
+                    transfer, "src_spec", None
+                )
+                t_gen = getattr(transfer, "generation", None)
+                t_op = getattr(transfer, "op_id", None)
+                if spec_obj is not None:
+                    if t_gen is None:
+                        t_gen = getattr(spec_obj, "generation", None)
+                    if t_op is None:
+                        t_op = getattr(spec_obj, "op_id", None)
+                if bound_tok is not None:
+                    if t_gen is None:
+                        t_gen = bound_tok[0]
+                    if t_op is None:
+                        t_op = bound_tok[1]
+                self.complete_load(
+                    t_keys,
+                    transfer.req_context,
+                    success=ok,
+                    generation=t_gen,
+                    op_id=t_op,
+                    job_id=t_jid,
+                )
         pending = self.has_pending_work()
         stats = self.get_stats() if _HAS_VLLM_OFFLOAD else None
+        _publish_nvme_ledger_snapshot(force=False)
         if _StepResult is not None:
             return _StepResult(pending=pending, events=[], stats=stats)
         return {"pending": pending, "events": [], "stats": stats}
@@ -2298,14 +3319,34 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
     def prepare_load(self, keys: Collection[Any], req_context: Any) -> SparkNVMeLoadStoreSpec:
         key_list = list(keys)
         peer_routes: dict[bytes, tuple[int, ...]] = {}
-        if self.shared_tier.peer_urls:
-            now = time.monotonic()
-            with self._lock:
-                gen = self._cache_generation
-                for k in key_list:
-                    sha = offload_key_to_sha256(k, namespace=self.namespace)
-                    if sha in self._present:
-                        continue
+        key_tokens: dict[bytes, tuple[int, int]] = {}
+        req_tag = _req_identity_tag(req_context)
+        with self._lock:
+            gen = self._cache_generation
+            op_id = self._next_op_id
+            self._next_op_id += 1
+            now = time.monotonic() if self.shared_tier.peer_urls else 0.0
+            for k in key_list:
+                sha = offload_key_to_sha256(k, namespace=self.namespace)
+                key_tokens[sha] = (gen, op_id)
+                recs = self._pending_load_ops.get(sha)
+                if recs is None:
+                    if len(self._pending_load_ops) > 65_536:
+                        self._pending_load_ops.clear()
+                    recs = []
+                    self._pending_load_ops[sha] = recs
+                elif len(recs) >= 64:
+                    del recs[0]
+                recs.append(
+                    _PendingOpRecord(
+                        generation=gen,
+                        op_id=op_id,
+                        req_tag=req_tag,
+                        trigger_tag=None,
+                        is_store=False,
+                    )
+                )
+                if self.shared_tier.peer_urls and sha not in self._present:
                     entry = self._peer_cache.get(sha)
                     if (
                         entry is not None
@@ -2314,17 +3355,95 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
                         and now < entry.expires_at + 5.0
                     ):
                         peer_routes[sha] = entry.owners
-        return SparkNVMeLoadStoreSpec(key_list, peer_routes=peer_routes or None)
+        return SparkNVMeLoadStoreSpec(
+            key_list,
+            peer_routes=peer_routes or None,
+            generation=gen,
+            op_id=op_id,
+            key_tokens=key_tokens,
+        )
 
-    def complete_load(self, keys: Collection[Any], req_context: Any) -> None:
+    def complete_load(
+        self,
+        keys: Collection[Any],
+        req_context: Any,
+        *,
+        success: bool = True,
+        generation: int | None = None,
+        op_id: int | None = None,
+        job_id: int | None = None,
+    ) -> None:
         rk = _req_key_from_context(req_context)
+        req_tag = _req_identity_tag(req_context)
+        failed_shas_to_invalidate: list[bytes] = []
         with self._lock:
+            cur_gen = self._cache_generation
             if rk is not None:
                 self._req_probe_deadlines.pop(rk, None)
-            for key in keys:
-                sha = offload_key_to_sha256(key, namespace=self.namespace)
-                if sha in self._present:
-                    self._present.move_to_end(sha)
+            if success:
+                for key in keys:
+                    sha = offload_key_to_sha256(key, namespace=self.namespace)
+                    rec, status = self._resolve_pending_op_locked(
+                        self._pending_load_ops,
+                        sha,
+                        is_store=False,
+                        job_id=job_id,
+                        op_id=op_id,
+                        generation=generation,
+                        req_tag=req_tag,
+                    )
+                    if status == "ambiguous":
+                        self._ambiguous_completion_drops_total += 1
+                        continue
+                    if rec is not None and rec.generation == cur_gen and sha in self._present:
+                        self._present.move_to_end(sha)
+            else:
+                counted_failure = False
+                for key in keys:
+                    sha = offload_key_to_sha256(key, namespace=self.namespace)
+                    rec, status = self._resolve_pending_op_locked(
+                        self._pending_load_ops,
+                        sha,
+                        is_store=False,
+                        job_id=job_id,
+                        op_id=op_id,
+                        generation=generation,
+                        req_tag=req_tag,
+                    )
+                    if status == "ambiguous":
+                        self._ambiguous_completion_drops_total += 1
+                        continue
+                    if status != "matched" or rec is None:
+                        # Unmatched failed load MUST NEVER evict current _present or _storing!
+                        self._unmatched_load_drops_total += 1
+                        continue
+                    if rec.generation != cur_gen:
+                        # Stale pre-reset failed load MUST NEVER evict post-reset state!
+                        continue
+                    eff_op = rec.op_id
+                    counted_failure = True
+                    cur_pres = self._present.get(sha)
+                    if cur_pres is not None:
+                        p_gen, p_op = cur_pres
+                        if p_gen == cur_gen and p_op <= eff_op:
+                            self._present.pop(sha, None)
+                            self._total_evictions += 1
+                            self._delta_evictions += 1
+                            failed_shas_to_invalidate.append(sha)
+                    cur_stor = self._storing.get(sha)
+                    if cur_stor is not None:
+                        s_gen, s_op = cur_stor
+                        if s_gen == cur_gen and s_op <= eff_op:
+                            self._storing.pop(sha, None)
+                            failed_shas_to_invalidate.append(sha)
+                    p_entry = self._peer_cache.get(sha)
+                    if p_entry is not None and p_entry.generation == cur_gen:
+                        self._peer_cache.pop(sha, None)
+                        failed_shas_to_invalidate.append(sha)
+                if counted_failure:
+                    self._load_failures_total += 1
+        for sha in dict.fromkeys(failed_shas_to_invalidate):
+            self.shared_tier.invalidate_key(sha)
 
     def prepare_store(
         self,
@@ -2334,13 +3453,42 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         trigger: Any = None,
     ) -> Any:
         keys_to_store: list[Any] = []
+        key_tokens: dict[bytes, tuple[int, int]] = {}
+        req_tag = _req_identity_tag(req_context)
         with self._lock:
+            gen = self._cache_generation
+            op_id = self._next_op_id
+            self._next_op_id += 1
             for k in keys:
                 sha = offload_key_to_sha256(k, namespace=self.namespace)
                 if sha not in self._present and sha not in self._storing:
-                    self._storing.add(sha)
+                    tok = (gen, op_id)
+                    self._storing[sha] = tok
+                    key_tokens[sha] = tok
+                    recs = self._pending_store_ops.get(sha)
+                    if recs is None:
+                        if len(self._pending_store_ops) > 65_536:
+                            self._pending_store_ops.clear()
+                        recs = []
+                        self._pending_store_ops[sha] = recs
+                    elif len(recs) >= 64:
+                        del recs[0]
+                    recs.append(
+                        _PendingOpRecord(
+                            generation=gen,
+                            op_id=op_id,
+                            req_tag=req_tag,
+                            trigger_tag=trigger,
+                            is_store=True,
+                        )
+                    )
                     keys_to_store.append(k)
-        spec = SparkNVMeLoadStoreSpec(keys_to_store)
+        spec = SparkNVMeLoadStoreSpec(
+            keys_to_store,
+            generation=gen,
+            op_id=op_id,
+            key_tokens=key_tokens,
+        )
         if _HAS_VLLM_OFFLOAD:
             return _PrepareStoreOutput(
                 keys_to_store=keys_to_store,
@@ -2356,13 +3504,45 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
         *,
         trigger: Any = None,
         success: bool = True,
+        generation: int | None = None,
+        op_id: int | None = None,
+        job_id: int | None = None,
     ) -> None:
+        req_tag = _req_identity_tag(req_context)
         with self._lock:
+            cur_gen = self._cache_generation
             for k in keys:
                 sha = offload_key_to_sha256(k, namespace=self.namespace)
-                self._storing.discard(sha)
+                rec, status = self._resolve_pending_op_locked(
+                    self._pending_store_ops,
+                    sha,
+                    is_store=True,
+                    job_id=job_id,
+                    op_id=op_id,
+                    generation=generation,
+                    req_tag=req_tag,
+                    trigger_tag=trigger,
+                )
+                if status == "ambiguous":
+                    self._ambiguous_completion_drops_total += 1
+                    self._stale_store_drops_total += 1
+                    continue
+                if status != "matched" or rec is None:
+                    self._stale_store_drops_total += 1
+                    continue
+                live_tok = self._storing.get(sha)
+                # Validate exact (generation, op_id) ownership BEFORE mutating _storing or _present!
+                if (
+                    rec.generation != cur_gen
+                    or live_tok is None
+                    or live_tok[0] != cur_gen
+                    or live_tok[1] != rec.op_id
+                ):
+                    self._stale_store_drops_total += 1
+                    continue
+                self._storing.pop(sha, None)
                 if success:
-                    self._present[sha] = None
+                    self._present[sha] = live_tok
                     self._present.move_to_end(sha)
                     while len(self._present) > self.max_entries:
                         self._present.popitem(last=False)
@@ -2398,6 +3578,10 @@ class SparkNVMeOffloadingManager(_OffloadingManager):  # type: ignore[misc]
                 "hit_rate": round(self._total_hits / total_lookups, 4) if total_lookups else 0.0,
                 "stores_total": self._total_stores,
                 "evictions_total": self._total_evictions,
+                "load_failures_total": self._load_failures_total,
+                "stale_store_drops_total": self._stale_store_drops_total,
+                "ambiguous_completion_drops_total": self._ambiguous_completion_drops_total,
+                "unmatched_load_drops_total": self._unmatched_load_drops_total,
                 "peer_async_lookup": self._async_peer_lookup and bool(self.shared_tier.peer_urls),
                 "peer_retries_total": self._peer_retries,
                 "peer_probe_batches_submitted": self._peer_probe_batches_submitted,
@@ -2525,6 +3709,7 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         sync_max_interval_s: float | None = None,
         shared_tier: SharedTierKVClient | None = None,
         max_pending_promotions: int = 32,
+        max_pending_promotion_bytes: int | None = None,
     ) -> None:
         self.store = store
         self.blocks_per_chunk = max(1, int(blocks_per_chunk))
@@ -2544,6 +3729,19 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
             except ValueError:
                 sync_max_interval_s = 5.0
         self.sync_max_interval_s = max(self.sync_debounce_s, float(sync_max_interval_s))
+        if max_pending_promotion_bytes is None:
+            try:
+                max_pending_promotion_bytes = int(
+                    os.environ.get(
+                        "SPARK_KV_PROMOTE_MAX_INFLIGHT_BYTES",
+                        str(64 * 1024 * 1024),
+                    )
+                )
+            except ValueError:
+                max_pending_promotion_bytes = 64 * 1024 * 1024
+        self._max_pending_promotion_bytes: int = max(
+            1024 * 1024, int(max_pending_promotion_bytes)
+        )
         self._store_count = 0
         self._sync_lock = threading.Lock()
         self._flush_exec_lock = threading.Lock()
@@ -2564,6 +3762,7 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         )
         self._promote_sem = threading.Semaphore(max(1, int(max_pending_promotions)))
         self._promote_lock = threading.Lock()
+        self._promote_inflight_bytes: int = 0
         self._promote_futs: set[Future[Any]] = set()
         # Stage-level timing & promotion telemetry
         self._metrics_lock = threading.Lock()
@@ -2579,14 +3778,14 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         self._load_local_fallback_hits = 0
         self._promote_queued_total = 0
         self._promote_dropped_total = 0
+        self._promote_dropped_bytes_total = 0
         self._index_syncs_total = 0
 
         self._jobs: dict[int, _PendingNVMeJob] = {}
         _ACTIVE_WORKERS.append(self)
+        _publish_nvme_ledger_snapshot(force=True)
         try:
-            import atexit
-
-            atexit.register(self._flush_index_safe)
+            atexit.register(_atexit_flush_worker_weak, weakref.ref(self))
         except Exception:
             pass
 
@@ -2611,14 +3810,22 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 timer.cancel()
             if not self._dirty_index or self._closed:
                 return
+            prev_since = self._dirty_since
             self._dirty_index = False
             self._dirty_since = 0.0
         with self._flush_exec_lock:
+            if self._closed:
+                return
             try:
                 self.store.sync_index()
                 with self._metrics_lock:
                     self._index_syncs_total += 1
             except Exception:
+                # Preserve dirty state so next store/retry does not drop index publication
+                with self._sync_lock:
+                    if not self._closed and not self._dirty_index:
+                        self._dirty_index = True
+                        self._dirty_since = prev_since or time.monotonic()
                 logger.debug("Debounced NVMe KV index sync skipped", exc_info=True)
 
     def _schedule_debounced_index_sync(self) -> None:
@@ -2662,57 +3869,134 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         ok, nbytes = self.store.wait(native_id)
         return bool(ok), int(nbytes), None
 
-    def _submit_async_host_promotion(self, items: list[tuple[bytes, bytes]]) -> None:
-        """Promote fetched peer/L3 blocks to local NVMe asynchronously from immutable host bytes.
+    def _submit_async_host_promotion(
+        self,
+        items: list[tuple[bytes, bytes]],
+        *,
+        mgr_generations: list[tuple[Any, int]] | None = None,
+    ) -> None:
+        """Promote fetched peer/L3 blocks to local NVMe asynchronously without duplicate buffer bloat.
 
-        Never blocks load completion / TTFT and never touches GPU KV pages after
-        load completes (zero GPU-block reuse race). Bounded via semaphore so
-        burst traffic cannot grow host memory unboundedly.
+        Retains admitted immutable ``bytes`` (or ``bytearray``) payloads directly
+        with **zero allocation and zero copy** (no intermediate ``bytearray(blob)``
+        conversion) and passes their direct C buffer addresses to the underlying
+        store, keeping peak memory strictly bounded by ``_max_pending_promotion_bytes``.
         """
         if not items or self._closed or self._promote_pool is None:
             return
         if not self._promote_sem.acquire(blocking=False):
+            dropped_b = sum(len(b) for _, b in items if b)
             with self._metrics_lock:
                 self._promote_dropped_total += len(items)
+                self._promote_dropped_bytes_total += dropped_b
             return
-        with self._metrics_lock:
-            self._promote_queued_total += len(items)
 
-        def _promote(batch: list[tuple[bytes, bytes]] = items) -> None:
+        accepted: list[tuple[bytes, bytes | bytearray]] = []
+        accepted_bytes = 0
+        dropped_count = 0
+        dropped_bytes = 0
+        with self._promote_lock:
+            avail_bytes = self._max_pending_promotion_bytes - self._promote_inflight_bytes
+            for idx in range(len(items)):
+                sha, blob = items[idx]
+                items[idx] = (b"", b"")  # Release caller list's reference immediately
+                if not blob:
+                    continue
+                if not isinstance(blob, (bytes, bytearray)):
+                    blob = bytes(blob)
+                blen = len(blob)
+                if blen <= avail_bytes:
+                    accepted.append((sha, blob))
+                    accepted_bytes += blen
+                    avail_bytes -= blen
+                else:
+                    dropped_count += 1
+                    dropped_bytes += blen
+                del blob
+            if accepted_bytes > 0:
+                self._promote_inflight_bytes += accepted_bytes
+
+        if not accepted:
+            self._promote_sem.release()
+            if dropped_count:
+                with self._metrics_lock:
+                    self._promote_dropped_total += dropped_count
+                    self._promote_dropped_bytes_total += dropped_bytes
+            return
+
+        with self._metrics_lock:
+            self._promote_queued_total += len(accepted)
+            if dropped_count:
+                self._promote_dropped_total += dropped_count
+                self._promote_dropped_bytes_total += dropped_bytes
+
+        # Use pre-dispatch manager cache_generations when provided so reset_cache()
+        # during peer fetch OR promotion write fences stale promotions cleanly.
+        eff_mgr_generations: list[tuple[Any, int]] = (
+            list(mgr_generations)
+            if mgr_generations is not None
+            else [
+                (mgr, getattr(mgr, "_cache_generation", 0))
+                for mgr in list(_ACTIVE_MANAGERS)
+            ]
+        )
+
+        def _promote(
+            batch: list[tuple[bytes, bytes | bytearray]] = accepted,
+            reserved_bytes: int = accepted_bytes,
+            mgr_gens: list[tuple[Any, int]] = eff_mgr_generations,
+        ) -> None:
             try:
                 if self._closed:
                     return
-                # Keep ctypes byte buffers alive for the duration of submit + wait!
+                # Zero-copy read-only C pointer over `bytes` (or `from_buffer` over `bytearray`)!
                 p_keys: list[bytes] = []
-                p_bufs: list[Any] = []
+                p_pin_refs: list[Any] = []
                 p_ops: list[tuple[int, int]] = []
-                for sha, blob in batch:
-                    if not blob:
-                        continue
-                    cbuf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
-                    p_bufs.append(cbuf)
-                    p_keys.append(sha)
-                    p_ops.append((ctypes.addressof(cbuf), len(blob)))
+                for sha, raw_buf in batch:
+                    blen = len(raw_buf)
+                    if isinstance(raw_buf, bytes):
+                        cptr = ctypes.c_char_p(raw_buf)
+                        ptr_val = ctypes.cast(cptr, ctypes.c_void_p).value
+                        if not ptr_val:
+                            continue
+                        p_pin_refs.append((raw_buf, cptr))
+                        p_keys.append(sha)
+                        p_ops.append((int(ptr_val), blen))
+                    else:
+                        cview = (ctypes.c_ubyte * blen).from_buffer(raw_buf)
+                        p_pin_refs.append((raw_buf, cview))
+                        p_keys.append(sha)
+                        p_ops.append((ctypes.addressof(cview), blen))
                 if not p_keys:
                     return
                 p_id = self.store.submit_write_batch(p_keys, p_ops)
                 p_ok, _p_bytes, _ = self._wait_store_job(p_id)
+                p_pin_refs.clear()
                 if p_ok:
                     self._schedule_debounced_index_sync()
                     with self.shared_tier._lock:
                         self.shared_tier.promoted_to_local_nvme += len(p_keys)
-                    for mgr in list(_ACTIVE_MANAGERS):
+                    for mgr, expected_gen in mgr_gens:
                         for pk in p_keys:
-                            mgr._remember_sha(pk)
-                del p_bufs
+                            mgr._remember_sha(pk, expected_generation=expected_gen)
+                batch.clear()
             except Exception:
                 logger.debug("Async host-buffer peer -> local NVMe promotion skipped", exc_info=True)
             finally:
+                with self._promote_lock:
+                    self._promote_inflight_bytes = max(
+                        0, self._promote_inflight_bytes - reserved_bytes
+                    )
                 self._promote_sem.release()
 
         try:
             fut = self._promote_pool.submit(_promote)
         except RuntimeError:
+            with self._promote_lock:
+                self._promote_inflight_bytes = max(
+                    0, self._promote_inflight_bytes - accepted_bytes
+                )
             self._promote_sem.release()
             return
         with self._promote_lock:
@@ -2736,6 +4020,8 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 pass
 
     def snapshot_worker_stats(self) -> dict[str, Any]:
+        with self._promote_lock:
+            inflight_b = self._promote_inflight_bytes
         with self._metrics_lock:
             return {
                 "store_jobs_total": self._store_jobs_total,
@@ -2750,20 +4036,28 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 "load_local_fallback_hits": self._load_local_fallback_hits,
                 "promote_queued_total": self._promote_queued_total,
                 "promote_dropped_total": self._promote_dropped_total,
+                "promote_dropped_bytes_total": self._promote_dropped_bytes_total,
+                "promote_inflight_bytes": inflight_b,
+                "promote_max_inflight_bytes": self._max_pending_promotion_bytes,
                 "index_syncs_total": self._index_syncs_total,
             }
 
     def _record_ready_event(self) -> Any:
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                ev = torch.Event()
-                ev.record()
-                return ev
-        except Exception:
-            pass
-        return None
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None:
+            return None
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        is_avail = getattr(cuda_mod, "is_available", None)
+        if not callable(is_avail) or not is_avail():
+            return None
+        # Fail closed if event creation/recording fails on an active CUDA worker
+        # rather than returning None and racing unsynchronized GPU KV memory!
+        ev_cls = getattr(cuda_mod, "Event", None) or getattr(torch_mod, "Event", None)
+        if ev_cls is None:
+            raise RuntimeError("PyTorch CUDA is active but Event class is unavailable")
+        ev = ev_cls()
+        ev.record()
+        return ev
 
     def _dispatch(
         self,
@@ -2773,10 +4067,23 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         *,
         is_store: bool,
         peer_routes: Mapping[bytes, tuple[int, ...]] | None = None,
+        spec_generation: int | None = None,
+        spec_op_id: int | None = None,
     ) -> bool:
         sha_keys, segs_list = _extract_vbatch_from_device_pointers(
             device_ptrs, keys, self.blocks_per_chunk, namespace=self.namespace
         )
+        # Snapshot manager generations at submit time so worker-side eviction and
+        # async host promotion are strictly fenced across reset_cache()!
+        dispatch_mgr_gens: list[tuple[Any, int]] = [
+            (
+                mgr,
+                spec_generation
+                if spec_generation is not None
+                else getattr(mgr, "_cache_generation", 0),
+            )
+            for mgr in list(_ACTIVE_MANAGERS)
+        ]
         ready_ev = self._record_ready_event()
         t0 = time.perf_counter()
 
@@ -2837,6 +4144,15 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                     self._load_jobs_total += 1
                     self._load_ready_wait_s += ready_wait
                     self._load_native_io_s += native_s if native_s is not None else io_elapsed
+                if not ok:
+                    for mgr, exp_gen in dispatch_mgr_gens:
+                        for sha in sha_keys:
+                            mgr.evict_sha(
+                                sha,
+                                expected_generation=exp_gen,
+                                max_op_id=spec_op_id,
+                            )
+                _publish_nvme_ledger_snapshot(force=False)
                 return bool(ok), int(nbytes), io_elapsed
 
             # Multi-pair load: serve local L2 NVMe hits directly, fetch misses from L3/peers
@@ -2884,18 +4200,33 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
 
                 sc_t0 = time.perf_counter()
                 promote_items: list[tuple[bytes, bytes]] = []
+                failed_shas: list[bytes] = []
                 for sha, segs in remote_items:
-                    blob = fetched.get(sha)
+                    blob = fetched.pop(sha, None)
                     if blob is None or not _copy_bytes_to_segments(blob, segs):
                         ok = False
+                        failed_shas.append(sha)
                     else:
                         total_bytes += len(blob)
                         promote_items.append((sha, blob))
+                fetched.clear()
                 scatter_s = max(0.0, time.perf_counter() - sc_t0)
+
+                if failed_shas:
+                    for mgr, exp_gen in dispatch_mgr_gens:
+                        for f_sha in failed_shas:
+                            mgr.evict_sha(
+                                f_sha,
+                                expected_generation=exp_gen,
+                                max_op_id=spec_op_id,
+                            )
 
                 # Async host-buffer promotion into local L2 NVMe ring (zero TTFT stall!)
                 if promote_items:
-                    self._submit_async_host_promotion(promote_items)
+                    self._submit_async_host_promotion(
+                        promote_items,
+                        mgr_generations=dispatch_mgr_gens,
+                    )
 
             io_elapsed = max(1e-6, time.perf_counter() - io_t0)
             with self._metrics_lock:
@@ -2904,6 +4235,7 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 self._load_native_io_s += local_io_s
                 self._load_peer_fetch_s += peer_fetch_s
                 self._load_scatter_s += scatter_s
+            _publish_nvme_ledger_snapshot(force=False)
             return bool(ok), int(total_bytes), io_elapsed
 
         fut = self._pool.submit(_run)
@@ -2916,7 +4248,16 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
         self, job_id: int, device_ptrs: Any, dst_spec: Any
     ) -> bool:
         keys = getattr(dst_spec, "keys", dst_spec)
-        return self._dispatch(job_id, device_ptrs, list(keys), is_store=True)
+        spec_gen = getattr(dst_spec, "generation", None)
+        spec_op = getattr(dst_spec, "op_id", None)
+        return self._dispatch(
+            job_id,
+            device_ptrs,
+            list(keys),
+            is_store=True,
+            spec_generation=spec_gen,
+            spec_op_id=spec_op,
+        )
 
     def submit_load(
         self,
@@ -2927,12 +4268,16 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
     ) -> bool:
         keys = getattr(src_spec, "keys", src_spec)
         peer_routes = getattr(src_spec, "peer_routes", None)
+        spec_gen = getattr(src_spec, "generation", None)
+        spec_op = getattr(src_spec, "op_id", None)
         return self._dispatch(
             job_id,
             device_ptrs,
             list(keys),
             is_store=False,
             peer_routes=peer_routes,
+            spec_generation=spec_gen,
+            spec_op_id=spec_op,
         )
 
     def get_finished(self) -> list[Any]:
@@ -3006,7 +4351,10 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 self._l3_pool.shutdown(wait=True)
         finally:
             self.shared_tier.close()
-            self.store.close()
+            # Serialize against any already-running debounced timer thread inside
+            # _flush_index_safe() so store.close() never races sync_index()!
+            with self._flush_exec_lock:
+                self.store.close()
 
 
 class SparkNVMeOffloadingSpec(_OffloadingSpec):  # type: ignore[misc]
@@ -3198,6 +4546,135 @@ class SparkIOUringFSWorker(_FSOffloadingWorker):  # type: ignore[misc]
         self.store.close()
 
 
+def _bind_specs_from_connector_meta(mgr: SparkNVMeOffloadingManager, meta: Any) -> int:
+    """Scan scheduler ``KVConnectorMetadata`` for ``(job_id, ... SparkNVMeLoadStoreSpec ...)``."""
+    if meta is None:
+        return 0
+    bound = 0
+    containers: list[Any] = [meta]
+    if hasattr(meta, "__dict__"):
+        containers.extend(vars(meta).values())
+    for item in containers:
+        if isinstance(item, Mapping):
+            for k, v in item.items():
+                if isinstance(k, int):
+                    if isinstance(v, SparkNVMeLoadStoreSpec):
+                        mgr.bind_job_spec(k, v)
+                        bound += 1
+                    elif isinstance(v, (tuple, list)):
+                        for sub in v:
+                            if isinstance(sub, SparkNVMeLoadStoreSpec):
+                                mgr.bind_job_spec(k, sub)
+                                bound += 1
+        elif isinstance(item, (list, tuple, set)):
+            for elem in item:
+                if isinstance(elem, (tuple, list)) and len(elem) >= 2 and isinstance(elem[0], int):
+                    jid = int(elem[0])
+                    for sub in elem[1:]:
+                        if isinstance(sub, SparkNVMeLoadStoreSpec):
+                            mgr.bind_job_spec(jid, sub)
+                            bound += 1
+                else:
+                    jid_attr = getattr(elem, "job_id", None)
+                    if isinstance(jid_attr, int):
+                        for attr_n in ("src_spec", "dst_spec", "load_spec", "store_spec", "spec"):
+                            sp = getattr(elem, attr_n, None)
+                            if isinstance(sp, SparkNVMeLoadStoreSpec):
+                                mgr.bind_job_spec(jid_attr, sp)
+                                bound += 1
+    return bound
+
+
+def _extract_finished_job_ids_from_output(connector_output: Any) -> list[int]:
+    if connector_output is None:
+        return []
+    out: list[int] = []
+    candidates: list[Any] = [connector_output]
+    if hasattr(connector_output, "__dict__"):
+        candidates.extend(vars(connector_output).values())
+    for obj in candidates:
+        if isinstance(obj, (list, tuple)):
+            for r in obj:
+                jid = getattr(r, "job_id", None)
+                if jid is None and isinstance(r, Mapping):
+                    jid = r.get("job_id")
+                if isinstance(jid, int):
+                    out.append(int(jid))
+    return out
+
+
+def install_offloading_scheduler_job_hook(scheduler_cls: Any | None = None) -> bool:
+    """Hook vLLM ``OffloadingConnectorScheduler`` in the scheduler process so ``job_id``
+    is bound to ``(generation, op_id)`` before worker IPC and staged into ``on_step_end``.
+    """
+    classes: list[Any] = []
+    if scheduler_cls is not None:
+        classes.append(scheduler_cls)
+    else:
+        for mod_name in (
+            "vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler",
+            "vllm.distributed.kv_transfer.kv_connector.v1.offloading",
+        ):
+            try:
+                mod = __import__(mod_name, fromlist=["*"])
+            except Exception:
+                continue
+            for attr_name in dir(mod):
+                obj = getattr(mod, attr_name, None)
+                if (
+                    isinstance(obj, type)
+                    and callable(getattr(obj, "build_connector_meta", None))
+                    and callable(getattr(obj, "update_connector_output", None))
+                ):
+                    classes.append(obj)
+    patched = False
+    for cls in classes:
+        orig_build = getattr(cls, "build_connector_meta", None)
+        if callable(orig_build) and not getattr(orig_build, "_ds41_job_map_patched", False):
+
+            def _wrapped_build(self_sched: Any, *args: Any, _orig=orig_build, **kwargs: Any) -> Any:
+                meta = _orig(self_sched, *args, **kwargs)
+                mgr = getattr(self_sched, "manager", None) or getattr(self_sched, "_manager", None)
+                if isinstance(mgr, SparkNVMeOffloadingManager):
+                    _bind_specs_from_connector_meta(mgr, meta)
+                else:
+                    for active_mgr in list(_ACTIVE_MANAGERS):
+                        _bind_specs_from_connector_meta(active_mgr, meta)
+                return meta
+
+            _wrapped_build._ds41_job_map_patched = True  # type: ignore[attr-defined]
+            cls.build_connector_meta = _wrapped_build
+            patched = True
+
+        orig_update = getattr(cls, "update_connector_output", None)
+        if callable(orig_update) and not getattr(orig_update, "_ds41_job_map_patched", False):
+
+            def _wrapped_update(
+                self_sched: Any, connector_output: Any, *args: Any, _orig=orig_update, **kwargs: Any
+            ) -> Any:
+                jids = _extract_finished_job_ids_from_output(connector_output)
+                mgr = getattr(self_sched, "manager", None) or getattr(self_sched, "_manager", None)
+                targets = (
+                    [mgr]
+                    if isinstance(mgr, SparkNVMeOffloadingManager)
+                    else list(_ACTIVE_MANAGERS)
+                )
+                if jids:
+                    for m in targets:
+                        m.stage_step_end_job_ids(jids)
+                try:
+                    return _orig(self_sched, connector_output, *args, **kwargs)
+                finally:
+                    if jids:
+                        for m in targets:
+                            m.clear_staged_step_end_job_ids()
+
+            _wrapped_update._ds41_job_map_patched = True  # type: ignore[attr-defined]
+            cls.update_connector_output = _wrapped_update
+            patched = True
+    return patched
+
+
 def install_nvme_kv_connector_hook(
     *,
     offloading_spec_factory_cls: Any | None = None,
@@ -3263,6 +4740,7 @@ def install_nvme_kv_connector_hook(
     # attention-sink rejection (sink.py never exposes provisional draft-0 slots
     # to the prefix cache; only full committed 256-token blocks are offloaded).
     if is_default:
+        install_offloading_scheduler_job_hook()
         try:
             from spark_ds41.runner import mixin as _runner_mixin
 

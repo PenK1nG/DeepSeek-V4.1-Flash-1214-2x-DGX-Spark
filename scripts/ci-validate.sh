@@ -136,7 +136,7 @@ for required_flag in \
   "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin" \
   "--prefill-yield short" \
   "--prefill-yield-limit-s 10" \
-  "MemAvailable < 1200 MiB (poll 0.25s" \
+  "MemAvailable < 1280 MiB (poll 0.25s" \
   "GB10 PMU latch check" \
   '"table_memory":"disk"' \
   '"draft_tensor_parallel_size":2' \
@@ -145,29 +145,38 @@ for required_flag in \
   '"rejection_sample_method":"block"' \
   '"enable_adaptive_verification":true' \
   '"cudagraph_mode":"FULL_DECODE_ONLY"' \
-  '"cudagraph_capture_sizes":[1,2,4,6,8,12,16,18,24,30,36,42,48,54,60]' \
+  '"cudagraph_capture_sizes":[1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,60]' \
+  "SPARK_SPARSE_CUDAGRAPH_BUCKETS=1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,60" \
   '"min_tokens":2048' \
   "ADAPTIVE_VERIFICATION_ROW_COST=0.08" \
   "SPARK_DS41F_UTILITY_DEAD_ROWS=1" \
-  "SPARK_DS41F_C1_ROW_COST_SCALE=2.8" \
   "COPY_DRAFTS_MAX_DRAFTS=31" \
   "B12X_P8_UNIFORM_GEN2=1" \
   "B12X_P8_FC1_PREFILL_CTAS_PER_SM=1" \
   "B12X_P8_SELECT_TILE_M32_MAX=256" \
-  "SPARK_LM_HEAD_FP8=auto" \
+  "SPARK_LM_HEAD_FP8=0" \
   "SPARK_ENGRAM_SLRU=1" \
   "SPARK_ENGRAM_SLRU_BUDGET_MIB=128" \
   "SPARK_TRELLISMX_OVERLAP_SHARED=1" \
   "SPARK_TRELLISMX_FUSED_SP_DEQUANT=1" \
   "SPARK_TRELLISMX_ALIAS_SHARED_OUT=1" \
   "SPARK_TRELLISMX_DIRECT_ROCE=1" \
-  "SPARK_TRELLISMX_BANDED_SP=1" \
+  "SPARK_TRELLISMX_BANDED_SP=0" \
   "SPARK_TRELLISMX_BANDED_SP_BANDS=10" \
-  "SPARK_TRELLISMX_PREPACK_SP=1" \
+  "SPARK_TRELLISMX_PREPACK_SP=0" \
   "SPARK_P8_ROCE_PDL=1" \
   "SPARK_DYNAMIC_MIXED_PREFILL=1" \
+  "SPARK_MIXED_PREFILL_HIGH_C=3" \
+  "SPARK_MIXED_PREFILL_CHUNK_HIGH_C=2048" \
   "SPARK_SHORT_INDEXER_SKIP=1" \
   "SPARK_COPY_FIRST=1" \
+  "SPARK_COPY_FIRST_PARTIAL=0" \
+  "SPARK_COPY_DRAFTER_DUAL_WINDOW=0" \
+  "SPARK_SCHEDULER_POLICY=priority" \
+  "--scheduling-policy priority" \
+  "SPARK_PRIORITY_AGING_S=30" \
+  "SPARK_UMA_ADMISSION_FLOOR_MIB=1536" \
+  "SPARK_KV_PEER_PROBE_DEADLINE_MS=150" \
   '"adaptive_verification_single_req_row_cost_scale":1.09375' \
   "SPARK_DSPARK_CHAINED=0" \
   "SPARK_CROSS_SESSION_COPY=0" \
@@ -184,7 +193,9 @@ for required_flag in \
   "SPARK_EXPERT_BUDGET_MAX_M=512" \
   "SPARK_ATTACH_DIR=/tmp/spark-ds41-attach" \
   ":/tmp/spark-ds41-attach" \
-  "OMP_NUM_THREADS=2" \
+  "OMP_NUM_THREADS=1" \
+  "OMP_WAIT_POLICY=PASSIVE" \
+  "GOMP_SPINCOUNT=0" \
   "SPARK_TRELLISMX_MTP=auto" \
   "SPARK_TRELLISMX_CSF_INLINE_SCALES=auto" \
   "SPARK_TRELLISMX_GROUPED_TILE_M=0" \
@@ -630,6 +641,18 @@ else
   bad "seed_recall.py --offline-self-test failed"
 fi
 
+if python3 scripts/api_gateway_v062.py --offline-self-test; then
+  ok "api_gateway_v062.py --offline-self-test"
+else
+  bad "api_gateway_v062.py --offline-self-test failed"
+fi
+
+if python3 scripts/kvpeer_v062.py --offline-self-test; then
+  ok "kvpeer_v062.py --offline-self-test"
+else
+  bad "kvpeer_v062.py --offline-self-test failed"
+fi
+
 if python3 -m unittest discover -s tests -p "test_repo_offline.py" -v; then
   ok "tests/test_repo_offline.py"
 else
@@ -682,6 +705,24 @@ if [[ -f tests/test_v06_hooks.py ]]; then
   else
     bad "tests/test_v06_hooks.py failed"
   fi
+fi
+
+for v062_suite in test_v062_kernels.py test_v062_kv_recall.py test_v062_sched_spec.py; do
+  if [[ -f "tests/${v062_suite}" ]]; then
+    if python3 -m unittest discover -s tests -p "${v062_suite}" -v; then
+      ok "tests/${v062_suite}"
+    else
+      bad "tests/${v062_suite} failed"
+    fi
+  else
+    bad "missing required v0.6.2 test suite tests/${v062_suite}"
+  fi
+done
+
+if python3 -c "import sys, unittest; sys.modules['numpy'] = None; sys.modules['torch'] = None; sys.path.insert(0, 'patches'); import spark_ds41_trellismx as pkg; assert pkg.attach_ledger.STACK_VERSION == 'v0.6.2'; suite = unittest.defaultTestLoader.loadTestsFromNames(['tests.test_v062_kernels', 'tests.test_v062_kv_recall', 'tests.test_v062_sched_spec']); res = unittest.TextTestRunner(verbosity=1).run(suite); sys.exit(0 if res.wasSuccessful() else 1)"; then
+  ok "stdlib-only (numpy=None, torch=None) v0.6.2 import & unit suites"
+else
+  bad "stdlib-only (numpy=None, torch=None) v0.6.2 import & unit suites failed"
 fi
 
 if [[ -f tests/test_trellismx_quantizer.py ]] && python3 -c "import numpy" >/dev/null 2>&1; then

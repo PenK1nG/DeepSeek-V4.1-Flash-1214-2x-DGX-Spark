@@ -537,8 +537,15 @@ int ds41_engram_cache_lookup_batch(
         std::lock_guard<std::mutex> lk(sh.mu);
         for (uint32_t i = 0; i < n_lookups; ++i) {
             const int64_t rid = row_ids[i];
-            if (rid < 0 || rid > kMaxRowId) {
+            if (rid < 0) {
                 invalid++;
+                continue;
+            }
+            if (rid > kMaxRowId) {
+                invalid++;
+                if (miss_indices) miss_indices[n_miss] = i;
+                if (miss_row_ids) miss_row_ids[n_miss] = rid;
+                n_miss++;
                 continue;
             }
             const uint64_t key = make_key(layer_id, rid);
@@ -554,8 +561,15 @@ int ds41_engram_cache_lookup_batch(
     } else {
         for (uint32_t i = 0; i < n_lookups; ++i) {
             const int64_t rid = row_ids[i];
-            if (rid < 0 || rid > kMaxRowId) {
+            if (rid < 0) {
                 invalid++;
+                continue;
+            }
+            if (rid > kMaxRowId) {
+                invalid++;
+                if (miss_indices) miss_indices[n_miss] = i;
+                if (miss_row_ids) miss_row_ids[n_miss] = rid;
+                n_miss++;
                 continue;
             }
             const uint64_t key = make_key(layer_id, rid);

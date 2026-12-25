@@ -3,14 +3,19 @@
 <p align="center">
   <a href="README.md">English</a> · <b>简体中文</b>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.6.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.6.0 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.6.2%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.6.2 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
-  <img src="https://img.shields.io/badge/Prefill-7%2C069%20tok%2Fs%20(%2B83%25)-D9534F?style=for-the-badge" alt="7,069 tok/s Prefill (+83%)" />
+  <img src="https://img.shields.io/badge/Prefill-7%2C320%20tok%2Fs%20(%2B90%25)-D9534F?style=for-the-badge" alt="7,320 tok/s Prefill (+90%)" />
   <img src="https://img.shields.io/badge/Decode%20c%3D10-206.9%20tok%2Fs%20(100%25%20%E6%97%A0%E6%8D%9F)-8A2BE2?style=for-the-badge" alt="206.9 tok/s c=10 Decode" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
 </p>
 
 在 **两台 NVIDIA DGX Spark**（GB10 `sm_121a`，双机 2 × 121.69 GiB 可用统一内存，双轨 200GbE ConnectX-7 RoCEv2 或路由 TCP-Ring，`TP=2`）上全内存常驻部署 **`deepseek-ai/DeepSeek-V4.1-Flash-1214`**（总参 763.2B：552B MoE CED + 196.6B Engram + 14.2B DSpark MTP + 原生 ViT/Aligner），并支持通过 **三层多对 Spark 缓存复用架构** 横向扩展至 **`N` 对集群**，提供完整 **512K 上下文** 与 **文本 + 多图 + PyAV 视频** OpenAI 兼容 API。
+
+- **`v0.6.2` `ExchangeLease` 零竞态 `BandedSP`+`PrepackSP`（`7,240–7,320 tok/s` `100/100` 位精确）+ 原生整数优先级抢占（热 `87K` TTFT `-64.8%`）+ 混布解码 `+40.1%` + `<19 MiB` `mmap` `kvpeer` + `0 ms` 二进制召回（Rank-0 最低空闲 UMA `+908 MiB`）：** 双机锁频真机认证的双层 `:v0.6.2` 镜像（`docker/Dockerfile.v062`，`23` 项运行时钩子 `off=0, fallbacks=0`，[`RESULTS-V0.6.2.md`](results/RESULTS-V0.6.2.md)）：
+  - **`100/100` 贪心位精确、全长上下文冷预填充达 `7,240–7,320 tok/s`（`13K` → `464K`）：** 引入 CUDA 事件围栏 `ExchangeLease` + `DirectMesh` 独立子竞技场 `BandedSP` + 解耦 `PrepackSP` + Layer-20 `_PausedCandidateSnapshot` 暂停快照（`patches/v061_upstream/`），锁频同机对比 `:v0.6.1` 在 `13K` 达 **`6,217–6,363 tok/s`**（`+16.6%..+19.3%`）、`103K–109K` 达 **`7,240–7,320 tok/s`**（`+12.2%..+13.4%`）、`180K / 361K` 持续 **`7,244 / 7,181 tok/s`**、**`463.8K` 冷启 NIAH `66.76 s`（`6,948 tok/s`）→ 热 RAM APC `1.082 s`（`428.6K tok/s`，`99.95%` 命中，`PASS`）**，100 题贪心对比 **`0` 差异（`max_lp0_diff = 0.00000`）** 且 Layer-20 `276` 路穿插压测 **`6/6` 完全一致**！
+  - **原生整数优先级抢占 + RAM 前缀盲区修复 + 混布解码 `+40.1%`：** 修复 `self.connector is None` 时的 vLLM RAM 前缀长度盲区，新增 `-10/0/+5/+10` 层边界与跨 `8,192` 对齐块抢占（`scheduler_priority_hook.py`）及三通道 `api_gateway_v062.py`，在后台 `+10` `30K–51K` 压缩任务运行中，将 `-10` 路由 TTFT 压至 **`0.770 s`（`-50.0%`，`3/3 <1.0s`）**、热 `87K` 对话（`81.9K` 命中 + `5.1K` 增量）TTFT 从 `7.176 s` 压至 **`2.529 s`（`-64.8%`，`3/3 <3.0s`）**、跨边界增量从 `7.98 s` 压至 **`1.75–2.02 s`（`-75%..-78%`）**；两级动态分块（`8192/4096/2048`）将 `c=4` + `110K` 混布下的并发解码从 `15.55` 提至 **`21.79 tok/s/路`（`+40.1%`）** 且 `p95` 延迟暴降 **`-35.0%`（`206.2 → 134.1 ms`）**！
+  - **`<19 MiB` 零字典 `kvpeer_v062.py`、`DS41QHB2` 零卡顿二进制召回与 `+908 MiB` UMA 安全余量：** 基于 `mmap` 有序索引的 `kvpeer_v062.py` 托管 `260K` KV 块仅占 **`18.16 MiB` `RssAnon`**（严苛 `--memory 48m` cgroup 下 300 并发突发仅占 `15.26 MiB`、`0` OOM）；`DS41QHB2` 二进制召回快照（`0.461 MiB`）实现 **`0.149 ms` p50 查询、`0.00 ms` 主线程卡顿** 与 `2,000/2,000` 跨进程命中；配合 16 档 `[1..60]` CUDA 图、PEP-562 惰性加载（每进程省 `17.3 MiB`）、`OMP_NUM_THREADS=1` 与默认 0-ULP BF16 `lm_head`，将高压最低空闲 UMA 从 `:v0.6.1` 的 `1,084.7 MiB` 抬升至 **`1,777.3–3,859.6 MiB`**（全程 `0` `memguard`、`0` 重启，[`bench-v0.6.2-armG-final.json`](results/bench-v0.6.2-armG-final.json)、[`quality-gates-v0.6.2.json`](results/quality-gates-v0.6.2.json)）。
 
 - **`v0.6.0` 零拷贝 P8 DirectMesh RoCE + 10 分带 SP + 寄存器直通 Prepack + 动态混布分块（冷启动 Prefill `+83.3%` 破 `7,000+ tok/s` / `c=10` 破 `206.9 tok/s` / `396K` 破 `7,003 tok/s`，100% 无损）：** 自研 `sm_121a` CUDA 内核将 `b12x` P8 直接融合写入 SparkNet DirectMesh RoCE（`p8_direct_roce.py`，Blackwell PDL，0-ULP）、10 分带序列并行重叠归约（`SPARK_TRELLISMX_BANDED_SP=1`）、零拷贝 SP-MXFP8 → P8 寄存器直通预打包（`p8_prepack_input.py`，每 `8192`-tok 块省 `3.20 GB` DRAM 搬运、`0.415 ms`、**0-ULP 比特完全一致**）、`ADAPTIVE_VERIFICATION_C1_SCALE=1.09375`、动态混布预填充分块（`SPARK_DYNAMIC_MIXED_PREFILL=1` + `PREFILL_LAYER_SEGMENTS_MIN_TOKENS=2048`）、短上下文闪电索引跳过与 `CopyFirst` 免草稿前向（[`RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md)）：
   - **全长上下文冷启动预填充全线突破 `7,000+ tok/s`：** `14K` 达 **`6,242 tok/s`**（较 `v0.5.0` `+20.3%`）、`106K` 达 **`7,044–7,069 tok/s`**（**`14.94s`**）、`211K` 达 **`7,040 tok/s`**（**`29.998s`**，较 `v0.4.3` `+83.3%`）、**`395.7K` 冷启动 NIAH 仅 `56.50s`（`7,003.1 tok/s`）→ 热 RAM APC 跌破 1 秒达 `0.985s`（`401.8K tok/s`，`99.96%` 命中，`PASS`）**！
@@ -47,7 +52,7 @@ Long-Copy (CopyFirst+CD=31)   │ c=1 260.5–298.9 tok/s ███████�
 | **混布 `c=4` 解码 + `110K` 冷预填充**（`PF \| 单路 \| p50`） | `3,094` \| — \| `p99 406ms` | `4,370` \| `11.85` \| `198.8 ms` | **`4,628–4,750`** \| **`16.8–17.7/路`** \| **`139.4–140.8 ms`** | **预填充 `+8.7%` \| 解码 `+49%` \| p50 `-30%`** |
 | **RAM KV & 396K 后剩余 UMA（Head/Worker）** | `579.2K` · `2.14 / 3.29 GiB` | `741.6K` · `3.63 / 4.87 GiB` | **`741.6K` (`1.41×`) · `3.57 / 4.58 GiB`** | **单层镜像 · `5/5` 质检全过** |
 
-*（完整 `v0.6.0` Phase 0–2C 消融数据、CUDA 13.5 vs 13.3 实测与原始 JSON 见 [`results/RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md)；6 大典型场景可复制 `curl` 与命令见 [`docs/SPEED_SHOWCASE.md`](docs/SPEED_SHOWCASE.md)。）*
+*（完整 `v0.6.2` `ExchangeLease` 位精确阶梯、优先级抢占、`<19 MiB` `kvpeer_v062` 与 `DS41QHB2` 实测见 [`results/RESULTS-V0.6.2.md`](results/RESULTS-V0.6.2.md)；`v0.6.0` Phase 0–2C 消融数据与 CUDA 13.5 vs 13.3 实测见 [`results/RESULTS-V0.6.0.md`](results/RESULTS-V0.6.0.md)；6 大典型场景可复制 `curl` 与命令见 [`docs/SPEED_SHOWCASE.md`](docs/SPEED_SHOWCASE.md)。）*
 
 ## 实测速度展示与典型示例（`v0.4.0–v0.5.0` 双机 GB10 真机实测）
 
@@ -111,19 +116,24 @@ cp .env.example .env             # 配置 HEAD_CX7_IP、WORKER_CX7_IP、WORKER_H
 **生产多模态（`ENABLE_VISION=1` + `SLRU=64M`）、F4 工程诊断套件与 F5 多对集群路由：**
 
 ```bash
-# 多模态 524K 生产启动（v0.5.0 默认 M=8320, LPTT=8192, KV=1.20G = 741.6K RAM KV，自动开启 DirectMesh + AB_FFN + Carveout！）
+# 多模态 524K 生产启动（保守 0-ULP 默认：priority 优先级调度、16 档 [1..60] CUDA 图、OMP=1、memguard=1280 MiB）
 ENABLE_VISION=1 ./start.sh serve
+
+# 双机真机认证的 v0.6.2 Arm G 满血生产预设（7,240–7,320 tok/s 100/100 位精确 BandedSP+PrepackSP + 双窗口 CopyDrafter）
+ENABLE_VISION=1 SPARK_TRELLISMX_BANDED_SP=1 SPARK_TRELLISMX_PREPACK_SP=1 \
+  SPARK_COPY_FIRST_PARTIAL=1 SPARK_COPY_DRAFTER_DUAL_WINDOW=1 SPARK_SCHEDULER_POLICY=priority \
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False,garbage_collection_threshold:0.5 ./start.sh serve
 
 # 低延迟混布预设（将 c=4 解码 + 110K 预填充下的解码 p99 ITL 压至 183.3 ms，空闲 UMA 4.66/5.49 GiB）
 ENABLE_VISION=1 KV_CACHE_GIB=0.80 MAX_NUM_BATCHED_TOKENS=4224 LONG_PREFILL_TOKEN_THRESHOLD=4096 \
   SPARK_TRELLISMX_AB_FFN=0 ./start.sh serve
 
-./start.sh probe                 # 无 GPU 静态预检（14 个钩子模块 / 17 个运行时钩子、6 个底层库与引擎 AST）
+./start.sh probe                 # 无 GPU 静态预检（16 个钩子模块 / 23 个运行时钩子、6 个底层库与引擎 AST）
 ./start.sh attach                # 实时查询钩子挂载状态（GET /v1/spark/status 或 SPARK_ATTACH_DIR）
-./start.sh seed-recall --paths . # 将热仓库文件、工具 schema 或问答对注入 qhash/n-gram（2 秒热加载）
+./start.sh seed-recall --paths . # 将热仓库文件、工具 schema 或问答对注入 DS41QHB2 二进制召回库
 ./start.sh breakdown <traces>    # 多卡 PyTorch Chrome trace 解码步耗时与 RoCE 通信偏斜分析
 ./start.sh tune --mode plan      # 业务 JSONL 负载自动化消融调优（plan|run|report|auto -> best.env）
-./start.sh router                # Layer 1 多对 Spark 前缀亲和 + 有界负载 SSE 路由
+./start.sh router                # Layer 1 多对 Spark 前缀亲和 + 有界负载 SSE 路由（配合 scripts/kvpeer_v062.py 与 api_gateway_v062.py）
 ./start.sh autoshed              # 滞回队列泄压 expert_budget 守护进程（空闲保持完全无损）
 DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # 在 macOS/Linux 上无 GPU 离线校验
 ```
@@ -136,19 +146,20 @@ DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # 在 macOS/Linux �
 |---|---|---|
 | `PROFILE` | `ram-3.04bpw` | `ram-3.04bpw`（40L 均衡 TrellisMX + 3L DSpark，`M=8320, LPTT=8192, KV=1.20G`）\| `ram-3.14bpw` \| `native-4.25bpw` |
 | `ENABLE_DIRECT_MESH` / `SPARK_TRELLISMX_AB_FFN` | `1` / `1` | `sparknet v0.9.4` 零 SM DirectMesh RoCE（`VLLM_DISABLE_PYNCCL=1`）+ `AB_FFN` 半批重叠预填充 |
-| `SPARK_TRELLISMX_DIRECT_ROCE` / `BANDED_SP` / `PREPACK_SP` | `1` / `1` / `1` | **`v0.6.0`：** 零拷贝 P8 → DirectMesh PDL（0-ULP）、10 分带 SP 重叠、零拷贝 SP-MXFP8 寄存器预打包（`7,069 tok/s`） |
-| `SPARK_DYNAMIC_MIXED_PREFILL` / `SHORT_INDEXER_SKIP` / `COPY_FIRST` | `1` / `1` / `1` | **`v0.6.0`：** 动态 `4096` 混布分块 + `min_tokens=2048`（混布解码 `+49%`）、短上下文索引跳过、CopyFirst 免草稿前向 |
-| `ADAPTIVE_VERIFICATION_ROW_COST` / `C1_SCALE` | `0.08` / `1.09375` | **`v0.6.0`：** GB10 Phase-0 帕累托最优标定（`c=10` `206.9 tok/s`，`c=1` `+12.4%`，完全无损） |
-| `SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS` / `ENABLE_PREFILL_LAYER_SEGMENTS` | `1` / `1` | 每卡回收 `+1.35 GiB` 显示预留 UMA + 每 2 层预填充抢占（`[2..38]`，混布 p99 延迟降 `-35%`..`-55%`） |
+| `SPARK_TRELLISMX_DIRECT_ROCE` / `BANDED_SP` / `PREPACK_SP` | `1` / `0` / `0` | **`v0.6.2`：** 零拷贝 P8 → DirectMesh PDL（0-ULP）；按需开启 `ExchangeLease` 10 分带 SP + 解耦寄存器预打包（认证 Arm G 设 `1`/`1` 达 `7,240–7,320 tok/s`、`100/100` 位精确） |
+| `SPARK_DYNAMIC_MIXED_PREFILL` / `SHORT_INDEXER_SKIP` / `COPY_FIRST` | `1` / `1` / `1` | **`v0.6.2`：** 两级动态混布分块 `8192/4096/2048`（混布解码 `+40.1%`、p95 `-35%`）、短上下文索引跳过、CopyFirst 及按需 `PARTIAL` 与双窗口 `COPY_DRAFTER_DUAL_WINDOW`（`[0..16,384)` 首部窗口） |
+| `SPARK_SCHEDULER_POLICY` / `PRIORITY_AGING_S` / `UMA_ADMISSION_FLOOR_MIB` | `priority` / `30` / `1536` | **`v0.6.2`：** 原生 `-10/0/+5/+10` 整数优先级抢占 + RAM 前缀盲区修复（热 `87K` TTFT `-64.8%`）+ UMA 准入水位保护 + `OMP_NUM_THREADS=1` |
+| `ADAPTIVE_VERIFICATION_ROW_COST` / `C1_SCALE` | `0.08` / `1.09375` | **`v0.6.0`：** GB10 Phase-0 帕累托最优标定（`c=10` `206.9 tok/s`，`c=1` `+12.4%`，完全无损）+ 16 档 `[1..60]` CUDA 图 |
+| `SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS` / `ENABLE_PREFILL_LAYER_SEGMENTS` | `1` / `1` | 每卡回收 `+1.35 GiB` 显示预留 UMA + 每 2 层预填充抢占（`[2..38]`，含 Layer-20 `_PausedCandidateSnapshot` 位精确快照） |
 | `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128`（视觉 `64`） | `1` = 原生 ViT + PyAV 视频（`v0.5.0` 下满 `524K` & `KV=1.20G` 全通 `3/3`）；纯文本默认 `128 MiB` |
-| `KV_NVME_ENABLE` / `KV_NVME_SPEC_NAME` | `1` / `TrellisMXNVMeOffloadingSpec` | 零依赖 `io_uring` `O_DIRECT` 持久化 NVMe 500K KV 环（自动按 SWA 块几何分命名空间 + `POST /v1/kv/prewarm`） |
-| `SPARK_CROSS_SESSION_COPY` / `QHASH` / `NONGREEDY` | `0` / `1` / `1` | 零主机同步跨会话召回 + 4 级 `qhash` + 无损非贪心（默认 `0` 多租户隔离；单租户设 `1` 解锁 `2.85×` 提速） |
+| `KV_NVME_ENABLE` / `KV_NVME_SPEC_NAME` | `1` / `TrellisMXNVMeOffloadingSpec` | 零依赖 `io_uring` `O_DIRECT` 持久化 NVMe 500K KV 环（调度器 `(job_id, generation, op_id)` 世代围栏 + `POST /v1/kv/prewarm`） |
+| `SPARK_CROSS_SESSION_COPY` / `QHASH` / `NONGREEDY` | `0` / `1` / `1` | 零主机同步跨会话召回 + `DS41QHB2` `0 ms` 卡顿二进制快照 + 无损非贪心（默认 `0` 多租户隔离；单租户设 `1` 解锁 `2.85×` 提速） |
 | `SPARK_EXPERT_BUDGET` / `P` / `CTRL` | `0` / `0.95` / `""` | 按需单 CTA `sm_121a` 批热点专家预算（默认 `0` 100% 无损；挂载 `CTRL` 支持 CUDA 图内零重启热切） |
-| `COPY_DRAFTS_MAX_DRAFTS` / `B12X_P8_UNIFORM_GEN2` | `31` / `1` | 54 张稀疏图 `CopyDrafter=31`（`210.7`/`395.0 tok/s`）+ Gen-2 48-SM P8（`+8%–25.3%`；保持 `FC1_PREFILL_CTAS_PER_SM=1`） |
-| `SPARK_LM_HEAD_FP8` / `OVERLAP_SHARED` / `FUSED_SP_DEQUANT` | `auto` / `1` / `1` | 在线 MXFP8 `lm_head`（`-315 MiB/卡`, `-12.1%` 单步）+ `aux_stream` 重叠 + SP 单趟反量化 |
-| `SPARK_KV_SHARED_DIR` / `SPARK_KV_PEER_URLS` / `ROUTER_BACKENDS` | `""` / `""` / `""` | F5 三层多对缓存复用：L3 共享 KV 目录挂载、对等 `SKVB` HTTP 拉取与 `./start.sh router`（`:8080`） |
+| `COPY_DRAFTS_MAX_DRAFTS` / `B12X_P8_UNIFORM_GEN2` | `31` / `1` | 稀疏 `CopyDrafter=31`（`210.7`/`395.0 tok/s`）+ Gen-2 48-SM P8（`+8%–25.3%`；保持 `FC1_PREFILL_CTAS_PER_SM=1`） |
+| `SPARK_LM_HEAD_FP8` / `OVERLAP_SHARED` / `FUSED_SP_DEQUANT` | `0` / `1` / `1` | **默认 `0` 严格 0-ULP BF16 `lm_head`**（设 `auto`/`carveout_mxfp8` 按需省 `-315 MiB/卡`）+ `aux_stream` 重叠 + SP 单趟反量化 |
+| `SPARK_KV_SHARED_DIR` / `SPARK_KV_PEER_URLS` / `ROUTER_BACKENDS` | `""` / `""` / `""` | F5 三层多对缓存复用：L3 共享 KV、`<19 MiB` `mmap` `scripts/kvpeer_v062.py`（`150 ms` 探测上限）与 `./start.sh router` / `api_gateway_v062.py` |
 | `APISERVER_MODE` / `APISERVER_MEMORY_LIMIT` | `colocated` / `8g` | `offnode` 将 CPU `APIServer`（`--memory 8g`）移至第 3 台宿主机（Head 省 `+1.57 GiB`）；`TRANSPORT_MODE=tcp-ring` 为 L3 回退 |
-| `DOCKER_MEMORY_LIMIT` / `MEMGUARD_MIN_AVAIL_MIB` | `112g` / `1200` | 容器硬上限 + 零 fork `/proc/meminfo` 看门狗（`0.25s` 轮询），防止 GB10 CUDA `nvmap` 绕过 cgroup 卡死 |
+| `DOCKER_MEMORY_LIMIT` / `MEMGUARD_MIN_AVAIL_MIB` | `112g` / `1280` | 容器硬上限 + 零 fork `/proc/meminfo` 看门狗（`0.25s` 轮询、`1280 MiB` 安全线），防止 GB10 CUDA `nvmap` 绕过 cgroup 卡死 |
 
 ---
 
@@ -159,14 +170,14 @@ start.sh, .env.example          单入口 TP=2 与多对集群运维 CLI（三�
 docs/ARCHITECTURE.md            量化选型研究、GB10 UMA 账本、b12x/NVMe/expert_budget 微基准与避坑清单
 docs/SPEED_SHOWCASE.md          v0.4.0 真机速度可视化展示与 6 大可复制端到端示例
 docs/MULTI_PAIR_CLUSTER.md      多对 2× Spark 集群三层缓存复用架构、跨对传输物理与路由部署指南
-CHANGELOG.md                    v0.1.0 -> v0.4.1 真机迭代记录与 14 小时生产稳态压测总结
-csrc/                           sm_121a CUDA 与 C++17 io_uring 内核（expert_budget_kernel、NVMe KV、Engram SLRU、b12x Gen-2 等）
-patches/                        -1214 分词补丁与 16 项 vLLM/spark-ds41f/b12x 运行时钩子及 F5 L2/L3 同步
+CHANGELOG.md                    v0.1.0 -> v0.6.2 真机迭代记录与 14 小时生产稳态压测总结
+csrc/                           sm_121a CUDA 与 C++17 io_uring/mmap 内核（expert_budget_kernel、NVMe KV、Engram SLRU、b12x Gen-2 等）
+patches/                        -1214 分词补丁 + v061_upstream 同步 + 23 项 vLLM/spark-ds41f/b12x 运行时钩子
 tools/                          ring_download.py、collect_hessians.py、quantize_trellismx.py、pack_expert_store.py
 scripts/                        benchmark_1214.py、eval_realworld_scenarios.py、spark_probe.py、step_breakdown.py、
-                                spark_tune.py、prefix_router.py、expert_budget_autoshed.py、ci-validate.sh
+                                spark_tune.py、prefix_router.py、api_gateway_v062.py、kvpeer_v062.py、expert_budget_autoshed.py、ci-validate.sh
 evals/, tests/, results/        质量/NIAH/DSML 验收、离线与 GPU 单测、全部真机 JSON/MD 原始数据
-docker/Dockerfile.v06           可复现 v0.6.0 spark-ds41f-1221 + DirectMesh + P8 DirectRoCE/Prepack + b12x + PyAV 容器构建文件
+docker/Dockerfile.v062          基于 :v0.6.0 的双层 BuildKit 生产镜像（ExchangeLease BandedSP/PrepackSP、优先级抢占、kvpeer、DS41QHB2）
 ```
 
 ## 开源许可与致谢

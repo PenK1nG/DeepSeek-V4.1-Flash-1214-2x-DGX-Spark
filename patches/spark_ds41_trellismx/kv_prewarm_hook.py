@@ -188,6 +188,7 @@ async def execute_kv_prewarm(
             chat_template_kwargs = dict(payload.get("chat_template_kwargs") or {})
             chat_template_kwargs.setdefault("thinking", False)
 
+            prewarm_prio = int(payload.get("priority", 5))
             req_kwargs: dict[str, Any] = {
                 "model": model_name,
                 "messages": norm_messages,
@@ -195,6 +196,7 @@ async def execute_kv_prewarm(
                 "temperature": 0.0,
                 "top_p": 1.0,
                 "stream": False,
+                "priority": prewarm_prio,
                 "add_generation_prompt": add_gen_prompt,
                 "chat_template_kwargs": chat_template_kwargs,
             }
@@ -210,6 +212,18 @@ async def execute_kv_prewarm(
 
             try:
                 req_obj = chat_request_cls(**req_kwargs)
+            except TypeError:
+                req_kwargs_no_prio = dict(req_kwargs)
+                req_kwargs_no_prio.pop("priority", None)
+                try:
+                    req_obj = chat_request_cls(**req_kwargs_no_prio)
+                except Exception:
+                    req_kwargs_no_prio.pop("add_generation_prompt", None)
+                    if not add_gen_prompt:
+                        req_kwargs_no_prio["messages"] = norm_messages + [
+                            {"role": "user", "content": ""}
+                        ]
+                    req_obj = chat_request_cls(**req_kwargs_no_prio)
             except Exception:
                 # Fallback for templates/validators that require add_generation_prompt=True
                 req_kwargs.pop("add_generation_prompt", None)
@@ -217,7 +231,16 @@ async def execute_kv_prewarm(
                     req_kwargs["messages"] = norm_messages + [
                         {"role": "user", "content": ""}
                     ]
-                req_obj = chat_request_cls(**req_kwargs)
+                try:
+                    req_obj = chat_request_cls(**req_kwargs)
+                except Exception:
+                    req_kwargs.pop("priority", None)
+                    req_obj = chat_request_cls(**req_kwargs)
+            if getattr(req_obj, "priority", None) is None:
+                try:
+                    setattr(req_obj, "priority", prewarm_prio)
+                except Exception:
+                    pass
 
             resp = await chat_handler.create_chat_completion(req_obj, raw_request)
         else:
@@ -235,14 +258,26 @@ async def execute_kv_prewarm(
 
                 completion_request_cls = _CompReqCls
 
-            req_obj = completion_request_cls(
-                model=model_name,
-                prompt=prompt,
-                max_tokens=1,
-                temperature=0.0,
-                top_p=1.0,
-                stream=False,
-            )
+            prewarm_prio = int(payload.get("priority", 5))
+            comp_kwargs: dict[str, Any] = {
+                "model": model_name,
+                "prompt": prompt,
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "stream": False,
+                "priority": prewarm_prio,
+            }
+            try:
+                req_obj = completion_request_cls(**comp_kwargs)
+            except Exception:
+                comp_kwargs.pop("priority", None)
+                req_obj = completion_request_cls(**comp_kwargs)
+            if getattr(req_obj, "priority", None) is None:
+                try:
+                    setattr(req_obj, "priority", prewarm_prio)
+                except Exception:
+                    pass
             resp = await completion_handler.create_completion(req_obj, raw_request)
 
         # Detect vLLM ErrorResponse cleanly
@@ -376,11 +411,11 @@ def execute_kv_blocks_fetch(
     total_bytes = 0
     encoded_bytes = SKVB_HEADER_STRUCT.size
     budget_exhausted = False
-    for k_hex in unique_keys:
-        if budget_exhausted:
-            items.append((bytes.fromhex(k_hex), None))
-            missing_keys.append(k_hex)
-            continue
+    for idx, k_hex in enumerate(unique_keys):
+        if budget_exhausted or (encoded_bytes + SKVB_ITEM_STRUCT.size > byte_budget):
+            budget_exhausted = True
+            missing_keys.extend(unique_keys[idx:])
+            break
         blob = read_local_or_shared_block(
             k_hex, shared_dir=shared_dir, ring_path=ring_path
         )
@@ -388,9 +423,8 @@ def execute_kv_blocks_fetch(
             needed = SKVB_ITEM_STRUCT.size + len(blob)
             if encoded_bytes + needed > byte_budget:
                 budget_exhausted = True
-                items.append((bytes.fromhex(k_hex), None))
-                missing_keys.append(k_hex)
-                continue
+                missing_keys.extend(unique_keys[idx:])
+                break
             encoded_bytes += needed
             items.append((bytes.fromhex(k_hex), blob))
             found_keys.append(k_hex)
@@ -806,8 +840,59 @@ async def execute_recall_seed(
     }
 
 
-def execute_recall_stats(*, persist_dir: str | None = None) -> tuple[int, dict[str, Any]]:
-    """Core handler for ``GET /v1/recall/stats`` (testable offline without FastAPI)."""
+def execute_kv_stats() -> dict[str, Any]:
+    """Core handler for ``GET /v1/kv/stats`` (aggregates local + attach_ledger off-node heartbeats)."""
+    from .nvme_kv_connector import (
+        get_active_nvme_kv_stats,
+        get_active_nvme_worker_stats,
+    )
+
+    managers = list(get_active_nvme_kv_stats())
+    workers = list(get_active_nvme_worker_stats())
+    if not managers or not workers:
+        try:
+            from .attach_ledger import build_spark_status_payload
+
+            status_payload = build_spark_status_payload()
+            procs = status_payload.get("processes") if isinstance(status_payload, dict) else ()
+            for proc in procs or ():
+                if not isinstance(proc, dict):
+                    continue
+                hooks = proc.get("hooks")
+                if not isinstance(hooks, dict):
+                    continue
+                kv_hook = hooks.get("nvme_kv_connector")
+                detail = kv_hook.get("detail") if isinstance(kv_hook, dict) else None
+                if not isinstance(detail, dict):
+                    continue
+                if not managers:
+                    rem_mgrs = detail.get("nvme_managers")
+                    if isinstance(rem_mgrs, list):
+                        managers.extend(m for m in rem_mgrs if isinstance(m, dict))
+                    elif isinstance(detail.get("nvme_manager"), dict):
+                        managers.append(dict(detail["nvme_manager"]))
+                if not workers:
+                    rem_wks = detail.get("nvme_workers")
+                    if isinstance(rem_wks, list):
+                        workers.extend(w for w in rem_wks if isinstance(w, dict))
+                    elif isinstance(detail.get("nvme_worker"), dict):
+                        workers.append(dict(detail["nvme_worker"]))
+        except Exception:
+            logger.debug("attach_ledger off-node KV stats lookup skipped", exc_info=True)
+    return {
+        "prewarm": get_kv_prewarm_stats(),
+        "nvme_managers": managers,
+        "nvme_workers": workers,
+    }
+
+
+def execute_recall_stats(
+    *,
+    persist_dir: str | None = None,
+    relay_url: str | None = None,
+    api_key: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Core handler for ``GET /v1/recall/stats`` (supports local dir, relay HTTP, and ledger heartbeats)."""
     from .cross_session_copy_hook import (
         get_existing_cross_session_copy_bank,
         list_recall_seed_namespaces,
@@ -818,16 +903,62 @@ def execute_recall_stats(*, persist_dir: str | None = None) -> tuple[int, dict[s
         if persist_dir is not None
         else os.environ.get("SPARK_CROSS_SESSION_COPY_DIR", "").strip()
     )
-    namespaces = list_recall_seed_namespaces(eff_dir) if eff_dir else []
+    eff_relay = (
+        str(relay_url).strip()
+        if relay_url is not None
+        else os.environ.get("SPARK_RECALL_RELAY_URL", "").strip()
+    )
+    eff_secret = (
+        str(api_key).strip()
+        if api_key is not None
+        else os.environ.get("SPARK_STATUS_API_KEY", "").strip()
+    )
     bank = get_existing_cross_session_copy_bank()
+    if not eff_dir and bank is None and (
+        eff_relay.startswith("http://") or eff_relay.startswith("https://")
+    ):
+        return _relay_recall_http(
+            "GET",
+            f"{eff_relay.rstrip('/')}/v1/recall/stats",
+            api_key=eff_secret,
+            timeout_s=5.0,
+        )
+
+    namespaces = list_recall_seed_namespaces(eff_dir) if eff_dir else []
+    bank_stats = bank.stats.as_dict() if bank is not None else None
+    persist_configured = bool(eff_dir)
+
+    if not persist_configured and bank_stats is None:
+        try:
+            from .attach_ledger import build_spark_status_payload
+
+            status_payload = build_spark_status_payload()
+            for proc in status_payload.get("processes", ()) or ():
+                if not isinstance(proc, dict):
+                    continue
+                hooks = proc.get("hooks") if isinstance(proc.get("hooks"), dict) else {}
+                cs_hook = hooks.get("cross_session_copy_hook")
+                detail = cs_hook.get("detail") if isinstance(cs_hook, dict) else None
+                if isinstance(detail, dict):
+                    if isinstance(detail.get("bank_stats"), dict):
+                        bank_stats = dict(detail["bank_stats"])
+                    if detail.get("persist_dir_configured"):
+                        persist_configured = True
+                    if isinstance(detail.get("namespaces"), list) and not namespaces:
+                        namespaces = list(detail["namespaces"])
+                    if bank_stats is not None or persist_configured:
+                        break
+        except Exception:
+            logger.debug("attach_ledger off-node recall stats lookup skipped", exc_info=True)
+
     return 200, {
         "status": "ok",
-        "persist_dir_configured": bool(eff_dir),
+        "persist_dir_configured": persist_configured,
         "namespace_count": len(namespaces),
         "total_ngram_entries": sum(int(n.get("ngram_entries", 0)) for n in namespaces),
         "total_qhash_entries": sum(int(n.get("qhash_entries", 0)) for n in namespaces),
         "namespaces": namespaces,
-        "bank_stats": bank.stats.as_dict() if bank is not None else None,
+        "bank_stats": bank_stats,
     }
 
 
@@ -946,19 +1077,10 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     router.add_api_route("/v1/kv/prewarm", kv_prewarm_endpoint, methods=["POST"])
 
     async def kv_stats_endpoint():  # type: ignore[no-untyped-def]
-        from .nvme_kv_connector import (
-            get_active_nvme_kv_stats,
-            get_active_nvme_worker_stats,
-        )
+        import asyncio
 
-        return JSONResponse(
-            status_code=200,
-            content={
-                "prewarm": get_kv_prewarm_stats(),
-                "nvme_managers": get_active_nvme_kv_stats(),
-                "nvme_workers": get_active_nvme_worker_stats(),
-            },
-        )
+        payload = await asyncio.to_thread(execute_kv_stats)
+        return JSONResponse(status_code=200, content=payload)
 
     kv_stats_endpoint.__annotations__ = {"return": JSONResponse}
     router.add_api_route("/v1/kv/stats", kv_stats_endpoint, methods=["GET"])
@@ -1016,7 +1138,9 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     )
 
     async def kv_block_get_endpoint(sha256: str):  # type: ignore[no-untyped-def]
-        code, body, hdrs = execute_kv_block_get(sha256)
+        import asyncio
+
+        code, body, hdrs = await asyncio.to_thread(execute_kv_block_get, sha256)
         if code == 200 and isinstance(body, (bytes, bytearray)):
             return Response(
                 content=bytes(body),
@@ -1030,6 +1154,8 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     router.add_api_route("/v1/kv/blocks/{sha256}", kv_block_get_endpoint, methods=["GET"])
 
     async def kv_blocks_has_endpoint(raw_request):  # type: ignore[no-untyped-def]
+        import asyncio
+
         try:
             body = await raw_request.json()
         except Exception as exc:
@@ -1037,7 +1163,7 @@ def attach_kv_prewarm_router(app: Any) -> bool:
                 status_code=400,
                 content={"status": "error", "error": f"Invalid JSON body: {exc}"},
             )
-        code, res = execute_kv_blocks_has(body)
+        code, res = await asyncio.to_thread(execute_kv_blocks_has, body)
         return JSONResponse(status_code=code, content=res)
 
     kv_blocks_has_endpoint.__annotations__ = {
@@ -1047,6 +1173,8 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     router.add_api_route("/v1/kv/blocks/has", kv_blocks_has_endpoint, methods=["POST"])
 
     async def kv_blocks_fetch_endpoint(raw_request):  # type: ignore[no-untyped-def]
+        import asyncio
+
         try:
             body = await raw_request.json()
         except Exception as exc:
@@ -1055,7 +1183,9 @@ def attach_kv_prewarm_router(app: Any) -> bool:
                 content={"status": "error", "error": f"Invalid JSON body: {exc}"},
             )
         as_json = str(raw_request.query_params.get("format", "")).lower() == "json"
-        code, data, media = execute_kv_blocks_fetch(body, as_json=as_json)
+        code, data, media = await asyncio.to_thread(
+            execute_kv_blocks_fetch, body, as_json=as_json
+        )
         if code == 200 and media == "application/octet-stream" and isinstance(data, (bytes, bytearray)):
             return Response(
                 content=bytes(data),
@@ -1117,7 +1247,9 @@ def attach_kv_prewarm_router(app: Any) -> bool:
     router.add_api_route("/v1/recall/seed", recall_seed_endpoint, methods=["POST"])
 
     async def recall_stats_endpoint():  # type: ignore[no-untyped-def]
-        code, res = execute_recall_stats()
+        import asyncio
+
+        code, res = await asyncio.to_thread(execute_recall_stats)
         return JSONResponse(status_code=code, content=res)
 
     recall_stats_endpoint.__annotations__ = {"return": JSONResponse}

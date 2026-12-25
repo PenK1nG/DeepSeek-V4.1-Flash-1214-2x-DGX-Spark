@@ -55,6 +55,8 @@ _STATE: dict[str, bool] = {
     "dynamic_mixed_prefill_hook": False,
     "short_indexer_skip_hook": False,
     "copy_first_hook": False,
+    "scheduler_priority_hook": False,
+    "copy_drafter_dual_window_hook": False,
 }
 
 _ROUTED_EXPERT_WEIGHT_RE = re.compile(
@@ -111,6 +113,16 @@ def is_native_routed_expert_weight_for_trellismx_layer(
     layer_idx = int(match.group(1))
     if layer_idx >= config.num_backbone_layers or layer_idx in config.native_layers:
         return False
+    if config.allow_missing_fallback or (
+        config.sidecar_dir is not None and config.sidecar_dir.is_dir()
+    ):
+        rank = _current_tp_rank_for_skip() if tp_rank is None else int(tp_rank)
+        return (
+            config.resolve_sidecar_path(
+                layer_idx, tp_rank=rank, world_size=world_size
+            )
+            is not None
+        )
     return True
 
 
@@ -645,7 +657,7 @@ def install_post_load_memory_trim_hook(model_runner_cls: Any | None = None) -> b
 
 
 def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
-    """Populate the per-PID attach ledger for all 18 hooks and emit one summary line."""
+    """Populate the per-PID attach ledger for all non-self-recording hooks and emit one summary line."""
     from .attach_ledger import emit_startup_attach_summary, record_hook_status
 
     def _env_on(name: str, default: str = "1") -> bool:
@@ -657,8 +669,8 @@ def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
         )
 
     trellismx_enabled = TrellisMXHybridConfig.from_env().enabled
-    lm_head_mode = os.environ.get("SPARK_LM_HEAD_FP8", "auto").strip().lower()
-    lm_head_on = lm_head_mode not in ("0", "false", "no", "off")
+    lm_head_mode = os.environ.get("SPARK_LM_HEAD_FP8", "0").strip().lower()
+    lm_head_on = lm_head_mode not in ("", "0", "false", "no", "off")
 
     # Hooks that do not self-record detailed telemetry are classified here cleanly
     specs: list[tuple[str, bool, str, str, str]] = [
@@ -811,6 +823,7 @@ def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
 
 def register_1214_stack() -> dict[str, bool]:
     """Entry point registered under ``vllm.general_plugins`` (and safe via sitecustomize)."""
+    from .copy_drafter_dual_window_hook import install_copy_drafter_dual_window_hook
     from .copy_first_hook import install_copy_first_hook
     from .cross_session_copy_hook import install_cross_session_copy_hook
     from .dspark_chained_hook import install_dspark_chained_hook
@@ -821,6 +834,7 @@ def register_1214_stack() -> dict[str, bool]:
     from .kv_prewarm_hook import install_kv_prewarm_router_hook
     from .lm_head_fp8_hook import install_lm_head_fp8_hook
     from .nvme_kv_connector import install_nvme_kv_connector_hook
+    from .scheduler_priority_hook import install_scheduler_priority_hook
     from .short_indexer_skip_hook import install_short_indexer_skip_hook
     from .sink_request_error_hook import install_sink_request_error_hook
     from .sparse_cudagraph_hook import install_sparse_cudagraph_hook
@@ -851,6 +865,8 @@ def register_1214_stack() -> dict[str, bool]:
         "dynamic_mixed_prefill_hook": install_dynamic_mixed_prefill_hook(),
         "short_indexer_skip_hook": install_short_indexer_skip_hook(),
         "copy_first_hook": install_copy_first_hook(),
+        "scheduler_priority_hook": install_scheduler_priority_hook(),
+        "copy_drafter_dual_window_hook": install_copy_drafter_dual_window_hook(),
     }
     for key in (
         "sink_request_error_hook",
@@ -866,6 +882,8 @@ def register_1214_stack() -> dict[str, bool]:
         "dynamic_mixed_prefill_hook",
         "short_indexer_skip_hook",
         "copy_first_hook",
+        "scheduler_priority_hook",
+        "copy_drafter_dual_window_hook",
     ):
         _STATE[key] = results[key]
     _record_stack_attach_ledger(results)

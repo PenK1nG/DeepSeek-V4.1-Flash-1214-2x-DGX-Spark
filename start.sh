@@ -263,7 +263,7 @@ MEMGUARD_ENABLE="${MEMGUARD_ENABLE:-1}"
 # transiently before reclaiming to 2.3-2.4 GiB steady (502K prefill dips to 1,825 MiB).
 # Debounced hysteresis prevents transient page-reclaim dips or boot spikes from
 # triggering false SIGKILL crashes that leak host /dev/shm/psm_* segments.
-MEMGUARD_MIN_AVAIL_MIB="${MEMGUARD_MIN_AVAIL_MIB:-1200}"
+MEMGUARD_MIN_AVAIL_MIB="${MEMGUARD_MIN_AVAIL_MIB:-1280}"
 MEMGUARD_POLL_SEC="${MEMGUARD_POLL_SEC:-0.25}"
 MEMGUARD_BOOT_GRACE_SEC="${MEMGUARD_BOOT_GRACE_SEC:-300}"
 MEMGUARD_BOOT_FLOOR_MIB="${MEMGUARD_BOOT_FLOOR_MIB:-320}"
@@ -308,10 +308,10 @@ IMAGE="${IMAGE:-deepseek-v41-1214-spark:latest}"
 BASE_IMAGE="${BASE_IMAGE:-docker.io/vllm/vllm-openai@sha256:9e55ab450cb96488964eff0dbfbe366675e5a93599e54950e408f3209e13005d}"
 
 # RAM-resident primary + archival custom engine levers (#117-#174 real-silicon defaults)
-# Exact c=1..10 x 6-tok DSpark verify buckets (1..60); NEVER emit max_decode_cudagraph_capture_requests.
+# Exact c=1..10 x 6-tok DSpark 16-bucket verify schedule (1..60); NEVER emit max_decode_cudagraph_capture_requests.
 if [[ "${CG_SIZES_SET}" == "0" ]]; then
   if [[ "${MAX_CG_SET}" == "0" && ( "${PROFILE}" == "ram-3.04bpw" || "${PROFILE}" == "ram-3.14bpw" ) ]]; then
-    CUDAGRAPH_CAPTURE_SIZES="1,2,4,6,8,12,16,18,24,30,36,42,48,54,60"
+    CUDAGRAPH_CAPTURE_SIZES="1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,60"
     MAX_CUDAGRAPH_CAPTURE_SIZE="60"
   else
     CUDAGRAPH_CAPTURE_SIZES=""
@@ -324,6 +324,7 @@ else
     MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-60}"
   fi
 fi
+SPARK_SPARSE_CUDAGRAPH_BUCKETS="${SPARK_SPARSE_CUDAGRAPH_BUCKETS:-${CUDAGRAPH_CAPTURE_SIZES}}"
 SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS="${SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS:-1}"
 # v0.5.0 spark-ds41f-1221 structured --additional-config & DirectMesh levers
 ENABLE_V05_ADDITIONAL_CONFIG="${ENABLE_V05_ADDITIONAL_CONFIG:-1}"
@@ -348,20 +349,27 @@ ADAPTIVE_VERIFICATION_ROW_COST="${ADAPTIVE_VERIFICATION_ROW_COST:-0.08}"
 ADAPTIVE_VERIFICATION_C1_SCALE="${ADAPTIVE_VERIFICATION_C1_SCALE:-1.09375}"
 SPARK_DS41F_DSPARK_DEAD_ROWS_TAU="${SPARK_DS41F_DSPARK_DEAD_ROWS_TAU:-0.2}"
 SPARK_DS41F_UTILITY_DEAD_ROWS="${SPARK_DS41F_UTILITY_DEAD_ROWS:-1}"
-SPARK_DS41F_C1_ROW_COST_SCALE="${SPARK_DS41F_C1_ROW_COST_SCALE:-2.8}"
+SPARK_DS41F_C1_ROW_COST_SCALE="${SPARK_DS41F_C1_ROW_COST_SCALE:-}"
 SPARK_HEADLESS_INLINE_CORE="${SPARK_HEADLESS_INLINE_CORE:-1}"
 COPY_DRAFTS_MAX_DRAFTS="${COPY_DRAFTS_MAX_DRAFTS:-31}"
 
-# v0.6.0 Extreme Optimization Knobs (100% lossless, zero expert pruning)
+# v0.6.0 / v0.6.2 Extreme Optimization Knobs (100% lossless, zero expert pruning)
 SPARK_TRELLISMX_DIRECT_ROCE="${SPARK_TRELLISMX_DIRECT_ROCE:-1}"
-SPARK_TRELLISMX_BANDED_SP="${SPARK_TRELLISMX_BANDED_SP:-1}"
+SPARK_TRELLISMX_BANDED_SP="${SPARK_TRELLISMX_BANDED_SP:-0}"
 SPARK_TRELLISMX_BANDED_SP_BANDS="${SPARK_TRELLISMX_BANDED_SP_BANDS:-10}"
-SPARK_TRELLISMX_PREPACK_SP="${SPARK_TRELLISMX_PREPACK_SP:-1}"
+SPARK_TRELLISMX_PREPACK_SP="${SPARK_TRELLISMX_PREPACK_SP:-0}"
 SPARK_P8_ROCE_PDL="${SPARK_P8_ROCE_PDL:-1}"
 SPARK_DYNAMIC_MIXED_PREFILL="${SPARK_DYNAMIC_MIXED_PREFILL:-1}"
 SPARK_MIXED_PREFILL_CHUNK="${SPARK_MIXED_PREFILL_CHUNK:-4096}"
+SPARK_MIXED_PREFILL_HIGH_C="${SPARK_MIXED_PREFILL_HIGH_C:-3}"
+SPARK_MIXED_PREFILL_CHUNK_HIGH_C="${SPARK_MIXED_PREFILL_CHUNK_HIGH_C:-2048}"
 SPARK_SHORT_INDEXER_SKIP="${SPARK_SHORT_INDEXER_SKIP:-1}"
 SPARK_COPY_FIRST="${SPARK_COPY_FIRST:-1}"
+SPARK_COPY_FIRST_PARTIAL="${SPARK_COPY_FIRST_PARTIAL:-0}"
+SPARK_COPY_DRAFTER_DUAL_WINDOW="${SPARK_COPY_DRAFTER_DUAL_WINDOW:-0}"
+SPARK_SCHEDULER_POLICY="${SPARK_SCHEDULER_POLICY:-priority}"
+SPARK_PRIORITY_AGING_S="${SPARK_PRIORITY_AGING_S:-30}"
+SPARK_UMA_ADMISSION_FLOOR_MIB="${SPARK_UMA_ADMISSION_FLOOR_MIB:-1536}"
 
 # v0.3.0 GB10 (48 SMs, 24 MiB L2, E=384, topk=6) b12x P8 Gen-2 & Engine Accelerations
 B12X_P8_UNIFORM_GEN2="${B12X_P8_UNIFORM_GEN2:-1}"
@@ -376,7 +384,7 @@ SPARK_TRELLISMX_MTP="${SPARK_TRELLISMX_MTP:-auto}"
 SPARK_TRELLISMX_OVERLAP_SHARED="${SPARK_TRELLISMX_OVERLAP_SHARED:-1}"
 SPARK_TRELLISMX_FUSED_SP_DEQUANT="${SPARK_TRELLISMX_FUSED_SP_DEQUANT:-1}"
 SPARK_TRELLISMX_ALIAS_SHARED_OUT="${SPARK_TRELLISMX_ALIAS_SHARED_OUT:-1}"
-SPARK_LM_HEAD_FP8="${SPARK_LM_HEAD_FP8:-auto}"
+SPARK_LM_HEAD_FP8="${SPARK_LM_HEAD_FP8:-0}"
 SPARK_ENGRAM_SLRU="${SPARK_ENGRAM_SLRU:-1}"
 ENABLE_VISION="${ENABLE_VISION:-0}"
 if [[ -z "${SPARK_ENGRAM_SLRU_BUDGET_MIB:-}" ]]; then
@@ -416,7 +424,9 @@ AUTOSHED_ARM_HOLD_S="${AUTOSHED_ARM_HOLD_S:-3.0}"
 AUTOSHED_DISARM_RUNNING="${AUTOSHED_DISARM_RUNNING:-4}"
 AUTOSHED_DISARM_HOLD_S="${AUTOSHED_DISARM_HOLD_S:-10.0}"
 AUTOSHED_CTRL_PATHS="${AUTOSHED_CTRL_PATHS:-}"
-OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+GOMP_SPINCOUNT="${GOMP_SPINCOUNT:-0}"
 
 # Persistent NVMe 500K KV Ring Store (csrc/kv_nvme_store + /v1/kv/prewarm)
 KV_NVME_SPEC_NAME="${KV_NVME_SPEC_NAME:-TrellisMXNVMeOffloadingSpec}"
@@ -434,7 +444,7 @@ SPARK_KV_PEER_URLS="${SPARK_KV_PEER_URLS:-}"
 SPARK_KV_PEER_API_KEY="${SPARK_KV_PEER_API_KEY:-}"
 SPARK_KV_PEER_TIMEOUT_S="${SPARK_KV_PEER_TIMEOUT_S:-}"
 SPARK_KV_PEER_ASYNC_LOOKUP="${SPARK_KV_PEER_ASYNC_LOOKUP:-}"
-SPARK_KV_PEER_PROBE_DEADLINE_MS="${SPARK_KV_PEER_PROBE_DEADLINE_MS:-}"
+SPARK_KV_PEER_PROBE_DEADLINE_MS="${SPARK_KV_PEER_PROBE_DEADLINE_MS:-150}"
 SPARK_NVME_KV_INDEX_MAX_INTERVAL_S="${SPARK_NVME_KV_INDEX_MAX_INTERVAL_S:-}"
 SPARK_SINK_REQUEST_ERROR_GUARD="${SPARK_SINK_REQUEST_ERROR_GUARD:-}"
 ROUTER_BACKENDS="${ROUTER_BACKENDS:-}"
@@ -662,8 +672,8 @@ validate_config() {
     *) error "APISERVER_MODE must be colocated | offnode (got '${APISERVER_MODE}')"; exit 1 ;;
   esac
   case "${SPARK_LM_HEAD_FP8}" in
-    auto|mxfp8|scaled_mm|0|off|false) ;;
-    *) error "SPARK_LM_HEAD_FP8 must be auto|mxfp8|scaled_mm|0 (got '${SPARK_LM_HEAD_FP8}')"; exit 1 ;;
+    auto|mxfp8|carveout_mxfp8|scaled_mm|0|off|false) ;;
+    *) error "SPARK_LM_HEAD_FP8 must be auto|mxfp8|carveout_mxfp8|scaled_mm|0 (got '${SPARK_LM_HEAD_FP8}')"; exit 1 ;;
   esac
   for bool_var in SPARK_CROSS_SESSION_COPY SPARK_CROSS_SESSION_QHASH SPARK_CROSS_SESSION_NONGREEDY SPARK_CROSS_SESSION_INDEX_PROMPTS SPARK_EXPERT_BUDGET SPARK_EXPERT_BUDGET_AUTOSHED SPARK_HEADLESS_INLINE_CORE; do
     case "${!bool_var}" in
@@ -815,13 +825,23 @@ PY
     warn "TRANSPORT_MODE=tcp-ring disables RoCE AllReduce (overriding VLLM_ENABLE_ROCE_ALLREDUCE=1 -> 0)"
   fi
 
-  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_TRELLISMX_ALIAS_SHARED_OUT SPARK_TRELLISMX_AB_FFN SPARK_TRELLISMX_DIRECT_ROCE SPARK_TRELLISMX_BANDED_SP SPARK_TRELLISMX_PREPACK_SP SPARK_P8_ROCE_PDL SPARK_DYNAMIC_MIXED_PREFILL SPARK_SHORT_INDEXER_SKIP SPARK_COPY_FIRST SPARK_ENGRAM_SLRU SPARK_ENGRAM_EARLY_PREFETCH SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS ENABLE_DIRECT_MESH ENABLE_V05_ADDITIONAL_CONFIG ENABLE_DRAFT_QUANTIZATION ENABLE_CED_PREFIX_EXTEND ENABLE_PREFILL_LAYER_SEGMENTS ENABLE_L2_PREFETCH_CONFIG ENABLE_SINK_V2; do
+  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_TRELLISMX_ALIAS_SHARED_OUT SPARK_TRELLISMX_AB_FFN SPARK_TRELLISMX_DIRECT_ROCE SPARK_TRELLISMX_BANDED_SP SPARK_TRELLISMX_PREPACK_SP SPARK_P8_ROCE_PDL SPARK_DYNAMIC_MIXED_PREFILL SPARK_SHORT_INDEXER_SKIP SPARK_COPY_FIRST SPARK_COPY_FIRST_PARTIAL SPARK_COPY_DRAFTER_DUAL_WINDOW SPARK_ENGRAM_SLRU SPARK_ENGRAM_EARLY_PREFETCH SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS ENABLE_DIRECT_MESH ENABLE_V05_ADDITIONAL_CONFIG ENABLE_DRAFT_QUANTIZATION ENABLE_CED_PREFIX_EXTEND ENABLE_PREFILL_LAYER_SEGMENTS ENABLE_L2_PREFETCH_CONFIG ENABLE_SINK_V2; do
     local val="${!flag_name}"
     case "${val}" in
       0|1) ;;
       *) error "${flag_name} must be 0 or 1 (got '${val}')"; exit 1 ;;
     esac
   done
+
+  case "${SPARK_SCHEDULER_POLICY}" in
+    priority|fcfs) ;;
+    *) error "SPARK_SCHEDULER_POLICY must be priority|fcfs (got '${SPARK_SCHEDULER_POLICY}')"; exit 1 ;;
+  esac
+
+  case "${OMP_WAIT_POLICY}" in
+    PASSIVE|ACTIVE|AUTO|passive|active|auto) ;;
+    *) error "OMP_WAIT_POLICY must be PASSIVE|ACTIVE|AUTO (got '${OMP_WAIT_POLICY}')"; exit 1 ;;
+  esac
 
   case "${SPARK_DS41_CP_ASYNC_CACHE_HINT}" in
     auto|on|off|true|false|1|0) ;;
@@ -865,7 +885,13 @@ PY
     "${DSPARK_MODE}" \
     "${SPARK_TRELLISMX_BANDED_SP_BANDS}" \
     "${SPARK_MIXED_PREFILL_CHUNK}" \
-    "${ADAPTIVE_VERIFICATION_C1_SCALE}" <<'PY'
+    "${ADAPTIVE_VERIFICATION_C1_SCALE}" \
+    "${GOMP_SPINCOUNT}" \
+    "${SPARK_PRIORITY_AGING_S}" \
+    "${SPARK_KV_PEER_PROBE_DEADLINE_MS:-150}" \
+    "${SPARK_MIXED_PREFILL_HIGH_C}" \
+    "${SPARK_MIXED_PREFILL_CHUNK_HIGH_C}" \
+    "${SPARK_UMA_ADMISSION_FLOOR_MIB}" <<'PY'
 import sys
 pf_chunk = int(sys.argv[1])
 rp2_max = int(sys.argv[2])
@@ -884,6 +910,12 @@ dspark_mode = sys.argv[14]
 banded_sp_bands = int(sys.argv[15])
 mixed_pf_chunk = int(sys.argv[16])
 c1_scale = float(sys.argv[17])
+gomp_spincount = int(sys.argv[18])
+prio_aging_s = float(sys.argv[19])
+kv_peer_deadline_ms = int(sys.argv[20])
+mixed_high_c = int(sys.argv[21])
+mixed_chunk_high_c = int(sys.argv[22])
+uma_adm_floor_mib = int(sys.argv[23])
 assert 0 <= pf_chunk <= 8192 and (pf_chunk == 0 or pf_chunk % 64 == 0), (
     f"SPARK_TRELLISMX_PREFILL_CHUNK must be 0 or a multiple of 64 (<=8192), got {pf_chunk}"
 )
@@ -910,6 +942,24 @@ assert 1024 <= mixed_pf_chunk <= 32768 and mixed_pf_chunk % 256 == 0, (
 )
 assert 0.1 <= c1_scale <= 10.0, (
     f"ADAPTIVE_VERIFICATION_C1_SCALE must be in [0.1, 10.0], got {c1_scale}"
+)
+assert 0 <= gomp_spincount <= 1000000, (
+    f"GOMP_SPINCOUNT must be in [0, 1000000], got {gomp_spincount}"
+)
+assert 0.0 <= prio_aging_s <= 3600.0, (
+    f"SPARK_PRIORITY_AGING_S must be in [0.0, 3600.0], got {prio_aging_s}"
+)
+assert 10 <= kv_peer_deadline_ms <= 30000, (
+    f"SPARK_KV_PEER_PROBE_DEADLINE_MS must be in [10, 30000], got {kv_peer_deadline_ms}"
+)
+assert 0 <= mixed_high_c <= 64, (
+    f"SPARK_MIXED_PREFILL_HIGH_C must be in [0, 64], got {mixed_high_c}"
+)
+assert 1024 <= mixed_chunk_high_c <= 32768 and mixed_chunk_high_c % 256 == 0, (
+    f"SPARK_MIXED_PREFILL_CHUNK_HIGH_C must be a multiple of 256 in 1024..32768, got {mixed_chunk_high_c}"
+)
+assert uma_adm_floor_mib == 0 or (1024 <= uma_adm_floor_mib <= 32768), (
+    f"SPARK_UMA_ADMISSION_FLOOR_MIB must be 0 or in 1024..32768, got {uma_adm_floor_mib}"
 )
 if enable_pls and lptt > 0 and dspark_mode != "off":
     assert (max_batched - lptt) >= 64, (
@@ -1256,6 +1306,10 @@ build_vllm_args() {
     VLLM_ARGS+=(--long-prefill-token-threshold "${LONG_PREFILL_TOKEN_THRESHOLD}")
   fi
 
+  if [[ "${SPARK_SCHEDULER_POLICY}" == "priority" ]]; then
+    VLLM_ARGS+=(--scheduling-policy priority)
+  fi
+
   if [[ "${ENABLE_V05_ADDITIONAL_CONFIG}" == "1" ]]; then
     local additional_json
     additional_json="$(python3 - \
@@ -1485,6 +1539,8 @@ build_common_docker_env_args() {
     -e "MALLOC_MMAP_THRESHOLD_=1048576"
     -e "CUDA_DEVICE_MAX_CONNECTIONS=32"
     -e "OMP_NUM_THREADS=${OMP_NUM_THREADS}"
+    -e "OMP_WAIT_POLICY=${OMP_WAIT_POLICY}"
+    -e "GOMP_SPINCOUNT=${GOMP_SPINCOUNT}"
     -e "SAFETENSORS_FAST_GPU=1"
     -e "B12X_P8_UNIFORM_GEN2=${B12X_P8_UNIFORM_GEN2}"
     -e "B12X_P8_FC1_PREFILL_CTAS_PER_SM=${B12X_P8_FC1_PREFILL_CTAS_PER_SM}"
@@ -1601,6 +1657,9 @@ build_common_docker_env_args() {
   if [[ -n "${SPARK_RECALL_RELAY_URL}" ]]; then
     COMMON_DOCKER_ENV+=(-e "SPARK_RECALL_RELAY_URL=${SPARK_RECALL_RELAY_URL}")
   fi
+  if [[ -n "${SPARK_SPARSE_CUDAGRAPH_BUCKETS}" ]]; then
+    COMMON_DOCKER_ENV+=(-e "SPARK_SPARSE_CUDAGRAPH_BUCKETS=${SPARK_SPARSE_CUDAGRAPH_BUCKETS}")
+  fi
   COMMON_DOCKER_ENV+=(
     -e "SPARK_TRELLISMX_DIRECT_ROCE=${SPARK_TRELLISMX_DIRECT_ROCE}"
     -e "SPARK_TRELLISMX_BANDED_SP=${SPARK_TRELLISMX_BANDED_SP}"
@@ -1609,8 +1668,15 @@ build_common_docker_env_args() {
     -e "SPARK_P8_ROCE_PDL=${SPARK_P8_ROCE_PDL}"
     -e "SPARK_DYNAMIC_MIXED_PREFILL=${SPARK_DYNAMIC_MIXED_PREFILL}"
     -e "SPARK_MIXED_PREFILL_CHUNK=${SPARK_MIXED_PREFILL_CHUNK}"
+    -e "SPARK_MIXED_PREFILL_HIGH_C=${SPARK_MIXED_PREFILL_HIGH_C}"
+    -e "SPARK_MIXED_PREFILL_CHUNK_HIGH_C=${SPARK_MIXED_PREFILL_CHUNK_HIGH_C}"
     -e "SPARK_SHORT_INDEXER_SKIP=${SPARK_SHORT_INDEXER_SKIP}"
     -e "SPARK_COPY_FIRST=${SPARK_COPY_FIRST}"
+    -e "SPARK_COPY_FIRST_PARTIAL=${SPARK_COPY_FIRST_PARTIAL}"
+    -e "SPARK_COPY_DRAFTER_DUAL_WINDOW=${SPARK_COPY_DRAFTER_DUAL_WINDOW}"
+    -e "SPARK_SCHEDULER_POLICY=${SPARK_SCHEDULER_POLICY}"
+    -e "SPARK_PRIORITY_AGING_S=${SPARK_PRIORITY_AGING_S}"
+    -e "SPARK_UMA_ADMISSION_FLOOR_MIB=${SPARK_UMA_ADMISSION_FLOOR_MIB}"
   )
 }
 
@@ -2358,7 +2424,7 @@ launch() {
         offnode_kv_shared_flags="${offnode_kv_shared_flags} -e SPARK_RECALL_RELAY_URL=${SPARK_RECALL_RELAY_URL}"
       fi
       info "[DRY_RUN] Off-node CPU APIServer (run on 3rd host — --memory ${APISERVER_MEMORY_LIMIT}, 0 MiB GPU, frees +1.57 GiB UMA on head):"
-      info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
+      info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -e OMP_NUM_THREADS=${OMP_NUM_THREADS} -e OMP_WAIT_POLICY=${OMP_WAIT_POLICY} -e GOMP_SPINCOUNT=${GOMP_SPINCOUNT} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
     fi
     if [[ "${MEMGUARD_ENABLE}" == "1" ]]; then
       info "[DRY_RUN] Host memguard watchdogs on head & ${WORKER_SSH}: debounced (${MEMGUARD_SUSTAINED_POLLS}x) stop if MemAvailable < ${MEMGUARD_MIN_AVAIL_MIB} MiB (poll ${MEMGUARD_POLL_SEC}s, boot grace ${MEMGUARD_BOOT_GRACE_SEC}s @ ${MEMGUARD_BOOT_FLOOR_MIB} MiB, panic < ${MEMGUARD_PANIC_FLOOR_MIB} MiB x${MEMGUARD_PANIC_POLLS})"
@@ -2463,7 +2529,7 @@ wait_ready() {
           offnode_kv_shared_flags="${offnode_kv_shared_flags} -e SPARK_RECALL_RELAY_URL=${SPARK_RECALL_RELAY_URL}"
         fi
         info "Launch off-node CPU APIServer on your 3rd host (--memory ${APISERVER_MEMORY_LIMIT}, 0 MiB GPU, frees +1.57 GiB UMA on head):"
-        info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
+        info "  docker run -d --name deepseek-v41-1214-apiserver --network host --memory ${APISERVER_MEMORY_LIMIT} --memory-swap ${APISERVER_MEMORY_LIMIT} --log-opt max-size=${DOCKER_LOG_MAX_SIZE} --log-opt max-file=${DOCKER_LOG_MAX_FILE} -e OMP_NUM_THREADS=${OMP_NUM_THREADS} -e OMP_WAIT_POLICY=${OMP_WAIT_POLICY} -e GOMP_SPINCOUNT=${GOMP_SPINCOUNT} -v ${MODEL_DIR}:/models/raw:ro${offnode_kv_shared_flags} ${IMAGE} vllm serve /models/raw --data-parallel-size 1 --data-parallel-size-local 0 --data-parallel-address ${HEAD_CX7_IP} --data-parallel-rpc-port ${DP_RPC_PORT} --host ${HOST_BIND} --port ${PORT}"
         return 0
       fi
       if ! docker ps --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then

@@ -1,0 +1,338 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# DeepSeek-V4.1-Flash-1214 v0.6.2 single-layer overlay container for 2x NVIDIA DGX Spark (GB10, sm_121a).
+#
+# Base image compatibility:
+#   patches/v061_upstream/MANIFEST.json bundles all 4 v0.6.1 upstream fixes PLUS the 4 v0.6.2
+#   DirectMesh ExchangeLease / Engram overrides, so this overlay produces an identical v0.6.2
+#   runtime on top of either 1-layer deepseek-v41-1214-spark:v0.6.0 (default -> 2 layers total,
+#   <5 MiB delta) or deepseek-v41-1214-spark:v0.6.1 (--build-arg BASE_IMAGE=deepseek-v41-1214-spark:v0.6.1):
+#     DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.v062 -t deepseek-v41-1214-spark:v0.6.2 .
+#
+# Strict 100% lossless & UMA-safe defaults (P0-7):
+#   - SPARK_LM_HEAD_FP8=0 (strict 0-ULP BF16 + CERT=2 Cauchy-Schwarz default; opt-in mxfp8/carveout_mxfp8)
+#   - SPARK_EXPERT_BUDGET=0 (100% lossless default)
+#   - SPARK_TRELLISMX_BANDED_SP=0, SPARK_TRELLISMX_PREPACK_SP=0, SPARK_COPY_FIRST_PARTIAL=0,
+#     SPARK_COPY_DRAFTER_DUAL_WINDOW=0 (conservative defaults; toggled per qualification arm)
+#   - SPARK_UMA_ADMISSION_FLOOR_MIB=1536 (proactive scheduler admission shedding above 1,229 MiB floor)
+
+ARG BASE_IMAGE=deepseek-v41-1214-spark:v0.6.0
+FROM ${BASE_IMAGE} AS runtime-1214-v062
+
+USER root
+
+LABEL org.opencontainers.image.title="deepseek-v41-1214-spark" \
+      org.opencontainers.image.version="v0.6.2" \
+      org.opencontainers.image.description="DeepSeek-V4.1-Flash-1214 v0.6.2 on 2x DGX Spark (0-ULP lossless defaults + ExchangeLease BandedSP + PrepackSP + Priority Preemption + Zero-Dict kvpeer + DS41QHB2 Recall)"
+
+ENV OMP_NUM_THREADS=1 \
+    OMP_WAIT_POLICY=PASSIVE \
+    GOMP_SPINCOUNT=0 \
+    SPARK_TRELLISMX_AB_FFN=1 \
+    SPARK_TRELLISMX_DIRECT_ROCE=1 \
+    SPARK_TRELLISMX_BANDED_SP=0 \
+    SPARK_TRELLISMX_BANDED_SP_BANDS=10 \
+    SPARK_TRELLISMX_PREPACK_SP=0 \
+    SPARK_P8_ROCE_PDL=1 \
+    SPARK_DYNAMIC_MIXED_PREFILL=1 \
+    SPARK_MIXED_PREFILL_CHUNK=4096 \
+    SPARK_MIXED_PREFILL_HIGH_C=3 \
+    SPARK_MIXED_PREFILL_CHUNK_HIGH_C=2048 \
+    SPARK_SHORT_INDEXER_SKIP=1 \
+    SPARK_COPY_FIRST=1 \
+    SPARK_COPY_FIRST_PARTIAL=0 \
+    SPARK_COPY_DRAFTER_DUAL_WINDOW=0 \
+    SPARK_SCHEDULER_POLICY=priority \
+    SPARK_PRIORITY_AGING_S=30 \
+    SPARK_UMA_ADMISSION_FLOOR_MIB=1536 \
+    SPARK_KV_PEER_PROBE_DEADLINE_MS=150 \
+    SPARK_ENGRAM_EARLY_PREFETCH=0 \
+    SPARK_ENGRAM_SLRU=1 \
+    SPARK_ENGRAM_SLRU_BUDGET_MIB=64 \
+    SPARK_LM_HEAD_FP8=0 \
+    SPARK_EXPERT_BUDGET=0
+
+RUN --mount=type=bind,source=.,target=/src,readonly <<'BUILD_EOF'
+set -eux
+
+# 1. Install all 8 v0.6.1 / v0.6.2 upstream overrides verified via MANIFEST.json
+python3 - <<'PY'
+import json
+import shutil
+from pathlib import Path
+
+src_root = Path("/src")
+manifest = json.loads((src_root / "patches/v061_upstream/MANIFEST.json").read_text(encoding="utf-8"))
+assert manifest.get("version") == "v0.6.2", manifest
+entries = manifest.get("files") or []
+assert len(entries) == 8, f"expected 8 upstream files, got {len(entries)}"
+for item in entries:
+    s = src_root / item["source"]
+    d = Path(item["container_dest"])
+    assert s.is_file(), f"missing upstream source: {s}"
+    assert d.parent.is_dir(), f"missing container destination parent: {d.parent}"
+    shutil.copy2(s, d)
+    print(f"Installed upstream override: {s.name} -> {d}")
+PY
+
+# 2. Sync updated v0.6.2 patches & standalone stdlib daemons/scripts
+mkdir -p /opt/deepseek-v41-1214/patches /opt/deepseek-v41-1214/scripts /opt/deepseek-v41-1214/csrc
+cp -f /src/patches/deepseek_v41_1214_encoding.py /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py
+rm -rf /opt/deepseek-v41-1214/patches/spark_ds41_trellismx /opt/deepseek-v41-1214/patches/v061_upstream /opt/deepseek-v41-1214/patches/__pycache__
+cp -a /src/patches/spark_ds41_trellismx /opt/deepseek-v41-1214/patches/spark_ds41_trellismx
+cp -a /src/patches/v061_upstream /opt/deepseek-v41-1214/patches/v061_upstream
+find /opt/deepseek-v41-1214/patches -name '__pycache__' -type d -exec rm -rf {} +
+for scr in kvpeer_v062.py api_gateway_v062.py spark_probe.py; do
+  cp -f "/src/scripts/${scr}" "/opt/deepseek-v41-1214/scripts/${scr}"
+  chmod +x "/opt/deepseek-v41-1214/scripts/${scr}"
+done
+
+# 3. Rebuild C++/io_uring shared libraries (sorted DS41KVI1 mmap C reader + SLRU cache)
+for cf in kv_nvme_store.h kv_nvme_store.cpp kv_nvme_store.py engram_lru_cache.h engram_lru_cache.cpp engram_lru_cache.py Makefile; do
+  cp -f "/src/csrc/${cf}" "/opt/deepseek-v41-1214/csrc/${cf}"
+done
+make -C /opt/deepseek-v41-1214/csrc -B -j4 libkv_nvme_store.so libengram_lru_cache.so
+ldd /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "liburing.so"
+nm -D /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "ds41_kv_ro_index_open"
+cp -f /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so /opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so /usr/local/lib/
+ldconfig
+
+# 4. Re-apply batched single-lock SLRU patch onto clean upstream _row_plan.h & prebuild engram_rows
+if [ -f /opt/spark-ds41f/candidate/spark_ds41/spark_ds41/engram_rows/_row_plan.h ]; then
+  cp -f /opt/spark-ds41f/candidate/spark_ds41/spark_ds41/engram_rows/_row_plan.h \
+    /usr/local/lib/python3.12/dist-packages/spark_ds41/engram_rows/_row_plan.h
+fi
+python3 /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/engram_slru_patch.py
+rm -rf /opt/spark-ds41f/native/engram_rows /opt/spark-ds41f/native/*engram*.so
+LIBRARY_PATH=/usr/local/cuda/lib64/stubs python3 - <<'PY'
+import os
+import subprocess
+import sys
+from pathlib import Path
+from spark_ds41.engram_rows import _native as engram_native
+
+builder = getattr(engram_native, "prebuild", engram_native._build)
+native_path = Path(builder())
+linked = subprocess.check_output(["ldd", str(native_path)], text=True)
+assert "liburing.so" in linked, f"engram_rows rebuilt without io_uring: {linked}"
+assert b"ds41_engram_cache_lookup_batch" in native_path.read_bytes(), (
+    f"engram_rows missing SLRU batch lookup symbol in {native_path}"
+)
+print("Prebuilt v0.6.2 batched-SLRU Engram reader:", native_path)
+sys.stdout.flush()
+os._exit(0)
+PY
+
+# 5. Bump Python package dist-info metadata to 0.6.2
+python3 - <<'PY'
+import shutil
+import sysconfig
+from pathlib import Path
+
+pure = Path(sysconfig.get_paths()["purelib"])
+for old_di in pure.glob("deepseek_v41_1214_spark-*.dist-info"):
+    shutil.rmtree(old_di, ignore_errors=True)
+dist_info = pure / "deepseek_v41_1214_spark-0.6.2.dist-info"
+dist_info.mkdir(parents=True, exist_ok=True)
+(dist_info / "METADATA").write_text(
+    "Metadata-Version: 2.1\n"
+    "Name: deepseek-v41-1214-spark\n"
+    "Version: 0.6.2\n"
+    "Summary: DeepSeek-V4.1-Flash-1214 v0.6.2 encoding, ExchangeLease BandedSP, Priority Scheduler, and TrellisMX P8 hybrid MoE plugin\n",
+    encoding="utf-8",
+)
+(dist_info / "entry_points.txt").write_text(
+    "[vllm.general_plugins]\n"
+    "deepseek_v41_1214 = spark_ds41_trellismx.plugin_hook:register_1214_stack\n",
+    encoding="utf-8",
+)
+(dist_info / "INSTALLER").write_text("docker\n", encoding="utf-8")
+PY
+
+# 6. Syntax compile, standalone daemon self-tests, nvcc sm_121a cubin verification & full 23-hook registration check
+python3 -m py_compile \
+  /usr/local/lib/python3.12/dist-packages/spark_ds41/model/model.py \
+  /usr/local/lib/python3.12/dist-packages/spark_ds41/scheduler/mixin.py \
+  /opt/spark-ds41f/candidate/vllm/vllm/v1/core/sched/scheduler.py \
+  /opt/spark-ds41f/candidate/vllm/vllm/v1/worker/gpu/model_runner.py \
+  /usr/local/lib/python3.12/dist-packages/spark_ds41/model/sp_prefill.py \
+  /usr/local/lib/python3.12/dist-packages/spark_ds41/model/engram.py \
+  /usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/collectives.py \
+  /usr/local/lib/python3.12/dist-packages/sparknet/oneshot/mesh.py \
+  /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py \
+  /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/*.py \
+  /opt/deepseek-v41-1214/scripts/kvpeer_v062.py \
+  /opt/deepseek-v41-1214/scripts/api_gateway_v062.py \
+  /opt/deepseek-v41-1214/scripts/spark_probe.py
+python3 /opt/deepseek-v41-1214/scripts/kvpeer_v062.py --offline-self-test
+python3 /opt/deepseek-v41-1214/scripts/api_gateway_v062.py --offline-self-test
+python3 - <<'PY'
+import sys
+
+assert "torch" not in sys.modules, "autoload .pth must not eagerly import torch"
+assert "numpy" not in sys.modules, "autoload .pth must not eagerly import numpy"
+
+import spark_ds41_trellismx
+
+assert "torch" not in sys.modules, "import spark_ds41_trellismx must not eagerly import torch"
+assert "numpy" not in sys.modules, "import spark_ds41_trellismx must not eagerly import numpy"
+assert spark_ds41_trellismx.attach_ledger.STACK_VERSION == "v0.6.2", (
+    spark_ds41_trellismx.attach_ledger.STACK_VERSION
+)
+
+import argparse
+import importlib.metadata as metadata
+import inspect
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+assert metadata.version("deepseek-v41-1214-spark") == "0.6.2"
+eps = {ep.name: ep.value for ep in metadata.entry_points(group="vllm.general_plugins")}
+assert "spark_ds41" in eps and "deepseek_v41_1214" in eps, eps
+
+# Verify sm_121a nvcc compilation of updated P8 DirectMesh RoCE & PrepackSP kernels
+from spark_ds41_trellismx import p8_direct_roce, p8_prepack_input
+
+src_roce = p8_direct_roce.render_p8_roce_cuda_source(
+    topk=6, hidden=5120, experts=192, intermediate=1536
+)
+prep_sig = inspect.signature(p8_prepack_input.render_p8_prepack_cuda_source)
+prep_kw = {
+    k: v
+    for k, v in {"hidden": 5120, "experts": 192, "topk": 6}.items()
+    if k in prep_sig.parameters
+}
+src_prep = p8_prepack_input.render_p8_prepack_cuda_source(**prep_kw)
+with tempfile.TemporaryDirectory() as td:
+    for name, src in (("p8_roce.cu", src_roce), ("p8_prepack.cu", src_prep)):
+        cu = Path(td) / name
+        cu.write_text(src, encoding="utf-8")
+        subprocess.run(
+            [
+                "/usr/local/cuda/bin/nvcc",
+                "-O3",
+                "-std=c++17",
+                "-arch=sm_121a",
+                "--cubin",
+                str(cu),
+                "-o",
+                f"{cu}.cubin",
+            ],
+            check=True,
+        )
+
+# Verify upstream ExchangeLease & RankOrderParts installation
+import sparknet.oneshot.mesh as mesh_mod
+import spark_ds41.tilelang.collectives as coll_mod
+
+assert hasattr(mesh_mod, "ExchangeLease"), "ExchangeLease missing from sparknet.oneshot.mesh"
+assert hasattr(coll_mod, "RankOrderParts"), "RankOrderParts missing from spark_ds41.tilelang.collectives"
+
+import vllm.platforms as _vp
+if not getattr(_vp.current_platform, "device_type", ""):
+    _vp.current_platform.device_type = "cuda"
+
+from vllm.engine.arg_utils import EngineArgs
+import spark_ds41.plugin as _s41_plugin
+
+_s41_plugin.register()
+res = spark_ds41_trellismx.register_1214_stack()
+print("v0.6.2 plugin registration:", res)
+
+expected_hooks = {
+    "cli_hook",
+    "encoding_hook",
+    "quant_hook",
+    "loader_hook",
+    "pynccl_uint32_hook",
+    "engram_pin_scales_hook",
+    "sink_merge_slice_hook",
+    "sink_request_error_hook",
+    "post_load_trim_hook",
+    "sparse_cudagraph_hook",
+    "dspark_chained_hook",
+    "nvme_kv_connector_hook",
+    "engram_early_prefetch_hook",
+    "kv_prewarm_router_hook",
+    "lm_head_fp8_hook",
+    "cross_session_copy_hook",
+    "expert_budget_hook",
+    "headless_inline_core_hook",
+    "dynamic_mixed_prefill_hook",
+    "short_indexer_skip_hook",
+    "copy_first_hook",
+    "scheduler_priority_hook",
+    "copy_drafter_dual_window_hook",
+}
+assert expected_hooks == set(res), (expected_hooks ^ set(res), res)
+
+must_attach_cpu = (
+    "cli_hook",
+    "encoding_hook",
+    "quant_hook",
+    "loader_hook",
+    "pynccl_uint32_hook",
+    "engram_pin_scales_hook",
+    "sink_request_error_hook",
+    "sparse_cudagraph_hook",
+    "nvme_kv_connector_hook",
+    "kv_prewarm_router_hook",
+    "lm_head_fp8_hook",
+    "expert_budget_hook",
+    "headless_inline_core_hook",
+    "dynamic_mixed_prefill_hook",
+    "scheduler_priority_hook",
+)
+missing_attach = [h for h in must_attach_cpu if not res.get(h)]
+assert not missing_attach, f"CPU-attachable hooks failed to attach: {missing_attach} ({res})"
+
+status_payload = spark_ds41_trellismx.build_spark_status_payload()
+assert status_payload["version"] == "v0.6.2", status_payload["version"]
+hooks_ledger = status_payload["hooks"]
+must_be_on = (
+    "cli_hook",
+    "encoding_hook",
+    "pynccl_uint32_hook",
+    "engram_pin_scales_hook",
+    "sink_request_error_hook",
+    "sparse_cudagraph_hook",
+    "nvme_kv_connector_hook",
+    "kv_prewarm_router_hook",
+    "dynamic_mixed_prefill_hook",
+    "scheduler_priority_hook",
+)
+bad_on = {h: hooks_ledger.get(h) for h in must_be_on if hooks_ledger.get(h, {}).get("status") != "on"}
+assert not bad_on, f"Enabled CPU-attachable hooks not 'on' in attach_ledger: {bad_on}"
+must_be_idle = (
+    "lm_head_fp8_hook",
+    "expert_budget_hook",
+    "dspark_chained_hook",
+    "engram_early_prefetch_hook",
+    "copy_drafter_dual_window_hook",
+)
+bad_idle = {h: hooks_ledger.get(h) for h in must_be_idle if hooks_ledger.get(h, {}).get("status") != "idle"}
+assert not bad_idle, f"0-ULP/opt-in disabled hooks not 'idle' in attach_ledger: {bad_idle}"
+
+parser = argparse.ArgumentParser()
+EngineArgs.add_cli_args(parser)
+parsed = parser.parse_args(["--trellismx-dir", "/models/trellismx"])
+assert parsed.trellismx_dir == "/models/trellismx"
+
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+reg = getattr(OffloadingSpecFactory, "_registry", {})
+assert "TrellisMXNVMeOffloadingSpec" in reg, f"missing TrellisMXNVMeOffloadingSpec in {reg}"
+
+import spark_ds41.model.kernels as _s41_kernels
+assert getattr(_s41_kernels.can_ab_ffn_sp, "_ds41_1214_ab_ffn_gate_patched", False), (
+    "AB_FFN gate missing on can_ab_ffn_sp"
+)
+
+shutil.rmtree("/tmp/spark-ds41-attach", ignore_errors=True)
+print("ALL v0.6.2 overlay build checks PASSED!")
+sys.stdout.flush()
+os._exit(0)
+PY
+BUILD_EOF

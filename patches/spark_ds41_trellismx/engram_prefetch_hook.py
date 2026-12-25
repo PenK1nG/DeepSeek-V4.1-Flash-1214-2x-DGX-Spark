@@ -62,14 +62,14 @@ class EngramSlruConfig:
     """Configuration for the C++17 L1 RAM SLRU + Bloom Doorkeeper Engram cache."""
 
     enabled: bool = True
-    budget_mib: float = 256.0
+    budget_mib: float = 64.0
     protected_fraction: float = 0.75
     prefill_doorkeeper: bool = True
     num_shards: int = 1  # Single io_uring worker per table (~19.6 ns/row)
 
     @classmethod
     def from_env(cls) -> "EngramSlruConfig":
-        budget = max(32.0, min(4096.0, _env_float("SPARK_ENGRAM_SLRU_BUDGET_MIB", 256.0)))
+        budget = max(32.0, min(4096.0, _env_float("SPARK_ENGRAM_SLRU_BUDGET_MIB", 64.0)))
         prot = max(0.10, min(0.90, _env_float("SPARK_ENGRAM_SLRU_PROTECTED_FRAC", 0.75)))
         return cls(
             enabled=_env_bool("SPARK_ENGRAM_SLRU", True),
@@ -228,7 +228,8 @@ def split_engram_prefetch_by_layer(
 
     def _ensure_ids() -> Any:
         if not state["computed"]:
-            state["next_ids"] = compute_ids_fn()
+            computed_ids = compute_ids_fn()
+            state["next_ids"] = computed_ids
             state["computed"] = True
         return state["next_ids"]
 
@@ -242,20 +243,53 @@ def split_engram_prefetch_by_layer(
             def _run() -> None:
                 if fired[0]:
                     return
-                fired[0] = True
                 ids = _ensure_ids()
-                if ids is None:
-                    return
-                disk_rows = getattr(
-                    getattr(target_engram, "embed_tokens", None), "disk_rows", None
-                )
-                if disk_rows is not None:
-                    disk_rows.prefetch(ids[:, col_idx])
+                if ids is not None:
+                    disk_rows = getattr(
+                        getattr(target_engram, "embed_tokens", None), "disk_rows", None
+                    )
+                    if disk_rows is not None:
+                        disk_rows.prefetch(ids[:, col_idx])
+                # Mark fired ONLY after ID computation and prefetch submission succeed
+                # so a transient exception at Layer 1 retries cleanly at Layer 14.
+                fired[0] = True
 
             return _run
 
         closures[h_idx] = _make_layer_prefetch()
     return closures
+
+
+def _is_segmented_prefill_active(*objs: Any) -> bool:
+    """Return True when layer-segmented prefill is active on any model/state/batch object.
+
+    Checks ``_active_prefill_segment`` / ``_paused_prefill_carry`` (``spark_ds41``
+    ``DeepseekV4Model``) as well as ``prefill_layer_segment`` / ``prefill_segment_final``
+    so early Layer-1 chunk-(k+1) prefetch NEVER re-targets L01's prefetch buffer
+    mid-segment.
+    """
+    for obj in objs:
+        if obj is None:
+            continue
+        for attr in (
+            "_active_prefill_segment",
+            "active_prefill_segment",
+            "_paused_prefill_carry",
+            "prefill_layer_segment",
+            "_prefill_layer_segment",
+        ):
+            if getattr(obj, attr, None) is not None:
+                return True
+        if getattr(obj, "prefill_segment_final", None) is False:
+            return True
+        seg_fn = getattr(obj, "active_segment_engram_layer_indices", None)
+        if callable(seg_fn):
+            try:
+                if seg_fn() is not None:
+                    return True
+            except Exception:
+                pass
+    return False
 
 
 def install_engram_early_prefetch_hook(
@@ -297,6 +331,10 @@ def install_engram_early_prefetch_hook(
     def _patched_make_engram_prefetch(self: Any, model: Any, input_batch: Any) -> Any:
         base_fn = orig_make(self, model, input_batch)
         if base_fn is None or not _env_bool("SPARK_ENGRAM_EARLY_PREFETCH", True):
+            return base_fn
+        if _is_segmented_prefill_active(
+            self, model, getattr(model, "model", None), input_batch
+        ):
             return base_fn
 
         # True per-layer split: L01 prefetches ONLY L01's chunk-(k+1) rows right
@@ -366,14 +404,22 @@ def install_engram_early_prefetch_hook(
                 pending_early = getattr(l0_engram, "_ds41_1214_pending_early_prefetch", None)
                 if pending_early is not None:
                     l0_engram._ds41_1214_pending_early_prefetch = None
+                    if _is_segmented_prefill_active(
+                        self, model, getattr(model, "model", None)
+                    ):
+                        return out
+                    stage_fn = getattr(model, "_pending_engram_stage", None)
                     try:
                         # If model still has chunk-k L14 stage pending, kick it
                         # off first so L14's current-chunk read enters io_uring
                         # ahead of L01's next-chunk prefetch.
-                        stage_fn = getattr(model, "_pending_engram_stage", None)
                         if stage_fn is not None:
                             model._pending_engram_stage = None
-                            stage_fn()
+                            try:
+                                stage_fn()
+                            except Exception:
+                                model._pending_engram_stage = stage_fn
+                                raise
                         pending_early()
                     except Exception:
                         logger.debug("Early L01 Engram prefetch skipped", exc_info=True)

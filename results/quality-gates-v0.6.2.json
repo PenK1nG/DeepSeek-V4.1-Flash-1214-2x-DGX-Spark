@@ -1,0 +1,87 @@
+{
+  "version": "v0.6.2",
+  "image_digest": "sha256:aea4bb00cd08eca00e0963ad482a0ad5edfdb6cf381c375c25c505101c25c3da",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "gpu_clock_mhz": 2418,
+  "gates": {
+    "long_copy": {
+      "pass": true,
+      "completion_tokens": 946,
+      "wall_s": 3.954,
+      "e2e_tps": 239.25,
+      "decode_tps": 268.81
+    },
+    "tool_roundtrip": {
+      "pass": true,
+      "num_tool_calls": 2,
+      "turn1_s": 1.002,
+      "turn2_s": 0.494
+    },
+    "vision_3img": {
+      "pass": true,
+      "wall_s": 0.550,
+      "ordered_colors": ["red", "green", "blue"]
+    },
+    "vision_pyav_mp4": {
+      "pass": true,
+      "frames": 3,
+      "wall_s": 0.495,
+      "ordered_colors": ["red", "green", "blue"]
+    },
+    "niah_403k_cold_and_hot_apc": {
+      "pass": true,
+      "prompt_tokens": 403472,
+      "needle": "FALCON-239300",
+      "cold_ttft_s": 58.672,
+      "cold_tps": 6876.8,
+      "hot_apc_ttft_s": 1.062,
+      "hot_apc_tps": 379809.8,
+      "hot_cache_hit_pct": 100.0
+    },
+    "niah_464k_cold_and_hot_apc": {
+      "pass": true,
+      "prompt_tokens": 463842,
+      "cold_ttft_s": 66.759,
+      "cold_tps": 6948.0,
+      "hot_apc_ttft_s": 1.082,
+      "hot_apc_tps": 428610.2,
+      "hot_cache_hit_pct": 99.95
+    },
+    "layer20_interleaved_pause_resume": {
+      "pass": true,
+      "interleaved_short_prefills": 276,
+      "long_requests_tested": 6,
+      "exact_matches_vs_solo": 6,
+      "sink_flagged_delta": 0,
+      "tok0_lp_max_diff": 0.0
+    },
+    "spark_status": {
+      "version": "v0.6.2",
+      "registered_hooks": 23,
+      "summary": {
+        "on": 19,
+        "idle": 5,
+        "off": 0,
+        "total_fallbacks": 0
+      },
+      "by_role": {
+        "apiserver": {
+          "off": 0,
+          "total_fallbacks": 0
+        },
+        "engine_core": {
+          "off": 0,
+          "total_fallbacks": 0
+        },
+        "worker": {
+          "off": 0,
+          "total_fallbacks": 0
+        }
+      }
+    }
+  },
+  "post_gate_free_uma_mib": {
+    "head_rank0_mib": 3859.6,
+    "worker_rank1_mib": 4848.2
+  }
+}

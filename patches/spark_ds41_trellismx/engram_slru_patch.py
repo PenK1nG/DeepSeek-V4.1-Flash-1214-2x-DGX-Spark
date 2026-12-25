@@ -16,9 +16,9 @@ Why C-level integration:
         worker thread) with zero Python GIL or mutex contention,
       - 75% Protected / 25% Probationary SLRU + 2-hash Bloom Doorkeeper
         (``100%`` Protected decode survival across 500K prefill scans!),
-      - Fixed ``SPARK_ENGRAM_SLRU_BUDGET_MIB`` slab (default ``256 MiB`` total
-        = ``128 MiB`` per L01/L14 table -> ~836K cached rows, fitting inside
-        the 306 MiB freed by online FP8/MXFP8 ``lm_head``!),
+      - Fixed ``SPARK_ENGRAM_SLRU_BUDGET_MIB`` slab (default ``64 MiB`` total
+        = ``32 MiB`` per L01/L14 table -> ~209K cached rows across Protected +
+        Probationary segments with zero GB10 UMA pressure),
       - 100% graceful fallback to the stock 4-way cache whenever
         ``SPARK_ENGRAM_SLRU=0`` or ``libengram_lru_cache.so`` is absent.
 """
@@ -33,9 +33,17 @@ PATCH_MARKER = "SPARK_DS41_SLRU_PATCHED"
 _HEADER_ANCHOR = "#include <time.h>\n"
 _HEADER_INSERT = """#include <time.h>
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <strings.h>
 /* SPARK_DS41_SLRU_PATCHED */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define PLE_SLRU_ALIGNOF_I64 _Alignof(int64_t)
+#elif defined(__GNUC__) || defined(__clang__)
+#define PLE_SLRU_ALIGNOF_I64 __alignof__(int64_t)
+#else
+#define PLE_SLRU_ALIGNOF_I64 sizeof(int64_t)
+#endif
 typedef struct {
     uint64_t capacity_rows;
     uint32_t num_shards;
@@ -59,6 +67,8 @@ typedef int64_t (*ple_slru_insert_scat_fn)(
 _STRUCT_ANCHOR = "    uint64_t cache_hits, cache_misses;\n} ple_plan_t;\n"
 _STRUCT_INSERT = """    uint64_t cache_hits, cache_misses;
     size_t miss_cap;
+    uint32_t *slru_miss_idx;
+    uint8_t *slru_hit_flags;
     void *slru_lib;
     void *slru_cache;
     ple_slru_lookup_fn slru_lookup;
@@ -113,7 +123,7 @@ static inline void ple_slru_try_init(ple_plan_t *reader) {
         return;
     }
 
-    double total_mib = 256.0;
+    double total_mib = 64.0;
     const char *env_mib = getenv("SPARK_ENGRAM_SLRU_BUDGET_MIB");
     if (env_mib && *env_mib) {
         double parsed = strtod(env_mib, NULL);
@@ -156,6 +166,10 @@ static inline void ple_slru_try_init(ple_plan_t *reader) {
 
 _RELEASE_ANCHOR = "    free(reader->miss_scales);\n}\n"
 _RELEASE_INSERT = """    free(reader->miss_scales);
+    free(reader->slru_miss_idx);
+    reader->slru_miss_idx = NULL;
+    free(reader->slru_hit_flags);
+    reader->slru_hit_flags = NULL;
     if (reader->slru_cache && reader->slru_destroy) {
         reader->slru_destroy(reader->slru_cache);
         reader->slru_cache = NULL;
@@ -182,10 +196,14 @@ _INIT_INSERT = """    ple_slru_try_init(reader);
         reader->miss_lookups = malloc(miss_cap * sizeof(*reader->miss_lookups));
         reader->miss_ids = malloc(miss_cap * sizeof(*reader->miss_ids));
         reader->miss_scales = malloc(miss_cap * 8u);
-        if (!reader->miss_lookups || !reader->miss_ids || !reader->miss_scales)
+        reader->slru_miss_idx = malloc(miss_cap * sizeof(*reader->slru_miss_idx));
+        reader->slru_hit_flags = malloc(miss_cap);
+        if (!reader->miss_lookups || !reader->miss_ids || !reader->miss_scales ||
+            !reader->slru_miss_idx || !reader->slru_hit_flags)
             return ENOMEM;
         memset(reader->miss_weights, 0, miss_cap * 256u);
         memset(reader->miss_scales, 0, miss_cap * 8u);
+        memset(reader->slru_hit_flags, 0, miss_cap);
         return 0;
     }
     if (cache_rows > 0) {
@@ -239,6 +257,28 @@ _PLAN_USE_INSERT = """    bool use_slru = reader->slru_cache != NULL && (count <
     bool use_cache = !use_slru && reader->cache_sets > 0 && (count <= reader->max_lookups || dst_is_cached);
     bool check_cache = use_cache && reader->cache_populated > 0;
     bool fill_cache = use_slru || use_cache;
+    bool slru_batched = false;
+    if (use_slru && count > 0u && count <= reader->miss_cap &&
+        ids != NULL &&
+        (((uintptr_t)ids & (PLE_SLRU_ALIGNOF_I64 - 1u)) == 0u) &&
+        reader->weight_bytes == 256u &&
+        (reader->scale_bytes == 0u || reader->scale_bytes == 8u) &&
+        reader->slru_miss_idx != NULL && reader->slru_hit_flags != NULL) {
+        uint32_t slru_batch_misses = 0u;
+        uint8_t *s_batch_dst = (reader->scale_bytes == 8u) ? (uint8_t *)dst_scales : NULL;
+        memset(reader->slru_hit_flags, 1, count);
+        if (reader->slru_lookup(
+                reader->slru_cache, 0u, (uint32_t)count,
+                (const int64_t *)(const void *)ids,
+                (uint8_t *)dst_weights, s_batch_dst,
+                reader->slru_miss_idx, NULL, &slru_batch_misses) == 0) {
+            for (uint32_t k = 0u; k < slru_batch_misses; k++) {
+                uint32_t mi = reader->slru_miss_idx[k];
+                if (mi < count) reader->slru_hit_flags[mi] = 0u;
+            }
+            slru_batched = true;
+        }
+    }
 """
 
 _PLAN_USE_ANCHOR_1221 = """    size_t count_limit = ids_compact ? reader->max_owned_lookups : reader->max_lookups;
@@ -251,6 +291,28 @@ _PLAN_USE_INSERT_1221 = """    size_t count_limit = ids_compact ? reader->max_ow
     bool use_cache = !use_slru && reader->cache_sets > 0 && (count <= count_limit || dst_is_cached);
     bool check_cache = use_cache && reader->cache_populated > 0;
     bool fill_cache = use_slru || use_cache;
+    bool slru_batched = false;
+    if (use_slru && ids_compact && count > 0u && count <= reader->miss_cap &&
+        ids != NULL &&
+        (((uintptr_t)ids & (PLE_SLRU_ALIGNOF_I64 - 1u)) == 0u) &&
+        reader->weight_bytes == 256u &&
+        (reader->scale_bytes == 0u || reader->scale_bytes == 8u) &&
+        reader->slru_miss_idx != NULL && reader->slru_hit_flags != NULL) {
+        uint32_t slru_batch_misses = 0u;
+        uint8_t *s_batch_dst = (reader->scale_bytes == 8u) ? (uint8_t *)dst_scales : NULL;
+        memset(reader->slru_hit_flags, 1, count);
+        if (reader->slru_lookup(
+                reader->slru_cache, 0u, (uint32_t)count,
+                (const int64_t *)(const void *)ids,
+                (uint8_t *)dst_weights, s_batch_dst,
+                reader->slru_miss_idx, NULL, &slru_batch_misses) == 0) {
+            for (uint32_t k = 0u; k < slru_batch_misses; k++) {
+                uint32_t mi = reader->slru_miss_idx[k];
+                if (mi < count) reader->slru_hit_flags[mi] = 0u;
+            }
+            slru_batched = true;
+        }
+    }
 """
 
 _PLAN_LOOKUP_ANCHOR = """        uint32_t frag_miss = PLE_NO_MISS;
@@ -258,12 +320,18 @@ _PLAN_LOOKUP_ANCHOR = """        uint32_t frag_miss = PLE_NO_MISS;
 """
 _PLAN_LOOKUP_INSERT_TEMPLATE = """        uint32_t frag_miss = PLE_NO_MISS;
         if (use_slru) {{
-            uint32_t slru_misses = 0u;
-            uint8_t *w_dst = dst_weights ? (uint8_t *)(dst_weights + {idx_expr} * 256u) : NULL;
-            uint8_t *s_dst = dst_scales ? (uint8_t *)(dst_scales + {idx_expr} * 8u) : NULL;
-            if (reader->slru_lookup(
-                    reader->slru_cache, 0u, 1u, &id, w_dst, s_dst,
-                    NULL, NULL, &slru_misses) == 0 && slru_misses == 0u) {{
+            bool slru_is_hit = false;
+            if (slru_batched) {{
+                slru_is_hit = (reader->slru_hit_flags[{idx_expr}] != 0u);
+            }} else {{
+                uint32_t slru_misses = 0u;
+                uint8_t *w_dst = dst_weights ? (uint8_t *)(dst_weights + {idx_expr} * 256u) : NULL;
+                uint8_t *s_dst = (dst_scales && reader->scale_bytes == 8u) ? (uint8_t *)(dst_scales + {idx_expr} * 8u) : NULL;
+                slru_is_hit = (reader->slru_lookup(
+                        reader->slru_cache, 0u, 1u, &id, w_dst, s_dst,
+                        NULL, NULL, &slru_misses) == 0 && slru_misses == 0u);
+            }}
+            if (slru_is_hit) {{
                 reader->cache_hits++;
                 continue;
             }}

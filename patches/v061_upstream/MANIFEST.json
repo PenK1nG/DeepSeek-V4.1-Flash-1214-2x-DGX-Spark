@@ -1,0 +1,46 @@
+{
+  "version": "v0.6.2",
+  "base_image": "deepseek-v41-1214-spark:v0.6.0 (or :v0.6.1)",
+  "files": [
+    {
+      "source": "patches/v061_upstream/model.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/model.py",
+      "description": "v0.6.1 Layer-20 paused candidate staging fix + v0.6.2 ExchangeLease.detach_copy() on prefill_layer_segments pause"
+    },
+    {
+      "source": "patches/v061_upstream/mixin.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/scheduler/mixin.py",
+      "description": "v0.6.1 scheduler mixin segment-carry alignment"
+    },
+    {
+      "source": "patches/v061_upstream/scheduler.py",
+      "container_dest": "/opt/spark-ds41f/candidate/vllm/vllm/v1/core/sched/scheduler.py",
+      "description": "v0.6.1 vLLM V1 scheduler upstream patch"
+    },
+    {
+      "source": "patches/v061_upstream/model_runner.py",
+      "container_dest": "/opt/spark-ds41f/candidate/vllm/vllm/v1/worker/gpu/model_runner.py",
+      "description": "v0.6.1 vLLM V1 GPU model runner upstream patch"
+    },
+    {
+      "source": "patches/v061_upstream/sp_prefill.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/sp_prefill.py",
+      "description": "v0.6.2 generation-tracked ExchangeLease replacing pointer-only _PENDING_BANDED_TAIL + active Engram prefetch fence"
+    },
+    {
+      "source": "patches/v061_upstream/engram.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/engram.py",
+      "description": "v0.6.2 pre-collective RankOrderParts/ExchangeLease materialization + side-stream prefetch event tracking"
+    },
+    {
+      "source": "patches/v061_upstream/collectives.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/collectives.py",
+      "description": "v0.6.2 RankOrderParts lease integration, preemption-safe packed view, and release-on-sum"
+    },
+    {
+      "source": "patches/v061_upstream/mesh.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/sparknet/oneshot/mesh.py",
+      "description": "v0.6.2 DirectMesh dynamic disjoint sub-arena carving (>=100-104 MiB banded vs general exchange_into) + ExchangeLease"
+    }
+  ]
+}

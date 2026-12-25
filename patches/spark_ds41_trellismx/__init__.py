@@ -1,188 +1,177 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Hybrid TrellisMX P8 + Native MXFP4 TileLang MoE plug-in for spark-ds41f."""
+"""Hybrid TrellisMX P8 + Native MXFP4 TileLang MoE plug-in for spark-ds41f.
 
-from .attach_ledger import (
-    AttachLedger,
-    HookStatusEntry,
-    build_spark_status_payload,
-    emit_startup_attach_summary,
-    flush_attach_ledger,
-    flush_deferred_heartbeat_reporter,
-    get_attach_ledger,
-    increment_hook_fallback,
-    is_heartbeat_deferred,
-    merge_process_ledgers,
-    read_attach_directory,
-    record_hook_status,
-    should_defer_heartbeat_reporter,
-    stop_attach_heartbeat_reporter,
-)
-from .config import (
-    DEFAULT_ENCODER_TRANSFORM_SHA256,
-    DEFAULT_NATIVE_MXFP4_LAYERS,
-    DS41_GLOBAL_INTERMEDIATE,
-    DS41_HIDDEN_SIZE,
-    DS41_MTP_NUM_EXPERTS,
-    DS41_MTP_TOPK,
-    DS41_NUM_BACKBONE_LAYERS,
-    DS41_NUM_EXPERTS,
-    DS41_NUM_MTP_LAYERS,
-    DS41_SWIGLU_LIMIT,
-    DS41_TOPK,
-    P8_COUPLED_SCHEMA_TEMPLATE,
-    P8_PER_EXPERT_SCHEMA_V2,
-    P8_REQUIRED_UNIFORM_TENSORS,
-    TrellisMXHybridConfig,
-    build_p8_coupled_metadata,
-    expected_sidecar_tensor_specs,
-    extract_layer_index_from_prefix,
-    extract_mtp_index_from_prefix,
-    is_draft_or_mtp_prefix,
-    parse_native_mxfp4_layers,
-    tensor_bytes_sha256,
-)
-from .copy_first_hook import (
-    CopyFirstStats,
-    get_copy_first_stats,
-    install_copy_first_hook,
-    should_skip_dspark_for_copy_first,
-)
-from .cross_session_copy_hook import (
-    AsyncSnapshotRing,
-    CrossSessionCopyBank,
-    CrossSessionCopyConfig,
-    CrossSessionCopyStats,
-    QHashMatch,
-    QHashStore,
-    ZeroSyncCrossSessionCoordinator,
-    compute_qhash_keys,
-    delete_recall_seed_snapshot,
-    device_merge,
-    get_cross_session_copy_bank,
-    get_existing_cross_session_copy_bank,
-    install_cross_session_copy_hook,
-    list_recall_seed_namespaces,
-    realign_qhash_continuation,
-    sanitize_seed_namespace,
-    verify_onehot_rejection_sampling_distribution,
-    write_recall_seed_snapshot,
-)
-from .cuda133_compat_hook import (
-    detect_cuda_toolkit_version,
-    install_cuda133_cp_async_compat_hook,
-    needs_cuda133_cp_async_guard,
-    sanitize_cp_async_cache_hint_header,
-)
-from .dspark_chained_hook import (
-    ChainedDSparkConfig,
-    ChainedDSparkStats,
-    apply_chained_block2_to_copy_output,
-    calibrate_block2_joint_confidences,
-    get_chained_dspark_stats,
-    install_dspark_chained_hook,
-    maybe_extend_dspark_with_block2,
-    resolve_verify_width,
-    select_chain_eligible_requests,
-)
-from .dynamic_mixed_prefill_hook import (
-    DynamicMixedPrefillConfig,
-    compute_dynamic_mixed_chunk_threshold,
-    install_dynamic_mixed_prefill_hook,
-)
-from .engram_prefetch_hook import (
-    EngramSlruConfig,
-    OffNodeAPIServerPlan,
-    build_offnode_apiserver_plan,
-    collect_engram_wait_stats,
-    install_engram_early_prefetch_hook,
-    split_engram_prefetch_by_layer,
-)
-from .engram_slru_patch import (
-    apply_engram_slru_patch_file,
-    patch_row_plan_source,
-)
-from .expert_budget_hook import (
-    ExpertBudgetConfig,
-    ExpertBudgetController,
-    get_expert_budget_controller,
-    get_expert_budget_stats,
-    install_expert_budget_hook,
-    parse_control_file_payload,
-    should_apply_expert_budget,
-)
-from .headless_inline_core_hook import (
-    HeadlessInlineCoreConfig,
-    install_headless_inline_core_hook,
-    reap_zombie_children,
-    should_run_inline,
-    trim_process_host_heap,
-)
-from .kv_prewarm_hook import (
-    KVPrewarmStats,
-    attach_kv_prewarm_router,
-    execute_kv_prewarm,
-    execute_recall_delete,
-    execute_recall_seed,
-    execute_recall_stats,
-    get_kv_prewarm_stats,
-    install_kv_prewarm_router_hook,
-    normalize_prewarm_messages,
-)
-from .lm_head_fp8_hook import (
-    FP8LMHeadRuntime,
-    LMHeadFP8Config,
-    install_lm_head_fp8_hook,
-    maybe_quantize_model_lm_head,
-    quantize_lm_head_block32_mxfp8,
-    quantize_lm_head_module,
-    quantize_lm_head_rowwise_fp8,
-)
-from .plugin_hook import (
-    install_1214_encoding_hook,
-    install_cli_arg_hook,
-    install_direct_loader_skip_hook,
-    install_engram_pin_scales_hook,
-    install_lazy_cli_import_hook,
-    install_post_load_memory_trim_hook,
-    install_pynccl_uint32_hook,
-    install_quant_config_hook,
-    install_sink_merge_slice_hook,
-    is_native_routed_expert_weight_for_trellismx_layer,
-    register_1214_stack,
-)
-from .short_indexer_skip_hook import (
-    ShortIndexerSkipStats,
-    fill_short_iota_indices,
-    get_short_indexer_skip_stats,
-    install_short_indexer_skip_hook,
-)
-from .sink_request_error_hook import (
-    SinkRequestErrorStats,
-    coerce_to_request_error,
-    get_sink_request_error_stats,
-    install_sink_request_error_hook,
-    reset_sink_request_error_stats,
-)
-from .sparse_cudagraph_hook import (
-    DEFAULT_SPARSE_VARLEN_BUCKETS,
-    SparseCudaGraphConfig,
-    compute_sparse_varlen_decode_shapes,
-    estimate_cudagraph_savings,
-    install_sparse_cudagraph_hook,
-)
+Uses PEP 562 lazy export resolution so ``spark_ds41_1214_autoload.pth`` loads
+only ``plugin_hook`` + ``config`` at interpreter startup (saving ~15.6 MiB
+Python module RSS + ~585 MiB torch/vLLM RSS on lightweight helper processes
+such as ``kvpeer_v062.py`` and ``multiprocessing.resource_tracker``).
+"""
 
-_HYBRID_MOE_EXPORTS = frozenset(
-    {
+from __future__ import annotations
+
+import importlib
+
+_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
+    "attach_ledger": (
+        "AttachLedger",
+        "HookStatusEntry",
+        "build_spark_status_payload",
+        "emit_startup_attach_summary",
+        "flush_attach_ledger",
+        "flush_deferred_heartbeat_reporter",
+        "get_attach_ledger",
+        "increment_hook_fallback",
+        "is_heartbeat_deferred",
+        "merge_process_ledgers",
+        "read_attach_directory",
+        "record_hook_status",
+        "should_defer_heartbeat_reporter",
+        "stop_attach_heartbeat_reporter",
+    ),
+    "config": (
+        "DEFAULT_ENCODER_TRANSFORM_SHA256",
+        "DEFAULT_NATIVE_MXFP4_LAYERS",
+        "DS41_GLOBAL_INTERMEDIATE",
+        "DS41_HIDDEN_SIZE",
+        "DS41_MTP_NUM_EXPERTS",
+        "DS41_MTP_TOPK",
+        "DS41_NUM_BACKBONE_LAYERS",
+        "DS41_NUM_EXPERTS",
+        "DS41_NUM_MTP_LAYERS",
+        "DS41_SWIGLU_LIMIT",
+        "DS41_TOPK",
+        "P8_COUPLED_SCHEMA_TEMPLATE",
+        "P8_PER_EXPERT_SCHEMA_V2",
+        "P8_REQUIRED_UNIFORM_TENSORS",
+        "TrellisMXHybridConfig",
+        "build_p8_coupled_metadata",
+        "expected_sidecar_tensor_specs",
+        "extract_layer_index_from_prefix",
+        "extract_mtp_index_from_prefix",
+        "is_draft_or_mtp_prefix",
+        "parse_native_mxfp4_layers",
+        "tensor_bytes_sha256",
+    ),
+    "copy_drafter_dual_window_hook": (
+        "DualWindowCopyConfig",
+        "DualWindowCopyStats",
+        "DualWindowHeadIndex",
+        "compute_head_limit",
+        "get_copy_drafter_dual_window_stats",
+        "install_copy_drafter_dual_window_hook",
+        "reset_copy_drafter_dual_window_stats",
+    ),
+    "copy_first_hook": (
+        "CopyFirstStats",
+        "classify_copy_first_requests",
+        "get_copy_first_stats",
+        "install_copy_first_hook",
+        "reset_copy_first_stats",
+        "should_skip_dspark_for_copy_first",
+    ),
+    "cross_session_copy_hook": (
+        "AsyncSnapshotRing",
+        "CrossSessionCopyBank",
+        "CrossSessionCopyConfig",
+        "CrossSessionCopyStats",
+        "QHashMatch",
+        "QHashStore",
+        "ZeroSyncCrossSessionCoordinator",
+        "compute_qhash_keys",
+        "decode_ds41ngb2",
+        "decode_ds41qhb2",
+        "delete_recall_seed_snapshot",
+        "device_merge",
+        "encode_ds41ngb2",
+        "encode_ds41qhb2",
+        "get_cross_session_copy_bank",
+        "get_existing_cross_session_copy_bank",
+        "install_cross_session_copy_hook",
+        "list_recall_seed_namespaces",
+        "realign_qhash_continuation",
+        "sanitize_seed_namespace",
+        "verify_onehot_rejection_sampling_distribution",
+        "write_recall_seed_snapshot",
+    ),
+    "cuda133_compat_hook": (
+        "detect_cuda_toolkit_version",
+        "install_cuda133_cp_async_compat_hook",
+        "needs_cuda133_cp_async_guard",
+        "sanitize_cp_async_cache_hint_header",
+    ),
+    "dspark_chained_hook": (
+        "ChainedDSparkConfig",
+        "ChainedDSparkStats",
+        "apply_chained_block2_to_copy_output",
+        "calibrate_block2_joint_confidences",
+        "get_chained_dspark_stats",
+        "install_dspark_chained_hook",
+        "maybe_extend_dspark_with_block2",
+        "resolve_verify_width",
+        "select_chain_eligible_requests",
+    ),
+    "dynamic_mixed_prefill_hook": (
+        "DynamicMixedPrefillConfig",
+        "compute_dynamic_mixed_chunk_threshold",
+        "install_dynamic_mixed_prefill_hook",
+    ),
+    "engram_prefetch_hook": (
+        "EngramSlruConfig",
+        "OffNodeAPIServerPlan",
+        "build_offnode_apiserver_plan",
+        "collect_engram_wait_stats",
+        "install_engram_early_prefetch_hook",
+        "split_engram_prefetch_by_layer",
+    ),
+    "engram_slru_patch": (
+        "apply_engram_slru_patch_file",
+        "patch_row_plan_source",
+    ),
+    "expert_budget_hook": (
+        "ExpertBudgetConfig",
+        "ExpertBudgetController",
+        "get_expert_budget_controller",
+        "get_expert_budget_stats",
+        "install_expert_budget_hook",
+        "parse_control_file_payload",
+        "should_apply_expert_budget",
+    ),
+    "headless_inline_core_hook": (
+        "HeadlessInlineCoreConfig",
+        "install_headless_inline_core_hook",
+        "reap_zombie_children",
+        "should_run_inline",
+        "trim_process_host_heap",
+    ),
+    "hybrid_moe": (
         "SparkTrellisMXHybridMoEMethod",
         "TrellisMXTileLangHybridExperts",
         "build_p8_runtime_from_sidecar",
         "get_shared_p8_workspace_pool",
         "reclaim_post_load_host_memory",
-    }
-)
-
-_NVME_KV_EXPORTS = frozenset(
-    {
+    ),
+    "kv_prewarm_hook": (
+        "KVPrewarmStats",
+        "attach_kv_prewarm_router",
+        "execute_kv_prewarm",
+        "execute_kv_stats",
+        "execute_recall_delete",
+        "execute_recall_seed",
+        "execute_recall_stats",
+        "get_kv_prewarm_stats",
+        "install_kv_prewarm_router_hook",
+        "normalize_prewarm_messages",
+    ),
+    "lm_head_fp8_hook": (
+        "FP8LMHeadRuntime",
+        "LMHeadFP8Config",
+        "install_lm_head_fp8_hook",
+        "maybe_quantize_model_lm_head",
+        "quantize_lm_head_block32_mxfp8",
+        "quantize_lm_head_module",
+        "quantize_lm_head_rowwise_fp8",
+    ),
+    "nvme_kv_connector": (
         "DS41_512K_FULL_ATTN_BYTES",
         "DS41_512K_TOTAL_WITH_SWA_BYTES",
         "DS41_FULL_ATTN_ALIGNED_BLOCK_BYTES",
@@ -197,183 +186,84 @@ _NVME_KV_EXPORTS = frozenset(
         "install_nvme_kv_connector_hook",
         "offload_key_to_sha256",
         "open_kv_nvme_store",
-    }
+    ),
+    "plugin_hook": (
+        "install_1214_encoding_hook",
+        "install_cli_arg_hook",
+        "install_direct_loader_skip_hook",
+        "install_engram_pin_scales_hook",
+        "install_lazy_cli_import_hook",
+        "install_post_load_memory_trim_hook",
+        "install_pynccl_uint32_hook",
+        "install_quant_config_hook",
+        "install_sink_merge_slice_hook",
+        "is_native_routed_expert_weight_for_trellismx_layer",
+        "register_1214_stack",
+    ),
+    "scheduler_priority_hook": (
+        "SchedulerPriorityConfig",
+        "SchedulerPriorityStats",
+        "apply_priority_aging_to_queue",
+        "compute_aged_priority",
+        "get_ram_cached_tokens",
+        "get_scheduler_priority_stats",
+        "install_cpu_thread_cap_hook",
+        "install_scheduler_priority_hook",
+        "read_host_mem_available_mib",
+        "reorder_waiting_intra_priority_by_cache",
+        "reset_scheduler_priority_stats",
+        "should_preempt_prefill_for_priority",
+    ),
+    "short_indexer_skip_hook": (
+        "ShortIndexerSkipStats",
+        "fill_short_iota_indices",
+        "get_short_indexer_skip_stats",
+        "install_short_indexer_skip_hook",
+    ),
+    "sink_request_error_hook": (
+        "SinkRequestErrorStats",
+        "coerce_to_request_error",
+        "get_sink_request_error_stats",
+        "install_sink_request_error_hook",
+        "reset_sink_request_error_stats",
+    ),
+    "sparse_cudagraph_hook": (
+        "DEFAULT_SPARSE_VARLEN_BUCKETS",
+        "SparseCudaGraphConfig",
+        "V062_CAP60_16_BUCKETS",
+        "compute_sparse_varlen_decode_shapes",
+        "estimate_cudagraph_savings",
+        "install_sparse_cudagraph_hook",
+    ),
+}
+
+_EXPORT_TO_MODULE: dict[str, str] = {
+    sym: mod_name
+    for mod_name, syms in _MODULE_EXPORTS.items()
+    for sym in syms
+}
+
+_SUBMODULES: frozenset[str] = frozenset(
+    set(_MODULE_EXPORTS) | {"p8_direct_roce", "p8_prepack_input"}
 )
 
 
 def __getattr__(name: str):
-    """Lazily import ``hybrid_moe`` and ``nvme_kv_connector`` (which import
-    torch/vLLM) on demand so ``spark_ds41_1214_autoload.pth`` adds zero
-    torch/vLLM RSS (~585 MiB) to lightweight Python helper processes such as
-    ``multiprocessing.resource_tracker``.
-    """
-    if name in _HYBRID_MOE_EXPORTS:
-        from . import hybrid_moe
-
-        val = getattr(hybrid_moe, name)
+    mod_name = _EXPORT_TO_MODULE.get(name)
+    if mod_name is not None:
+        mod = importlib.import_module(f".{mod_name}", __name__)
+        val = getattr(mod, name)
         globals()[name] = val
         return val
-    if name in _NVME_KV_EXPORTS:
-        from . import nvme_kv_connector
-
-        val = getattr(nvme_kv_connector, name)
-        globals()[name] = val
-        return val
+    if name in _SUBMODULES:
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-__all__ = [
-    "AsyncSnapshotRing",
-    "AttachLedger",
-    "ChainedDSparkConfig",
-    "ChainedDSparkStats",
-    "CopyFirstStats",
-    "CrossSessionCopyBank",
-    "CrossSessionCopyConfig",
-    "CrossSessionCopyStats",
-    "DEFAULT_ENCODER_TRANSFORM_SHA256",
-    "DEFAULT_NATIVE_MXFP4_LAYERS",
-    "DEFAULT_SPARSE_VARLEN_BUCKETS",
-    "DS41_512K_FULL_ATTN_BYTES",
-    "DS41_512K_TOTAL_WITH_SWA_BYTES",
-    "DS41_FULL_ATTN_ALIGNED_BLOCK_BYTES",
-    "DS41_FULL_ATTN_BYTES_PER_BLOCK",
-    "DS41_GLOBAL_INTERMEDIATE",
-    "DS41_HIDDEN_SIZE",
-    "DS41_KV_BLOCK_SCHEMA",
-    "DS41_KV_BLOCK_SIZE",
-    "DS41_MTP_NUM_EXPERTS",
-    "DS41_MTP_TOPK",
-    "DS41_NUM_BACKBONE_LAYERS",
-    "DS41_NUM_EXPERTS",
-    "DS41_NUM_MTP_LAYERS",
-    "DS41_SWIGLU_LIMIT",
-    "DS41_TOPK",
-    "DynamicMixedPrefillConfig",
-    "EngramSlruConfig",
-    "ExpertBudgetConfig",
-    "ExpertBudgetController",
-    "FP8LMHeadRuntime",
-    "HeadlessInlineCoreConfig",
-    "HookStatusEntry",
-    "KVPrewarmStats",
-    "LMHeadFP8Config",
-    "OffNodeAPIServerPlan",
-    "P8_COUPLED_SCHEMA_TEMPLATE",
-    "P8_PER_EXPERT_SCHEMA_V2",
-    "P8_REQUIRED_UNIFORM_TENSORS",
-    "QHashMatch",
-    "QHashStore",
-    "ShortIndexerSkipStats",
-    "SinkRequestErrorStats",
-    "SparkIOUringFSWorker",
-    "SparkNVMeOffloadingManager",
-    "SparkNVMeOffloadingSpec",
-    "SparkNVMeOffloadingWorker",
-    "SparkTrellisMXHybridMoEMethod",
-    "SparseCudaGraphConfig",
-    "TrellisMXHybridConfig",
-    "TrellisMXTileLangHybridExperts",
-    "ZeroSyncCrossSessionCoordinator",
-    "apply_chained_block2_to_copy_output",
-    "apply_engram_slru_patch_file",
-    "attach_kv_prewarm_router",
-    "build_nvme_kv_transfer_config",
-    "build_offnode_apiserver_plan",
-    "build_p8_coupled_metadata",
-    "build_p8_runtime_from_sidecar",
-    "build_spark_status_payload",
-    "calibrate_block2_joint_confidences",
-    "coerce_to_request_error",
-    "collect_engram_wait_stats",
-    "compute_dynamic_mixed_chunk_threshold",
-    "compute_qhash_keys",
-    "compute_sparse_varlen_decode_shapes",
-    "delete_recall_seed_snapshot",
-    "detect_cuda_toolkit_version",
-    "device_merge",
-    "emit_startup_attach_summary",
-    "estimate_cudagraph_savings",
-    "execute_kv_prewarm",
-    "execute_recall_delete",
-    "execute_recall_seed",
-    "execute_recall_stats",
-    "expected_sidecar_tensor_specs",
-    "extract_layer_index_from_prefix",
-    "extract_mtp_index_from_prefix",
-    "fill_short_iota_indices",
-    "flush_attach_ledger",
-    "flush_deferred_heartbeat_reporter",
-    "get_attach_ledger",
-    "get_chained_dspark_stats",
-    "get_copy_first_stats",
-    "get_cross_session_copy_bank",
-    "get_existing_cross_session_copy_bank",
-    "get_expert_budget_controller",
-    "get_expert_budget_stats",
-    "get_kv_prewarm_stats",
-    "get_shared_p8_workspace_pool",
-    "get_short_indexer_skip_stats",
-    "get_sink_request_error_stats",
-    "increment_hook_fallback",
-    "install_1214_encoding_hook",
-    "install_cli_arg_hook",
-    "install_copy_first_hook",
-    "install_cross_session_copy_hook",
-    "install_cuda133_cp_async_compat_hook",
-    "install_direct_loader_skip_hook",
-    "install_dspark_chained_hook",
-    "install_dynamic_mixed_prefill_hook",
-    "install_engram_early_prefetch_hook",
-    "install_engram_pin_scales_hook",
-    "install_expert_budget_hook",
-    "install_headless_inline_core_hook",
-    "install_kv_prewarm_router_hook",
-    "install_lazy_cli_import_hook",
-    "install_lm_head_fp8_hook",
-    "install_nvme_kv_connector_hook",
-    "install_post_load_memory_trim_hook",
-    "install_pynccl_uint32_hook",
-    "install_quant_config_hook",
-    "install_short_indexer_skip_hook",
-    "install_sink_merge_slice_hook",
-    "install_sink_request_error_hook",
-    "install_sparse_cudagraph_hook",
-    "is_draft_or_mtp_prefix",
-    "is_heartbeat_deferred",
-    "is_native_routed_expert_weight_for_trellismx_layer",
-    "list_recall_seed_namespaces",
-    "maybe_extend_dspark_with_block2",
-    "maybe_quantize_model_lm_head",
-    "merge_process_ledgers",
-    "needs_cuda133_cp_async_guard",
-    "normalize_prewarm_messages",
-    "offload_key_to_sha256",
-    "open_kv_nvme_store",
-    "parse_control_file_payload",
-    "parse_native_mxfp4_layers",
-    "patch_row_plan_source",
-    "quantize_lm_head_block32_mxfp8",
-    "quantize_lm_head_module",
-    "quantize_lm_head_rowwise_fp8",
-    "read_attach_directory",
-    "realign_qhash_continuation",
-    "reap_zombie_children",
-    "reclaim_post_load_host_memory",
-    "record_hook_status",
-    "register_1214_stack",
-    "reset_sink_request_error_stats",
-    "resolve_verify_width",
-    "sanitize_cp_async_cache_hint_header",
-    "sanitize_seed_namespace",
-    "select_chain_eligible_requests",
-    "should_apply_expert_budget",
-    "should_defer_heartbeat_reporter",
-    "should_run_inline",
-    "should_skip_dspark_for_copy_first",
-    "split_engram_prefetch_by_layer",
-    "stop_attach_heartbeat_reporter",
-    "tensor_bytes_sha256",
-    "trim_process_host_heap",
-    "verify_onehot_rejection_sampling_distribution",
-    "write_recall_seed_snapshot",
-]
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
+
+__all__ = sorted(_EXPORT_TO_MODULE)

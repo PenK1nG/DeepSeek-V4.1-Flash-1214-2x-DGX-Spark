@@ -382,6 +382,14 @@ class _CompiledP8PrepackModule:
     ) -> None:
         if active_m <= 0:
             return
+        if (int(sp_values.data_ptr()) & 3) != 0:
+            raise ValueError("p8_prepack sp_values must be 4-byte aligned")
+        if (int(gate_up_suh.data_ptr()) & 7) != 0:
+            raise ValueError("p8_prepack gate_up_suh must be 8-byte aligned")
+        if (int(packed_a.data_ptr()) & 15) != 0:
+            raise ValueError("p8_prepack packed_a must be 16-byte aligned")
+        if (int(scale_flat.data_ptr()) & 15) != 0:
+            raise ValueError("p8_prepack scale_flat must be 16-byte aligned")
         total_units = int(active_m) * (int(hidden) // 512)
         grid_x = (total_units + 3) // 4
         sp_scale_stride = int(sp_scales.stride(0))
@@ -414,6 +422,134 @@ class _CompiledP8PrepackModule:
             ),
             "cuLaunchKernel(p8_prepack_mxfp8_1plane)",
         )
+
+
+def validate_p8_prepack_sp_inputs(
+    sp_values: Any,
+    sp_scales: Any,
+    *,
+    m: int,
+    hidden: int,
+    device: Any | None = None,
+) -> None:
+    """Validate SP ``MXFP8Rows`` (``values``, ``scales``) for ``p8_prepack_mxfp8_1plane``."""
+    if int(m) <= 0 or int(hidden) <= 0 or (int(hidden) % 512) != 0:
+        raise ValueError(f"Invalid prepack dimensions m={m}, hidden={hidden}")
+    if sp_values is None or sp_scales is None:
+        raise ValueError("Missing sp_values or sp_scales")
+    if device is not None:
+        if getattr(sp_values, "device", device) != device:
+            raise ValueError("sp_values device mismatch")
+        if getattr(sp_scales, "device", device) != device:
+            raise ValueError("sp_scales device mismatch")
+    if not getattr(sp_values, "is_cuda", False) or not getattr(
+        sp_scales, "is_cuda", False
+    ):
+        raise ValueError("sp_values and sp_scales must be CUDA tensors")
+    if int(sp_values.element_size()) != 1 or int(sp_scales.element_size()) != 1:
+        raise ValueError("sp_values and sp_scales must be 1-byte element tensors")
+    if (int(sp_values.data_ptr()) & 3) != 0:
+        raise ValueError(
+            f"sp_values must be 4-byte aligned, got 0x{int(sp_values.data_ptr()):x}"
+        )
+    if int(sp_values.ndim) != 2 or int(sp_scales.ndim) != 2:
+        raise ValueError("sp_values and sp_scales must be 2-D tensors")
+    if int(sp_values.shape[0]) < int(m) or int(sp_values.shape[1]) != int(hidden):
+        raise ValueError(
+            f"sp_values shape {tuple(sp_values.shape)} incompatible with ({m}, {hidden})"
+        )
+    if int(sp_values.stride(0)) != int(hidden) or int(sp_values.stride(1)) != 1:
+        raise ValueError(
+            f"sp_values strides {(sp_values.stride(0), sp_values.stride(1))} must be ({hidden}, 1)"
+        )
+    if int(sp_scales.shape[0]) < int(m) or int(sp_scales.shape[1]) < (
+        int(hidden) // 32
+    ):
+        raise ValueError(
+            f"sp_scales shape {tuple(sp_scales.shape)} too small for ({m}, {hidden // 32})"
+        )
+    if int(sp_scales.stride(1)) != 1:
+        raise ValueError("sp_scales inner stride must be 1")
+
+
+def validate_p8_prepack_views(
+    views: Any,
+    *,
+    m: int,
+    hidden: int,
+    device: Any | None = None,
+) -> tuple[Any, Any, Any]:
+    """Strictly validate ``b12x`` ``scratch_views()`` layout, alignment, and capacity
+    before writing ``packed_a`` / ``scale_flat`` or reading ``gate_up_suh``.
+
+    Returns ``(packed_a, scale_flat, gate_up_suh)``.
+    """
+    if int(m) <= 0 or int(hidden) <= 0 or (int(hidden) % 512) != 0:
+        raise ValueError(f"Invalid prepack dimensions m={m}, hidden={hidden}")
+    if not isinstance(views, dict):
+        raise ValueError("scratch_views() must return a dict")
+    if views.get("supports_prepacked_input") is not True:
+        raise ValueError("scratch_views() does not report supports_prepacked_input=True")
+    if views.get("p8_input_mode") != "1plane":
+        raise ValueError(
+            f"Unsupported p8_input_mode={views.get('p8_input_mode')!r}; expected '1plane'"
+        )
+    packed_a = views.get("packed_a")
+    scale_flat = views.get("scale_flat")
+    gate_up_suh = views.get("gate_up_suh")
+    if packed_a is None or scale_flat is None or gate_up_suh is None:
+        raise ValueError("scratch_views() missing packed_a, scale_flat, or gate_up_suh")
+
+    for label, tensor in (
+        ("packed_a", packed_a),
+        ("scale_flat", scale_flat),
+        ("gate_up_suh", gate_up_suh),
+    ):
+        if device is not None and getattr(tensor, "device", device) != device:
+            raise ValueError(f"{label} device mismatch")
+        if not getattr(tensor, "is_cuda", False):
+            raise ValueError(f"{label} must be a CUDA tensor")
+        if not tensor.is_contiguous():
+            raise ValueError(f"{label} must be contiguous")
+
+    if (int(packed_a.data_ptr()) & 15) != 0:
+        raise ValueError(
+            f"packed_a must be 16-byte aligned, got 0x{int(packed_a.data_ptr()):x}"
+        )
+    need_packed_bytes = int(m) * int(hidden)
+    have_packed_bytes = int(packed_a.numel()) * int(packed_a.element_size())
+    if have_packed_bytes < need_packed_bytes:
+        raise ValueError(
+            f"packed_a capacity {have_packed_bytes} B < required {need_packed_bytes} B"
+        )
+
+    if (int(scale_flat.data_ptr()) & 15) != 0:
+        raise ValueError(
+            f"scale_flat must be 16-byte aligned for st.global.v4.u32, got 0x{int(scale_flat.data_ptr()):x}"
+        )
+    need_scale_bytes = int(m) * (int(hidden) // 32)
+    have_scale_bytes = int(scale_flat.numel()) * int(scale_flat.element_size())
+    if have_scale_bytes < need_scale_bytes:
+        raise ValueError(
+            f"scale_flat capacity {have_scale_bytes} B < required {need_scale_bytes} B"
+        )
+
+    if int(gate_up_suh.element_size()) != 2:
+        raise ValueError(
+            f"gate_up_suh must have 2-byte float16 elements, got element_size={gate_up_suh.element_size()}"
+        )
+    dtype_str = str(getattr(gate_up_suh, "dtype", "")).lower()
+    if dtype_str and "bfloat16" in dtype_str:
+        raise ValueError("gate_up_suh must be IEEE float16, not bfloat16")
+    if (int(gate_up_suh.data_ptr()) & 7) != 0:
+        raise ValueError(
+            f"gate_up_suh must be 8-byte aligned for ld.global.nc.v2.b32, got 0x{int(gate_up_suh.data_ptr()):x}"
+        )
+    if int(gate_up_suh.numel()) < int(hidden):
+        raise ValueError(
+            f"gate_up_suh numel {gate_up_suh.numel()} < hidden {hidden}"
+        )
+    return packed_a, scale_flat, gate_up_suh
 
 
 def render_p8_prepack_cuda_source(hidden: int = 5120) -> str:

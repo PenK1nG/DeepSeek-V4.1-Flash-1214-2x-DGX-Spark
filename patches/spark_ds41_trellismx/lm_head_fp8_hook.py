@@ -39,7 +39,7 @@ _HOOK_INSTALLED: bool = False
 class LMHeadFP8Config:
     """Runtime knobs for online ``lm_head`` FP8/MXFP8 quantization."""
 
-    mode: str = "off"  # "off" | "mxfp8" | "scaled_mm" | "auto"
+    mode: str = "off"  # "off" | "mxfp8" | "scaled_mm" | "auto" | "carveout_mxfp8"
 
     @property
     def enabled(self) -> bool:
@@ -54,6 +54,8 @@ class LMHeadFP8Config:
             return cls(mode="auto")
         if raw in ("mxfp8", "tilelang", "tilelang_mxfp8"):
             return cls(mode="mxfp8")
+        if raw in ("carveout_mxfp8", "carveout"):
+            return cls(mode="carveout_mxfp8")
         if raw in ("scaled_mm", "fp8", "fp8_rw", "rowwise"):
             return cls(mode="scaled_mm")
         logger.warning("Unknown SPARK_LM_HEAD_FP8=%r; falling back to auto", raw)
@@ -285,6 +287,8 @@ def quantize_lm_head_module(
     if hasattr(lm_head, "packed_bf16_exponent_base"):
         logger.info("Skipping FP8 lm_head: 12-bit packed_bf16 is already active")
         return None
+    in_carveout = False
+    dc_mod: Any | None = None
     try:
         from spark_ds41.worker import display_carveout as _dc
 
@@ -297,11 +301,14 @@ def quantize_lm_head_module(
             and w_check is not None
             and any(holds(c, w_check.data) for c in carveouts)
         ):
-            logger.info(
-                "Skipping FP8 lm_head: weight resides in GB10 display carve-out "
-                "(preserving BF16 in-place and zero ordinary UMA usage)"
-            )
-            return None
+            in_carveout = True
+            dc_mod = _dc
+            if cfg.mode != "carveout_mxfp8":
+                logger.info(
+                    "Skipping FP8 lm_head: weight resides in GB10 display carve-out "
+                    "(preserving BF16 in-place and zero ordinary UMA usage)"
+                )
+                return None
     except Exception:
         pass
 
@@ -317,7 +324,11 @@ def quantize_lm_head_module(
     w_data = weight.data
 
     # Resolve backend ("mxfp8" via TileLang if available & requested, else "scaled_mm")
-    want_mxfp8 = cfg.mode in ("auto", "mxfp8") and (n % 32 == 0) and (k % 32 == 0)
+    want_mxfp8 = (
+        cfg.mode in ("auto", "mxfp8", "carveout_mxfp8")
+        and (n % 32 == 0)
+        and (k % 32 == 0)
+    )
     tilelang_ops: dict[str, Any] | None = None
     if want_mxfp8 and w_data.device.type == "cuda":
         try:
@@ -339,7 +350,10 @@ def quantize_lm_head_module(
         except Exception:
             tilelang_ops = None
 
-    if want_mxfp8 and (tilelang_ops is not None or (cfg.mode == "mxfp8" and w_data.device.type == "cpu")):
+    if want_mxfp8 and (
+        tilelang_ops is not None
+        or (cfg.mode in ("mxfp8", "carveout_mxfp8") and w_data.device.type == "cpu")
+    ):
         w_fp8, exp_u8 = quantize_lm_head_block32_mxfp8(w_data)
         if tilelang_ops is not None:
             scales = tilelang_ops["pack_scale_words"](exp_u8.view(torch.float8_e8m0fnu))
@@ -350,26 +364,9 @@ def quantize_lm_head_module(
         w_fp8, scales = quantize_lm_head_rowwise_fp8(w_data)
         backend = "scaled_mm"
 
-    # Drop ALL references to the original 631 MiB BF16 Parameter BEFORE gc/empty_cache
-    # so UMA is reclaimed immediately prior to KV-cache profiling & graph capture.
-    del weight, w_data
-    lm_head.weight = torch.nn.Parameter(w_fp8, requires_grad=False)
-    # Strip every BF16 TileLang vocab projection / screened-Markov hook attribute so
-    # runner/mixin.py (_verify_greedy_from_shards) and DSpark (fuses_screened_markov_greedy)
-    # always route cleanly through LogitsProcessor._apply_head -> FP8LMHeadRuntime.
-    for attr in (
-        "tilelang_vocab",
-        "tilelang_vocab_greedy",
-        "tilelang_vocab_markov_refine",
-        "tilelang_vocab_markov_screen",
-        "tilelang_vocab_dtype",
-    ):
-        if hasattr(lm_head, attr):
-            try:
-                delattr(lm_head, attr)
-            except Exception:
-                setattr(lm_head, attr, None)
-
+    # Build FP8LMHeadRuntime (including TileLang scratch & JIT warmup) BEFORE
+    # mutating lm_head.weight or stripping tilelang_vocab* attributes so any
+    # initialization/JIT/allocation error rolls back cleanly with zero partial mutation.
     runtime = FP8LMHeadRuntime(
         backend=backend,
         w_fp8=w_fp8,
@@ -380,11 +377,54 @@ def quantize_lm_head_module(
         tilelang_ops=tilelang_ops,
     )
     runtime.orig_dtype = orig_dtype  # type: ignore[attr-defined]
-    lm_head._ds41_fp8_lm_head = runtime
 
+    vocab_attrs = (
+        "tilelang_vocab",
+        "tilelang_vocab_greedy",
+        "tilelang_vocab_markov_refine",
+        "tilelang_vocab_markov_screen",
+        "tilelang_vocab_dtype",
+    )
+    orig_param = weight
+    saved_attrs = {
+        attr: getattr(lm_head, attr) for attr in vocab_attrs if hasattr(lm_head, attr)
+    }
+    try:
+        lm_head.weight = torch.nn.Parameter(w_fp8, requires_grad=False)
+        # Strip every BF16 TileLang vocab projection / screened-Markov hook attribute so
+        # runner/mixin.py (_verify_greedy_from_shards) and DSpark (fuses_screened_markov_greedy)
+        # always route cleanly through LogitsProcessor._apply_head -> FP8LMHeadRuntime.
+        for attr in vocab_attrs:
+            if hasattr(lm_head, attr):
+                try:
+                    delattr(lm_head, attr)
+                except Exception:
+                    setattr(lm_head, attr, None)
+        lm_head._ds41_fp8_lm_head = runtime
+    except Exception:
+        lm_head.weight = orig_param
+        for attr, val in saved_attrs.items():
+            setattr(lm_head, attr, val)
+        if hasattr(lm_head, "_ds41_fp8_lm_head"):
+            try:
+                delattr(lm_head, "_ds41_fp8_lm_head")
+            except Exception:
+                pass
+        raise
+
+    # Drop ALL references to the original 631 MiB BF16 Parameter BEFORE gc/empty_cache
+    # so UMA (or carve-out) is reclaimed immediately prior to KV-cache profiling & graph capture.
+    del weight, w_data, orig_param, saved_attrs
     gc.collect()
     if torch.cuda.is_available() and w_fp8.device.type == "cuda":
         torch.cuda.empty_cache()
+    if in_carveout and dc_mod is not None:
+        compact_fn = getattr(dc_mod, "compact", None)
+        if callable(compact_fn):
+            try:
+                compact_fn()
+            except Exception:
+                logger.debug("display_carveout.compact() after lm_head MXFP8 failed", exc_info=True)
 
     msg = (
         f"[spark_ds41_trellismx] Converted lm_head [{n}, {k}] to online {backend} "

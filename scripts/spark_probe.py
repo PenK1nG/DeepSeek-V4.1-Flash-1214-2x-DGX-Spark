@@ -256,6 +256,28 @@ HOOK_SPECS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], str], ...] =
         (),
         "Restore patches/spark_ds41_trellismx/copy_first_hook.py (v0.6.0 CopyFirst DSpark skip on high-confidence CopyDrafter runs).",
     ),
+    (
+        "scheduler_priority_hook",
+        "patches/spark_ds41_trellismx/scheduler_priority_hook.py",
+        (
+            "SchedulerPriorityConfig",
+            "get_ram_cached_tokens",
+            "install_scheduler_priority_hook",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/scheduler_priority_hook.py (v0.6.2 RAM prefix-blindness fix, native integer priority preemption & CPU spin cap).",
+    ),
+    (
+        "copy_drafter_dual_window_hook",
+        "patches/spark_ds41_trellismx/copy_drafter_dual_window_hook.py",
+        (
+            "DualWindowCopyConfig",
+            "DualWindowHeadIndex",
+            "install_copy_drafter_dual_window_hook",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/copy_drafter_dual_window_hook.py (v0.6.2 generation-safe pinned 2-stride [0..16,384) head prefix index).",
+    ),
 )
 
 # Native C++/CUDA artifacts:
@@ -1257,7 +1279,7 @@ def run_offline_self_test() -> int:
         # 3. Test live HTTP GET /v1/spark/status path
         payload = {
             "schema_version": 1,
-            "version": "v0.4.0",
+            "version": "v0.6.2",
             "pid": 2001,
             "hooks": {
                 "lm_head_fp8_hook": {"status": "on", "reason": "mxfp8", "fix": "", "fallbacks": 0},

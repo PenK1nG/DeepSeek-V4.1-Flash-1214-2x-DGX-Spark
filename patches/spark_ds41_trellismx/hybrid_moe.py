@@ -20,7 +20,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import ctypes
+from dataclasses import dataclass
 import gc
+import hashlib
 import json
 import logging
 import os
@@ -290,17 +292,31 @@ def _dequant_mxfp8_to_bf16(
     return res.contiguous()
 
 
-def _get_sp_prefill_mxfp8_payload(hidden_states: Any) -> Any | None:
-    """Return active SP-prefill ``MXFP8Rows`` payload without dequantizing it."""
+def _get_sp_prefill_mxfp8_payload(
+    hidden_states: Any, *, strict_when_sp_active: bool = True
+) -> Any | None:
+    """Return active SP-prefill ``MXFP8Rows`` payload without dequantizing it.
+
+    When ``_sp_prefill.current() is not None`` and ``strict_when_sp_active`` is
+    True, ``hidden_states`` is an uninitialized ``MXFP8Rows.rows`` shell; a
+    missing ``provide_mxfp8`` payload or lookup failure raises ``RuntimeError``
+    (fail-closed) rather than falling back to reading uninitialized memory.
+    """
     try:
         from spark_ds41.model import sp_prefill as _sp_prefill
-
-        if _sp_prefill.current() is None:
-            return None
-        from spark_ds41.tilelang.linear import optional_provided_mxfp8
-    except Exception:
+    except ImportError:
         return None
-    return optional_provided_mxfp8(hidden_states)
+    if _sp_prefill.current() is None:
+        return None
+    from spark_ds41.tilelang.linear import optional_provided_mxfp8
+
+    payload = optional_provided_mxfp8(hidden_states)
+    if payload is None and strict_when_sp_active:
+        raise RuntimeError(
+            "SP prefill is active (_sp_prefill.current() is not None) without "
+            "a provided MXFP8Rows payload; refusing to read uninitialized rows shell"
+        )
+    return payload
 
 
 def _maybe_resolve_sp_prefill_mxfp8(
@@ -342,6 +358,138 @@ def _read_self_rss_anon_mib() -> float:
     except OSError:
         pass
     return 0.0
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+@dataclass(frozen=True)
+class _NegotiatedTPCollectivePlan:
+    """Cross-rank negotiated TP collective capability plan for one MoE layer."""
+
+    negotiated: bool
+    direct_roce_enabled: bool
+    banded_sp_enabled: bool
+    max_banded_arena_bytes: int
+    candidate_bands: tuple[int, ...]
+    direct_roce_slot_bytes: int = 0
+
+
+def _canonical_bands_from_mask(
+    mask: int, explicit_pref_b: int = 0
+) -> tuple[int, ...]:
+    """Derive a canonical rank-independent band tuple from an agreed bitmask.
+
+    If ``explicit_pref_b`` (from ``SPARK_TRELLISMX_BANDED_SP_BANDS``) is valid
+    in ``mask``, it comes first; all remaining valid band counts follow in
+    strict descending order so rank-local candidate ordering can never diverge.
+    """
+    ordered: list[int] = []
+    if 2 <= int(explicit_pref_b) <= 30 and (int(mask) & (1 << int(explicit_pref_b))) != 0:
+        ordered.append(int(explicit_pref_b))
+    for b in range(30, 1, -1):
+        if (int(mask) & (1 << b)) != 0 and b not in ordered:
+            ordered.append(b)
+    return tuple(ordered)
+
+
+def _resolve_candidate_sp_bands(hidden: int) -> tuple[int, tuple[int, ...]]:
+    """Return ``(explicit_preferred_bands, canonical_candidate_bands)`` for ``hidden``.
+
+    ``explicit_preferred_bands`` is ``> 0`` only when ``SPARK_TRELLISMX_BANDED_SP_BANDS``
+    is explicitly set in the environment (``0`` otherwise), avoiding dependence on
+    any rank-local ``default_moe_bands`` ordering.
+    """
+    if hidden <= 0 or (hidden % 512) != 0:
+        return 0, ()
+    n_blocks = hidden // 512
+    default_b = 10
+    try:
+        from spark_ds41.tilelang.moe import default_moe_bands
+
+        default_b = int(default_moe_bands(hidden))
+    except Exception:
+        default_b = 10
+    pref_raw = os.environ.get("SPARK_TRELLISMX_BANDED_SP_BANDS", "").strip()
+    explicit_pref_b = int(pref_raw) if pref_raw.isdigit() else 0
+    mask = 0
+    for b in (explicit_pref_b, default_b, 10, 5, 2):
+        if 2 <= b <= 30 and (n_blocks % b) == 0:
+            mask |= 1 << int(b)
+    return explicit_pref_b, _canonical_bands_from_mask(mask, explicit_pref_b)
+
+
+def _select_negotiated_band_count(
+    *,
+    local_rows: int,
+    world_size: int,
+    hidden: int,
+    itemsize: int,
+    candidate_bands: tuple[int, ...],
+    max_banded_arena_bytes: int,
+) -> int:
+    """Deterministically pick the TP-agreed band count from TP-invariant integers."""
+    if (
+        local_rows <= 0
+        or world_size < 2
+        or hidden <= 0
+        or itemsize <= 0
+        or max_banded_arena_bytes <= 0
+    ):
+        return 0
+    for b in candidate_bands:
+        if b < 2 or (hidden % b) != 0:
+            continue
+        peer_bytes = int(local_rows) * (int(hidden) // int(b)) * int(itemsize)
+        if peer_bytes <= 0:
+            continue
+        band_bytes = int(world_size) * peer_bytes
+        send_stride = (band_bytes + 4095) & ~4095
+        total_need = 2 * send_stride + int(b) * band_bytes
+        if total_need <= int(max_banded_arena_bytes):
+            return int(b)
+    return 0
+
+
+def _gather_tp_collective_vectors(
+    local_vec: list[int], world_size: int
+) -> list[list[int]] | None:
+    """Gather ``local_vec`` across all TP ranks during layer initialization.
+
+    Returns ``None`` if ``world_size > 1`` and no initialized TP process group
+    is available so callers fail safe rather than guessing peer capabilities.
+    """
+    if world_size <= 1:
+        return [list(local_vec)]
+    if torch is None:
+        return None
+    dist = getattr(torch, "distributed", None)
+    if dist is None or not callable(getattr(dist, "is_initialized", None)):
+        return None
+    if not dist.is_initialized():
+        return None
+    try:
+        from vllm.distributed import get_tp_group, model_parallel_is_initialized
+
+        if not model_parallel_is_initialized():
+            return None
+        tp_group = get_tp_group()
+    except Exception:
+        return None
+    pg = getattr(tp_group, "cpu_group", None) or getattr(
+        tp_group, "device_group", None
+    )
+    if pg is None:
+        return None
+    gathered: list[list[int] | None] = [None] * int(world_size)
+    dist.all_gather_object(gathered, [int(x) for x in local_vec], group=pg)
+    if any(item is None for item in gathered):
+        return None
+    return [[int(x) for x in item] for item in gathered if item is not None]
 
 
 def _release_cpu_scale_component_buffers(runtime: Any) -> int:
@@ -535,8 +683,20 @@ def _load_sidecar_direct_p8_source(
         ]
         entries.sort(key=lambda item: int(item[1]["data_offsets"][0]))
 
-        pinned_buf = torch.empty((chunk_bytes,), dtype=torch.uint8, pin_memory=True)
-        pinned_mv = memoryview(pinned_buf.numpy())
+        slot_bytes = max(1, (int(chunk_bytes) + 1) // 2)
+        pinned_bufs = [
+            torch.empty((slot_bytes,), dtype=torch.uint8, pin_memory=True),
+            torch.empty((slot_bytes,), dtype=torch.uint8, pin_memory=True),
+        ]
+        pinned_mvs = [memoryview(buf.numpy()) for buf in pinned_bufs]
+        has_cuda_events = callable(getattr(getattr(torch, "cuda", None), "Event", None))
+        has_current_stream = callable(
+            getattr(getattr(torch, "cuda", None), "current_stream", None)
+        )
+        slot_events: list[Any | None] = [None, None]
+        verify_load = os.environ.get(
+            "SPARK_TRELLISMX_VERIFY_LOAD", "0"
+        ).strip().lower() not in ("", "0", "false", "no", "off")
         try:
             for name, info in entries:
                 s0, s1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
@@ -547,17 +707,59 @@ def _load_sidecar_direct_p8_source(
 
                 if "trellis" in name:
                     dst = torch.empty((nbytes,), dtype=torch.uint8, device=device)
+                    host_hasher = hashlib.sha256() if verify_load else None
+                    stream = (
+                        torch.cuda.current_stream(device)
+                        if has_current_stream
+                        else None
+                    )
                     off = 0
+                    slot = 0
                     while off < nbytes:
-                        want = min(nbytes - off, chunk_bytes)
-                        got = fh.readinto(pinned_mv[:want])
+                        ev = slot_events[slot]
+                        if ev is not None:
+                            ev.synchronize()
+                        want = min(nbytes - off, slot_bytes)
+                        mv_slice = pinned_mvs[slot][:want]
+                        got = fh.readinto(mv_slice)
                         if not got:
                             raise EOFError(
                                 f"Unexpected EOF reading {name} from {sidecar_path}"
                             )
-                        dst[off : off + got].copy_(pinned_buf[:got], non_blocking=True)
+                        if host_hasher is not None:
+                            host_hasher.update(mv_slice[:got])
+                        dst[off : off + got].copy_(
+                            pinned_bufs[slot][:got], non_blocking=True
+                        )
+                        if has_cuda_events:
+                            if ev is None:
+                                ev = torch.cuda.Event()
+                                slot_events[slot] = ev
+                            if stream is not None:
+                                ev.record(stream)
+                            else:
+                                ev.record()
+                        else:
+                            torch.cuda.synchronize(device)
                         off += got
+                        slot ^= 1
+                    for ev in slot_events:
+                        if ev is not None:
+                            ev.synchronize()
                     torch.cuda.synchronize(device)
+                    if host_hasher is not None:
+                        dev_cpu = dst.cpu()
+                        dev_digest = hashlib.sha256(
+                            memoryview(dev_cpu.numpy())
+                        ).hexdigest()
+                        host_digest = host_hasher.hexdigest()
+                        del dev_cpu
+                        if dev_digest != host_digest:
+                            raise RuntimeError(
+                                f"TrellisMX P8 sidecar load verification failed for "
+                                f"{name} in {sidecar_path}: host sha256={host_digest} "
+                                f"!= device sha256={dev_digest}"
+                            )
                     tensors[name] = dst.view(dtype).reshape(shape)
                 else:
                     cpu_raw = torch.empty((nbytes,), dtype=torch.uint8)
@@ -572,7 +774,7 @@ def _load_sidecar_direct_p8_source(
                         off += got
                     tensors[name] = cpu_raw.view(dtype).reshape(shape)
         finally:
-            del pinned_mv, pinned_buf
+            del pinned_mvs, pinned_bufs
 
         if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
             try:
@@ -878,6 +1080,8 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
     """
 
     # spark-ds41f MoERunner shared-expert & deferred-combine interface flags
+    tp_rank: int = 0
+    world_size: int = 1
     fold_shared: bool = False
     combine_addend: Any = None
     folds_deferred_shared_output: bool = True
@@ -885,6 +1089,10 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
     deferred_combine: Callable[[int, int, Any], None] | None = None
     _direct_roce_handle: Any = None
     _direct_roce_fired: bool = False
+    _tp_collective_plan: _NegotiatedTPCollectivePlan | None = None
+    _negotiated_roce_mod: Any = None
+    _negotiated_roce_spec: Any = None
+    _negotiated_banded_mod: Any = None
     _is_zero_shard: bool = False
     _slot_cache: Any = None
     _next_lookahead: Any = None
@@ -1050,58 +1258,15 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         if self._expert_budget_ctrl is not None and self._expert_budget_ctrl.config.hook_active:
             self._expert_budget_ctrl.prepare_device(device)
 
-        # Pre-compile P8 DirectMesh & Banded SP CUDA modules up front BEFORE CUDA Graph capture
-        if hidden % 512 == 0 and getattr(runtime, "full_coupled", False):
-            try:
-                from .p8_direct_roce import get_p8_roce_module
-
-                if os.environ.get("SPARK_TRELLISMX_BANDED_SP", "1").strip().lower() not in (
-                    "0",
-                    "false",
-                    "no",
-                    "off",
-                ):
-                    get_p8_roce_module(
-                        topk=topk,
-                        hidden=hidden,
-                        experts=int(runtime.experts),
-                        intermediate=int(runtime.intermediate),
-                        direct_roce_spec=None,
-                    )
-                if os.environ.get("SPARK_TRELLISMX_PREPACK_SP", "1").strip().lower() not in (
-                    "0",
-                    "false",
-                    "no",
-                    "off",
-                ):
-                    from .p8_prepack_input import get_p8_prepack_module
-
-                    get_p8_prepack_module(hidden=hidden)
-                if (
-                    self.world_size > 1
-                    and os.environ.get("SPARK_TRELLISMX_DIRECT_ROCE", "1")
-                    .strip()
-                    .lower()
-                    not in ("0", "false", "no", "off")
-                ):
-                    from spark_ds41.tilelang import roce_direct
-
-                    _comm, _handle = roce_direct.prepare_direct_roce(hidden * 2)
-                    if _handle is not None:
-                        _spec = roce_direct.direct_spec_from_handle(_handle)
-                        get_p8_roce_module(
-                            topk=topk,
-                            hidden=hidden,
-                            experts=int(runtime.experts),
-                            intermediate=int(runtime.intermediate),
-                            direct_roce_spec=_spec,
-                        )
-            except Exception:
-                logger.debug(
-                    "Deferred P8 DirectMesh/Banded cubin warmup on L%d",
-                    self.layer_idx,
-                    exc_info=True,
-                )
+        # Pre-compile P8 DirectMesh & Banded SP CUDA modules up front BEFORE CUDA Graph
+        # capture and negotiate collective capability + band count across ALL TP ranks
+        # so ranks can never diverge onto mismatched collective paths at runtime.
+        self._negotiate_tp_collective_caps(
+            device=device,
+            topk=topk,
+            hidden=hidden,
+            runtime=runtime,
+        )
 
         # Preserve 3-D shapes on device="meta" (0 bytes VRAM) so vLLM FusedMoEModularKernel
         # shape inspection (w1.shape -> E, 2I, H/2) remains intact; if any parameter was
@@ -1126,6 +1291,210 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             self.sidecar_path,
             scratch_nbytes / (1024 * 1024),
         )
+
+    def _negotiate_tp_collective_caps(
+        self,
+        *,
+        device: Any,
+        topk: int,
+        hidden: int,
+        runtime: Any,
+    ) -> _NegotiatedTPCollectivePlan:
+        """Pre-compile P8 collective kernels and unanimously negotiate DirectMesh
+        decode RoCE and BandedSP capability/band-count across all TP ranks."""
+        _ = device
+        can_split = (
+            hidden > 0
+            and (hidden % 512) == 0
+            and hasattr(runtime, "run_routed_fc1_fc2")
+            and bool(getattr(runtime, "full_coupled", False))
+            and bool(getattr(runtime, "deterministic_output", False))
+        )
+        want_direct_roce = _env_flag("SPARK_TRELLISMX_DIRECT_ROCE", True)
+        want_banded_sp = _env_flag("SPARK_TRELLISMX_BANDED_SP", False)
+        want_prepack_sp = _env_flag("SPARK_TRELLISMX_PREPACK_SP", False)
+
+        local_roce_ok = False
+        local_roce_slot_bytes = 0
+        local_banded_ok = False
+        local_max_banded_bytes = 0
+        explicit_pref_b, cand_bands = _resolve_candidate_sp_bands(hidden)
+        cand_mask = 0
+        for b in cand_bands:
+            cand_mask |= 1 << int(b)
+
+        self._negotiated_roce_mod = None
+        self._negotiated_roce_spec = None
+        self._negotiated_banded_mod = None
+
+        if can_split and (want_banded_sp or want_prepack_sp):
+            try:
+                from .p8_direct_roce import get_p8_roce_module
+
+                self._negotiated_banded_mod = get_p8_roce_module(
+                    topk=topk,
+                    hidden=hidden,
+                    experts=int(runtime.experts),
+                    intermediate=int(runtime.intermediate),
+                    direct_roce_spec=None,
+                )
+            except Exception:
+                logger.warning(
+                    "P8 banded/prepack reducer warmup failed on L%d rank=%d",
+                    self.layer_idx,
+                    self.tp_rank,
+                    exc_info=True,
+                )
+                self._negotiated_banded_mod = None
+
+        if can_split and want_prepack_sp:
+            try:
+                from .p8_prepack_input import get_p8_prepack_module
+
+                get_p8_prepack_module(hidden=hidden)
+            except Exception:
+                logger.warning(
+                    "P8 SP-MXFP8 prepack warmup failed on L%d rank=%d",
+                    self.layer_idx,
+                    self.tp_rank,
+                    exc_info=True,
+                )
+
+        if can_split and self.world_size > 1 and want_banded_sp and cand_bands:
+            try:
+                from spark_ds41.model import sp_prefill as _sp_mod
+
+                mesh = _sp_mod._tp_direct_mesh()
+                if mesh is not None and not getattr(mesh, "failed", True):
+                    max_b = int(
+                        getattr(
+                            mesh,
+                            "max_banded_arena_bytes",
+                            getattr(mesh, "exchange_arena_bytes", 0),
+                        )
+                        or 0
+                    )
+                    if self._negotiated_banded_mod is not None and max_b > 0:
+                        local_banded_ok = True
+                        local_max_banded_bytes = max_b
+            except Exception:
+                logger.warning(
+                    "DirectMesh BandedSP capability probe failed on L%d rank=%d",
+                    self.layer_idx,
+                    self.tp_rank,
+                    exc_info=True,
+                )
+
+        if can_split and self.world_size > 1 and want_direct_roce:
+            try:
+                from spark_ds41.tilelang import roce_direct
+                from .p8_direct_roce import get_p8_roce_module
+
+                _comm, _handle = roce_direct.prepare_direct_roce(hidden * 2)
+                if _handle is not None:
+                    _slot_b = int(getattr(_handle, "slot_bytes", 0) or 0)
+                    _spec = roce_direct.direct_spec_from_handle(_handle)
+                    _mod = get_p8_roce_module(
+                        topk=topk,
+                        hidden=hidden,
+                        experts=int(runtime.experts),
+                        intermediate=int(runtime.intermediate),
+                        direct_roce_spec=_spec,
+                    )
+                    if _mod is not None and _slot_b >= (hidden * 2):
+                        local_roce_ok = True
+                        local_roce_slot_bytes = _slot_b
+                        self._negotiated_roce_mod = _mod
+                        self._negotiated_roce_spec = _spec
+            except Exception:
+                logger.warning(
+                    "DirectMesh decode RoCE producer warmup failed on L%d rank=%d",
+                    self.layer_idx,
+                    self.tp_rank,
+                    exc_info=True,
+                )
+
+        env_mask = (1 if want_direct_roce else 0) | (2 if want_banded_sp else 0)
+        local_vec = [
+            1 if local_roce_ok else 0,
+            1 if local_banded_ok else 0,
+            int(local_max_banded_bytes),
+            int(cand_mask),
+            int(explicit_pref_b),
+            int(env_mask),
+            int(local_roce_slot_bytes),
+        ]
+        gathered = _gather_tp_collective_vectors(local_vec, self.world_size)
+        if gathered is None:
+            plan = _NegotiatedTPCollectivePlan(
+                negotiated=False,
+                direct_roce_enabled=False,
+                banded_sp_enabled=False,
+                max_banded_arena_bytes=0,
+                candidate_bands=(),
+                direct_roce_slot_bytes=0,
+            )
+            self._tp_collective_plan = plan
+            return plan
+
+        env_masks = {int(v[5]) for v in gathered}
+        if len(env_masks) > 1:
+            raise RuntimeError(
+                f"TP rank env mismatch on SPARK_TRELLISMX_DIRECT_ROCE / "
+                f"SPARK_TRELLISMX_BANDED_SP across L{self.layer_idx}: {gathered}"
+            )
+        pref_set = {int(v[4]) for v in gathered}
+        if want_banded_sp and len(pref_set) > 1:
+            raise RuntimeError(
+                f"TP rank env mismatch on SPARK_TRELLISMX_BANDED_SP_BANDS "
+                f"across L{self.layer_idx}: {sorted(pref_set)}"
+            )
+
+        agreed_roce = all(int(v[0]) != 0 for v in gathered)
+        agreed_roce_slot_bytes = (
+            min(int(v[6]) if len(v) > 6 else 0 for v in gathered)
+            if agreed_roce
+            else 0
+        )
+        if agreed_roce_slot_bytes < (hidden * 2):
+            agreed_roce = False
+            agreed_roce_slot_bytes = 0
+
+        agreed_banded = all(int(v[1]) != 0 for v in gathered)
+        agreed_max_bytes = min(int(v[2]) for v in gathered) if agreed_banded else 0
+        agreed_mask = cand_mask
+        for v in gathered:
+            agreed_mask &= int(v[3])
+        agreed_pref_b = int(gathered[0][4]) if gathered else 0
+        agreed_cands = _canonical_bands_from_mask(agreed_mask, agreed_pref_b)
+        if not agreed_cands or agreed_max_bytes <= 0:
+            agreed_banded = False
+
+        if any(int(v[0]) != 0 for v in gathered) and not agreed_roce:
+            logger.warning(
+                "TP collective negotiation unanimously disabled DirectMesh decode RoCE "
+                "on L%d due to asymmetric rank capability: %s",
+                self.layer_idx,
+                [(v[0], v[6] if len(v) > 6 else 0) for v in gathered],
+            )
+        if any(int(v[1]) != 0 for v in gathered) and not agreed_banded:
+            logger.warning(
+                "TP collective negotiation unanimously disabled BandedSP on L%d "
+                "due to asymmetric rank capability: %s",
+                self.layer_idx,
+                [(v[1], v[2]) for v in gathered],
+            )
+
+        plan = _NegotiatedTPCollectivePlan(
+            negotiated=True,
+            direct_roce_enabled=agreed_roce,
+            banded_sp_enabled=agreed_banded,
+            max_banded_arena_bytes=agreed_max_bytes,
+            candidate_bands=agreed_cands,
+            direct_roce_slot_bytes=agreed_roce_slot_bytes,
+        )
+        self._tp_collective_plan = plan
+        return plan
 
     def apply(
         self,
@@ -1207,17 +1576,22 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         # placeholder alongside the gathered (values, scales) MXFP8 cast. Resolve
         # the raw payload first so Fast Path B (Phase 2C prepack) can consume MXFP8
         # directly into P8 packed_a/scale_flat without materializing [M, 5120] BF16.
-        sp_active = m >= 205
-        if not sp_active:
-            try:
-                from spark_ds41.model import sp_prefill as _sp_mod
+        sp_mxfp8_q = _get_sp_prefill_mxfp8_payload(hidden_states)
 
-                sp_active = _sp_mod.current() is not None
-            except Exception:
-                sp_active = False
-        sp_mxfp8_q = (
-            _get_sp_prefill_mxfp8_payload(hidden_states) if sp_active else None
-        )
+        def _ensure_aligned_bf16_shared(sh: Any) -> Any:
+            if sh is None:
+                return None
+            if (
+                sh.dtype != torch.bfloat16
+                or not sh.is_contiguous()
+                or (int(sh.data_ptr()) & 7) != 0
+            ):
+                aligned = torch.empty(
+                    (m, hidden), dtype=torch.bfloat16, device=device
+                )
+                aligned.copy_(sh.to(torch.bfloat16) if sh.dtype != torch.bfloat16 else sh)
+                return aligned
+            return sh
 
         def _resolve_x_bf16() -> Any:
             if sp_mxfp8_q is not None:
@@ -1293,18 +1667,24 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         # the side stream into eager_shared[Ma:M] until wait_sh_b() completes!
         # Keep p8_out disjoint from eager_shared so b12x P8 overlaps Half-B shared
         # expert cleanly, then wait_sh_b() and fold eager_shared after _runtime().
+        # Fail closed: never allow alias_shared_ok=True unless AB_FFN is verified inactive.
         ab_wait_sh_b: Any = None
+        ab_state_verified = True
         if eager_shared is not None and self.defer_combine:
+            ab_state_verified = False
             try:
                 from spark_ds41.model import kernels as _ds41_k
-
+            except ImportError:
+                ab_state_verified = True
+            else:
                 _ab_fn = getattr(_ds41_k, "current_ab_ffn_state", None)
                 if callable(_ab_fn):
                     _ab_q, _ab_wait = _ab_fn()
                     if _ab_wait is not None:
                         ab_wait_sh_b = _ab_wait
-            except Exception:
-                ab_wait_sh_b = None
+                    ab_state_verified = (_ab_wait is None and not bool(_ab_q))
+                else:
+                    ab_state_verified = True
 
         # Acquire shared 16B-aligned scratch arena (ephemeral if oversize so graph pointers stay valid)
         if oversize:
@@ -1316,6 +1696,21 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
                 device, self._max_scratch_nbytes, ephemeral=False
             )
 
+        world_size = int(getattr(self, "world_size", 1) or 1)
+        tp_rank = int(getattr(self, "tp_rank", 0) or 0)
+        can_routed_split = (
+            hidden % 512 == 0
+            and hasattr(self._runtime, "run_routed_fc1_fc2")
+            and getattr(self._runtime, "full_coupled", False)
+            and getattr(self._runtime, "deterministic_output", False)
+        )
+        tp_plan = getattr(self, "_tp_collective_plan", None)
+        tp_plan_ready = (
+            tp_plan is not None and tp_plan.negotiated
+            if world_size > 1
+            else True
+        )
+
         # -------------------------------------------------------------------
         # Fast Path A (v0.6.0): DirectMesh Zero-Copy RoCE FFN Producer (decode)
         # Consumes P8 run_routed_fc1_fc2(mode_flags=2) route_output via PDL,
@@ -1326,42 +1721,96 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         # -------------------------------------------------------------------
         direct_handle = getattr(self, "_direct_roce_handle", None)
         roce_mod = None
-        use_direct_roce = (
-            direct_handle is not None
-            and (m * hidden * 2) <= int(getattr(direct_handle, "slot_bytes", 0))
+        step_roce_bytes = m * hidden * 2
+        roce_plan_ok = (
+            tp_plan.direct_roce_enabled
+            if (tp_plan is not None and tp_plan.negotiated)
+            else (world_size <= 1 and _env_flag("SPARK_TRELLISMX_DIRECT_ROCE", True))
+        )
+        agreed_roce_slot_bytes = (
+            int(tp_plan.direct_roce_slot_bytes)
+            if (tp_plan is not None and tp_plan.negotiated)
+            else (
+                int(getattr(direct_handle, "slot_bytes", 0) or 0)
+                if world_size <= 1
+                else 0
+            )
+        )
+        roce_geom_eligible = (
+            tp_plan_ready
+            and roce_plan_ok
+            and step_roce_bytes <= agreed_roce_slot_bytes
             and not self.defer_combine
             and not oversize
             and ab_wait_sh_b is None
-            and hidden % 512 == 0
-            and hasattr(self._runtime, "run_routed_fc1_fc2")
-            and getattr(self._runtime, "full_coupled", False)
-            and getattr(self._runtime, "deterministic_output", False)
-            and os.environ.get("SPARK_TRELLISMX_DIRECT_ROCE", "1")
-            .strip()
-            .lower()
-            not in ("0", "false", "no", "off")
+            and can_routed_split
+            and _env_flag("SPARK_TRELLISMX_DIRECT_ROCE", True)
         )
+        if roce_geom_eligible and world_size > 1:
+            roce_scope_expected = False
+            try:
+                from spark_ds41.tilelang import roce_direct as _rd_mod
+
+                _max_rows = int(getattr(_rd_mod, "DIRECT_ROCE_MAX_ROWS", 192))
+                _is_allowed = getattr(_rd_mod, "is_direct_roce_allowed", None)
+                if callable(_is_allowed) and bool(_is_allowed()) and m <= _max_rows:
+                    roce_scope_expected = True
+            except ImportError:
+                roce_scope_expected = False
+            if direct_handle is None and roce_scope_expected:
+                raise RuntimeError(
+                    f"Fatal post-negotiation DirectMesh RoCE handle divergence on "
+                    f"L{self.layer_idx} rank={tp_rank}: _direct_roce_handle is None "
+                    f"inside allow_direct_roce scope for {step_roce_bytes} B <= "
+                    f"negotiated {agreed_roce_slot_bytes} B"
+                )
+            if direct_handle is not None:
+                local_slot_bytes = int(getattr(direct_handle, "slot_bytes", 0) or 0)
+                if local_slot_bytes < step_roce_bytes:
+                    raise RuntimeError(
+                        f"Fatal post-negotiation DirectMesh RoCE slot_bytes divergence "
+                        f"on L{self.layer_idx} rank={tp_rank}: local slot_bytes="
+                        f"{local_slot_bytes} < step {step_roce_bytes} B "
+                        f"(negotiated={agreed_roce_slot_bytes} B)"
+                    )
+        use_direct_roce = roce_geom_eligible and direct_handle is not None
         if use_direct_roce:
             try:
                 from spark_ds41.tilelang.roce_direct import direct_spec_from_handle
                 from .p8_direct_roce import get_p8_roce_module
 
                 spec = direct_spec_from_handle(direct_handle)
-                roce_mod = get_p8_roce_module(
-                    topk=topk,
-                    hidden=hidden,
-                    experts=int(self._runtime.experts),
-                    intermediate=int(self._runtime.intermediate),
-                    direct_roce_spec=spec,
-                )
-                if roce_mod is None:
-                    use_direct_roce = False
-            except Exception:
+                if (
+                    self._negotiated_roce_mod is not None
+                    and self._negotiated_roce_spec == spec
+                ):
+                    roce_mod = self._negotiated_roce_mod
+                else:
+                    roce_mod = get_p8_roce_module(
+                        topk=topk,
+                        hidden=hidden,
+                        experts=int(self._runtime.experts),
+                        intermediate=int(self._runtime.intermediate),
+                        direct_roce_spec=spec,
+                    )
+            except Exception as exc:
+                if world_size > 1:
+                    raise RuntimeError(
+                        f"Fatal post-negotiation DirectMesh RoCE divergence on "
+                        f"L{self.layer_idx} rank={tp_rank}: {exc}"
+                    ) from exc
                 logger.warning(
                     "DirectMesh P8 reducer unavailable on L%d; falling back to standard P8",
                     self.layer_idx,
                     exc_info=True,
                 )
+                roce_mod = None
+            if roce_mod is None:
+                if world_size > 1:
+                    raise RuntimeError(
+                        f"Fatal post-negotiation DirectMesh RoCE divergence on "
+                        f"L{self.layer_idx} rank={tp_rank}: reducer module is None"
+                    )
                 use_direct_roce = False
 
         if use_direct_roce:
@@ -1377,20 +1826,13 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             sh_tensor = None
             sh_mode = 0
             if deferred_shared_fn is not None:
-                sh_tensor = deferred_shared_fn()
-                if sh_tensor.dtype != torch.bfloat16 or not sh_tensor.is_contiguous():
-                    sh_tensor = sh_tensor.to(torch.bfloat16).contiguous()
+                sh_tensor = _ensure_aligned_bf16_shared(deferred_shared_fn())
                 sh_mode = 2  # BF16(BF16(r_fp32) + s_bf16) -> 0-ULP parity
             elif eager_shared is not None:
-                sh_tensor = eager_shared
-                if sh_tensor.dtype != torch.bfloat16 or not sh_tensor.is_contiguous():
-                    sh_tensor = sh_tensor.to(torch.bfloat16).contiguous()
+                sh_tensor = _ensure_aligned_bf16_shared(eager_shared)
                 sh_mode = 1  # BF16(r_fp32 + s_bf16) -> 0-ULP parity
 
-            use_pdl = (
-                os.environ.get("SPARK_P8_ROCE_PDL", "1").strip().lower()
-                not in ("0", "false", "no", "off")
-            )
+            use_pdl = _env_flag("SPARK_P8_ROCE_PDL", True)
             roce_mod.launch_roce(
                 route_output=route_output,
                 fp16_routes=bool(fp16_routes),
@@ -1419,159 +1861,171 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
 
         # -------------------------------------------------------------------
         # Fast Path B (v0.6.0): Banded SP Prefill Combine + DirectMesh Overlap
-        # Runs P8 FC1 + FC2 once at full M (preserving full expert weight reuse),
-        # then hands sp_prefill.project_exchange_banded() a column-banded P8
-        # reducer that writes each owner slice directly into SparkNet's UMA
-        # slab send buffer (eliminating full-width [M, 5120] BF16 staging &
-        # _deferred_copy while overlapping 5-band RDMA with local reduction).
+        # Collective selection and band count are strictly derived from the
+        # init-negotiated _tp_collective_plan + TP-invariant step geometry;
+        # any post-negotiation local failure aborts cleanly rather than
+        # diverging onto mismatched TP collectives.
         # -------------------------------------------------------------------
+        want_prepack_sp = (
+            can_routed_split
+            and sp_mxfp8_q is not None
+            and oversize
+            and hasattr(self._runtime, "scratch_views")
+            and _env_flag("SPARK_TRELLISMX_PREPACK_SP", False)
+        )
+
         banded_sp_bands = 0
         banded_mod = None
+        banded_plan_ok = (
+            tp_plan.banded_sp_enabled
+            if (tp_plan is not None and tp_plan.negotiated)
+            else False
+        )
         if (
-            self.defer_combine
+            tp_plan_ready
+            and banded_plan_ok
+            and can_routed_split
+            and self.defer_combine
             and oversize
             and deferred_shared_fn is None
-            and hidden % 512 == 0
-            and hasattr(self._runtime, "run_routed_fc1_fc2")
-            and getattr(self._runtime, "full_coupled", False)
-            and getattr(self._runtime, "deterministic_output", False)
             and (
                 eager_shared is None
-                or (
-                    eager_shared.dtype == torch.bfloat16
-                    and eager_shared.is_contiguous()
-                    and tuple(eager_shared.shape) == (m, hidden)
-                )
+                or tuple(eager_shared.shape) == (m, hidden)
             )
-            and os.environ.get("SPARK_TRELLISMX_BANDED_SP", "1")
-            .strip()
-            .lower()
-            not in ("0", "false", "no", "off")
+            and _env_flag("SPARK_TRELLISMX_BANDED_SP", False)
         ):
-            try:
-                from spark_ds41.model import sp_prefill as _sp_mod
-                from .p8_direct_roce import get_p8_roce_module
+            from spark_ds41.model import sp_prefill as _sp_mod
+            from .p8_direct_roce import get_p8_roce_module
 
-                n_blocks = hidden // 512
-                default_b = 10
-                try:
-                    from spark_ds41.tilelang.moe import default_moe_bands
-
-                    default_b = int(default_moe_bands(hidden))
-                except Exception:
-                    default_b = 10
-                pref_raw = os.environ.get(
-                    "SPARK_TRELLISMX_BANDED_SP_BANDS", ""
-                ).strip()
-                pref_b = int(pref_raw) if pref_raw.isdigit() else default_b
-                cand_bands = []
-                for b in (pref_b, default_b, 10, 5, 2):
-                    if b >= 2 and n_blocks % b == 0 and b not in cand_bands:
-                        cand_bands.append(b)
-                for b in cand_bands:
-                    if _sp_mod.can_project_exchange_banded_current(
-                        b, hidden, torch.bfloat16
-                    ):
-                        banded_sp_bands = b
-                        break
+            sp_cur = _sp_mod.current()
+            if (
+                sp_cur is not None
+                and bool(getattr(sp_cur, "unreduced", False))
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                assert tp_plan is not None
+                banded_sp_bands = _select_negotiated_band_count(
+                    local_rows=int(sp_cur.local_rows),
+                    world_size=int(sp_cur.world_size),
+                    hidden=hidden,
+                    itemsize=2,
+                    candidate_bands=tp_plan.candidate_bands,
+                    max_banded_arena_bytes=tp_plan.max_banded_arena_bytes,
+                )
                 if banded_sp_bands > 0:
-                    banded_mod = get_p8_roce_module(
-                        topk=topk,
-                        hidden=hidden,
-                        experts=int(self._runtime.experts),
-                        intermediate=int(self._runtime.intermediate),
-                        direct_roce_spec=None,
+                    local_can = bool(
+                        _sp_mod.can_project_exchange_banded_current(
+                            banded_sp_bands, hidden, torch.bfloat16
+                        )
                     )
+                    banded_mod = self._negotiated_banded_mod
+                    if banded_mod is None:
+                        try:
+                            banded_mod = get_p8_roce_module(
+                                topk=topk,
+                                hidden=hidden,
+                                experts=int(self._runtime.experts),
+                                intermediate=int(self._runtime.intermediate),
+                                direct_roce_spec=None,
+                            )
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"Fatal post-negotiation BandedSP reducer failure on "
+                                f"L{self.layer_idx} rank={tp_rank}: {exc}"
+                            ) from exc
+                    if not local_can or banded_mod is None:
+                        raise RuntimeError(
+                            f"Fatal post-negotiation BandedSP collective divergence on "
+                            f"L{self.layer_idx} rank={tp_rank}: negotiated "
+                            f"bands={banded_sp_bands}, local_can={local_can}, "
+                            f"mod_ready={banded_mod is not None}"
+                        )
+
+        def _prepare_prepacked_launch() -> tuple[Any, Any, Any, Any, Any, Any] | None:
+            """Validate all prepack preconditions BEFORE launching any GPU kernel.
+
+            Only pre-launch validation/compilation failures return ``None`` for
+            clean BF16 fallback; once a GPU kernel launches, exceptions propagate.
+            """
+            if not want_prepack_sp:
+                return None
+            try:
+                from .p8_prepack_input import (
+                    get_p8_prepack_module,
+                    validate_p8_prepack_sp_inputs,
+                    validate_p8_prepack_views,
+                )
+
+                sp_vals = sp_mxfp8_q.values
+                sp_sc = sp_mxfp8_q.scales
+                validate_p8_prepack_sp_inputs(
+                    sp_vals, sp_sc, m=m, hidden=hidden, device=device
+                )
+                views = self._runtime.scratch_views(m, arena, self._launch_config)
+                packed_a, scale_flat, gate_up_suh = validate_p8_prepack_views(
+                    views, m=m, hidden=hidden, device=device
+                )
+                prepack_mod = get_p8_prepack_module(hidden=hidden)
+                if prepack_mod is None:
+                    return None
+                return (
+                    prepack_mod,
+                    sp_vals,
+                    sp_sc,
+                    packed_a,
+                    scale_flat,
+                    gate_up_suh,
+                )
             except Exception:
                 logger.warning(
-                    "Banded SP P8 reducer unavailable on L%d; falling back to standard P8",
+                    "P8 SP-MXFP8 prepack pre-launch check failed on L%d; falling back to BF16 dequant",
                     self.layer_idx,
                     exc_info=True,
                 )
-                banded_sp_bands = 0
-                banded_mod = None
+                return None
+
+        def _execute_prepacked_fc1_fc2(
+            prepared: tuple[Any, Any, Any, Any, Any, Any],
+        ) -> tuple[Any, bool]:
+            prepack_mod, sp_vals, sp_sc, packed_a, scale_flat, gate_up_suh = prepared
+            prepack_mod.launch(
+                sp_values=sp_vals,
+                sp_scales=sp_sc,
+                gate_up_suh=gate_up_suh,
+                packed_a=packed_a,
+                scale_flat=scale_flat,
+                active_m=m,
+                hidden=hidden,
+                stream_ptr=int(torch.cuda.current_stream(device).cuda_stream),
+            )
+            r_out, r_fp16 = self._runtime.run_routed_fc1_fc2(
+                weights_f32,
+                ids_i32,
+                scratch=arena,
+                x=None,
+                config=self._launch_config,
+                prepacked_input=True,
+            )
+            return r_out, bool(r_fp16)
 
         if banded_sp_bands > 0 and banded_mod is not None:
-            used_prepack = False
-            if (
-                sp_mxfp8_q is not None
-                and hasattr(self._runtime, "scratch_views")
-                and os.environ.get("SPARK_TRELLISMX_PREPACK_SP", "1")
-                .strip()
-                .lower()
-                not in ("0", "false", "no", "off")
-            ):
-                try:
-                    sp_vals = sp_mxfp8_q.values
-                    sp_sc = sp_mxfp8_q.scales
-                    if (
-                        sp_vals.device == device
-                        and sp_sc.device == device
-                        and sp_vals.dtype == torch.float8_e4m3fn
-                        and sp_sc.element_size() == 1
-                        and (sp_vals.data_ptr() & 3) == 0
-                        and sp_vals.ndim == 2
-                        and sp_sc.ndim == 2
-                        and int(sp_vals.shape[0]) >= m
-                        and int(sp_vals.shape[1]) == hidden
-                        and int(sp_vals.stride(0)) == hidden
-                        and int(sp_vals.stride(1)) == 1
-                        and int(sp_sc.shape[0]) >= m
-                        and int(sp_sc.shape[1]) >= (hidden // 32)
-                        and int(sp_sc.stride(1)) == 1
-                    ):
-                        views = self._runtime.scratch_views(
-                            m, arena, self._launch_config
-                        )
-                        if (
-                            views.get("supports_prepacked_input")
-                            and views.get("p8_input_mode") == "1plane"
-                        ):
-                            from .p8_prepack_input import get_p8_prepack_module
-
-                            prepack_mod = get_p8_prepack_module(hidden=hidden)
-                            if prepack_mod is not None:
-                                prepack_mod.launch(
-                                    sp_values=sp_vals,
-                                    sp_scales=sp_sc,
-                                    gate_up_suh=views["gate_up_suh"],
-                                    packed_a=views["packed_a"],
-                                    scale_flat=views["scale_flat"],
-                                    active_m=m,
-                                    hidden=hidden,
-                                    stream_ptr=int(
-                                        torch.cuda.current_stream(device).cuda_stream
-                                    ),
-                                )
-                                route_output, fp16_routes = (
-                                    self._runtime.run_routed_fc1_fc2(
-                                        weights_f32,
-                                        ids_i32,
-                                        scratch=arena,
-                                        x=None,
-                                        config=self._launch_config,
-                                        prepacked_input=True,
-                                    )
-                                )
-                                used_prepack = True
-                                if self.layer_idx == 0 and not getattr(
-                                    self, "_logged_prepack_sp", False
-                                ):
-                                    self._logged_prepack_sp = True
-                                    logger.info(
-                                        "L0 Fast Path B+2C ACTIVE: Banded SP (%d bands) + zero-copy SP-MXFP8 prepack (m=%d, fp16=%s, ab_ffn=%s)",
-                                        banded_sp_bands,
-                                        m,
-                                        fp16_routes,
-                                        ab_wait_sh_b is not None,
-                                    )
-                except Exception:
-                    logger.warning(
-                        "P8 SP-MXFP8 prepack unavailable on L%d; falling back to BF16 dequant",
-                        self.layer_idx,
-                        exc_info=True,
+            prepared_prepack = _prepare_prepacked_launch()
+            used_prepack = prepared_prepack is not None
+            if prepared_prepack is not None:
+                route_output, fp16_routes = _execute_prepacked_fc1_fc2(
+                    prepared_prepack
+                )
+                if self.layer_idx == 0 and not getattr(
+                    self, "_logged_prepack_sp", False
+                ):
+                    self._logged_prepack_sp = True
+                    logger.info(
+                        "L0 Fast Path B+2C ACTIVE: Banded SP (%d bands) + zero-copy SP-MXFP8 prepack (m=%d, fp16=%s, ab_ffn=%s)",
+                        banded_sp_bands,
+                        m,
+                        fp16_routes,
+                        ab_wait_sh_b is not None,
                     )
-                    used_prepack = False
             if not used_prepack:
                 x_bf16 = _resolve_x_bf16()
                 route_output, fp16_routes = self._runtime.run_routed_fc1_fc2(
@@ -1600,7 +2054,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             blocks_per_band = (hidden // 512) // banded_sp_bands
             band_width = hidden // banded_sp_bands
             scale_packed = self._runtime.scale_component_packed
-            sh_ref = eager_shared
+            sh_ref = _ensure_aligned_bf16_shared(eager_shared)
             sh_mode_b = (
                 0
                 if sh_ref is None
@@ -1684,7 +2138,117 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
             self.deferred_combine = _banded_deferred_combine
             return
 
-        # Standard P8 fallback path (when DirectMesh RoCE and Banded SP do not apply)
+        # -------------------------------------------------------------------
+        # Fast Path 2C Alone (v0.6.2): Decoupled SP-MXFP8 Prepack (BANDED_SP=0)
+        # Eliminates the 81.9 MiB BF16 dequant + H512 re-quantize round-trip
+        # even when Banded SP is disabled (e.g. qualification Arm E or shapes
+        # exceeding DirectMesh banded slab capacity).
+        # -------------------------------------------------------------------
+        if want_prepack_sp:
+            decoupled_reducer = self._negotiated_banded_mod
+            if decoupled_reducer is None:
+                try:
+                    from .p8_direct_roce import get_p8_roce_module
+
+                    decoupled_reducer = get_p8_roce_module(
+                        topk=topk,
+                        hidden=hidden,
+                        experts=int(self._runtime.experts),
+                        intermediate=int(self._runtime.intermediate),
+                        direct_roce_spec=None,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Decoupled PREPACK_SP reducer unavailable on L%d; falling back to BF16 dequant",
+                        self.layer_idx,
+                        exc_info=True,
+                    )
+                    decoupled_reducer = None
+
+            if decoupled_reducer is not None:
+                prepared_prepack = _prepare_prepacked_launch()
+                if prepared_prepack is not None:
+                    route_output, fp16_routes = _execute_prepacked_fc1_fc2(
+                        prepared_prepack
+                    )
+                    if ab_wait_sh_b is not None:
+                        ab_wait_sh_b()
+                    sh_ref_p = None
+                    sh_mode_p = 0
+                    if deferred_shared_fn is not None:
+                        sh_ref_p = _ensure_aligned_bf16_shared(deferred_shared_fn())
+                        sh_mode_p = 2
+                    elif eager_shared is not None:
+                        sh_ref_p = _ensure_aligned_bf16_shared(eager_shared)
+                        sh_mode_p = 2 if ab_wait_sh_b is not None else 1
+
+                    direct_out_p = (
+                        not self.defer_combine
+                        and output is not None
+                        and output.dtype == torch.bfloat16
+                        and output.is_contiguous()
+                        and (int(output.data_ptr()) & 15) == 0
+                        and tuple(output.shape) == (m, hidden)
+                    )
+                    p8_out_p = (
+                        output
+                        if direct_out_p
+                        else self._workspace_pool.ensure_bf16_out(
+                            device, m, hidden, ephemeral=oversize
+                        )[:m]
+                    )
+                    decoupled_reducer.launch_banded(
+                        route_output=route_output,
+                        fp16_routes=bool(fp16_routes),
+                        weights=weights_f32,
+                        topk_ids=ids_i32,
+                        scale_component_packed=self._runtime.scale_component_packed,
+                        shared=sh_ref_p,
+                        shared_mode=sh_mode_p,
+                        dst=p8_out_p,
+                        row_start=0,
+                        num_rows=m,
+                        col_block_start=0,
+                        num_col_blocks=hidden // 512,
+                        dst_row_stride_elems=hidden,
+                        stream_ptr=int(torch.cuda.current_stream(device).cuda_stream),
+                        use_pdl=False,
+                    )
+                    if self.layer_idx == 0 and not getattr(
+                        self, "_logged_decoupled_prepack_sp", False
+                    ):
+                        self._logged_decoupled_prepack_sp = True
+                        logger.info(
+                            "L0 Fast Path 2C ACTIVE: Decoupled zero-copy SP-MXFP8 prepack (BANDED_SP=0, m=%d, fp16=%s, ab_ffn=%s)",
+                            m,
+                            fp16_routes,
+                            ab_wait_sh_b is not None,
+                        )
+                    if self.defer_combine:
+                        staged_p = p8_out_p
+
+                        def _deferred_copy_prepack(
+                            start: int, stop: int, rows_out: Any
+                        ) -> None:
+                            valid_stop = min(stop, m)
+                            valid_n = max(0, valid_stop - start)
+                            if valid_n > 0:
+                                rows_out[:valid_n].copy_(
+                                    staged_p[start:valid_stop].to(rows_out.dtype)
+                                )
+                            if valid_n < (stop - start):
+                                rows_out[valid_n:].zero_()
+
+                        self.deferred_combine = _deferred_copy_prepack
+                    elif not direct_out_p and output is not None:
+                        if int(output.shape[0]) > m:
+                            output[:m].copy_(p8_out_p)
+                            output[m:].zero_()
+                        else:
+                            output.copy_(p8_out_p)
+                    return
+
+        # Standard P8 fallback path (when DirectMesh RoCE, Banded SP, and Decoupled Prepack do not apply)
         x_bf16 = _resolve_x_bf16()
         direct_out_ok = (
             not self.defer_combine
@@ -1696,6 +2260,7 @@ class TrellisMXTileLangHybridExperts(_FusedMoEExpertsBase):
         )
         alias_shared_ok = (
             not direct_out_ok
+            and ab_state_verified
             and ab_wait_sh_b is None
             and self.defer_combine
             and oversize
