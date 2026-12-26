@@ -478,12 +478,17 @@ def _make_fake_torch():
     def _device_ctx(dev: object):
         yield dev
 
+    class _BoundFakeStream(_FakeStream):
+        def __init__(self, device: object = None, **_kw: object) -> None:
+            state["alloc_count"] += 1
+            super().__init__(
+                0x2000 + state["alloc_count"],
+                device=device if isinstance(device, _FakeDevice) else None,
+            )
+
     fake_cuda = types.SimpleNamespace(
         Event=_FakeEvent,
-        Stream=lambda device=None, **kw: _FakeStream(
-            0x2000 + state["alloc_count"],
-            device=device if isinstance(device, _FakeDevice) else None,
-        ),
+        Stream=_BoundFakeStream,
         is_available=lambda: True,
         is_initialized=lambda: True,
         is_current_stream_capturing=lambda: bool(state["capturing"]),
