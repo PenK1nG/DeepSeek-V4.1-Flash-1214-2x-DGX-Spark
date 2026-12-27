@@ -545,27 +545,38 @@ class EngineeringToolingF4Tests(unittest.TestCase):
         self.assertIn("copy_drafter_dual_window_hook", names)
         self.assertIn("mtp_carveout", names)
         self.assertIn("v070_spec_hooks", names)
+        self.assertIn("v080_online_spec_controller", names)
+        self.assertIn("uma_tier_guard", names)
+        self.assertIn("vision_mxfp8_hook", names)
         self.assertEqual(by_name["scheduler_priority_hook"]["status"], "ready")
         self.assertEqual(by_name["copy_drafter_dual_window_hook"]["status"], "ready")
         self.assertEqual(by_name["mtp_carveout"]["status"], "ready")
         self.assertEqual(by_name["v070_spec_hooks"]["status"], "ready")
+        self.assertEqual(by_name["v080_online_spec_controller"]["status"], "ready")
+        self.assertEqual(by_name["uma_tier_guard"]["status"], "ready")
+        self.assertEqual(by_name["vision_mxfp8_hook"]["status"], "ready")
 
     def test_v062_v070_gateways_manifests_and_stack_version(self) -> None:
         import json as _json
         import api_gateway_v062
+        import api_gateway_v071
         import kvpeer_v062
         import kvpeer_v070
+        import kvpeer_v080
 
         if str(ROOT / "patches") not in sys.path:
             sys.path.insert(0, str(ROOT / "patches"))
         from spark_ds41_trellismx import attach_ledger
 
-        self.assertEqual(attach_ledger.STACK_VERSION, "v0.7.0")
+        self.assertEqual(attach_ledger.STACK_VERSION, "v0.8.0")
         self.assertEqual(api_gateway_v062.run_offline_self_test(), 0)
+        self.assertEqual(api_gateway_v071.run_offline_self_test(), 0)
         kvpeer_res = kvpeer_v062.run_offline_self_test()
         self.assertEqual(kvpeer_res["status"], "ok")
         kvpeer070_res = kvpeer_v070.run_offline_self_test()
         self.assertEqual(kvpeer070_res["status"], "ok")
+        kvpeer080_res = kvpeer_v080.run_offline_self_test()
+        self.assertEqual(kvpeer080_res["status"], "ok")
 
         m061 = _json.loads((ROOT / "patches/v061_upstream/MANIFEST.json").read_text(encoding="utf-8"))
         m070 = _json.loads((ROOT / "patches/v070_upstream/MANIFEST.json").read_text(encoding="utf-8"))

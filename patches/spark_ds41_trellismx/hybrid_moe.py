@@ -133,6 +133,55 @@ def _v070_fc2_strip_enabled() -> bool:
     return _v070_flag("SPARK_V070_FC2_STRIP")
 
 
+def _v080_fc2_cs_enabled() -> bool:
+    """Opt-in v0.8.0 K3 cache-streaming (`st.global.cs`) FC2 route stores (`default=0`)."""
+    return _v070_flag("SPARK_V080_FC2_CS")
+
+
+_BASE_P8_NATIVE_COMPILE_VERSION: dict[int, int] = {}
+_V080_FC2_CS_COMPILE_VERSION_OFFSET = 10000
+
+
+def _sync_b12x_fc2_cs_compile_version() -> bool:
+    """Keep b12x persistent/memory `KernelCompileSpec` cache isolated across `SPARK_V080_FC2_CS` 0/1.
+
+    Deduplicates aliased `sys.modules` entries (`flashinfer.experimental.b12x...` vs
+    `b12x...`) by `id(mod)` and records `_ds41_base_p8_native_compile_version` once per
+    distinct module object so toggling `0 <-> 1` never double-offsets the version.
+    """
+    fc2_cs = _v080_fc2_cs_enabled()
+    seen_mod_ids: set[int] = set()
+    for mod_name in (
+        "flashinfer.experimental.b12x.moe._shared.p8.p8_native_kernel",
+        "b12x.moe._shared.p8.p8_native_kernel",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            try:
+                mod = __import__(mod_name, fromlist=["P8_NATIVE_COMPILE_VERSION"])
+            except Exception:
+                continue
+        mod_id = id(mod)
+        if mod_id in seen_mod_ids:
+            continue
+        seen_mod_ids.add(mod_id)
+        cur = getattr(mod, "P8_NATIVE_COMPILE_VERSION", None)
+        if isinstance(cur, int):
+            base = getattr(mod, "_ds41_base_p8_native_compile_version", None)
+            if not isinstance(base, int):
+                base = _BASE_P8_NATIVE_COMPILE_VERSION.setdefault(mod_id, int(cur))
+                try:
+                    setattr(mod, "_ds41_base_p8_native_compile_version", base)
+                except Exception:
+                    pass
+            else:
+                _BASE_P8_NATIVE_COMPILE_VERSION[mod_id] = base
+            target = base + (_V080_FC2_CS_COMPILE_VERSION_OFFSET if fc2_cs else 0)
+            if cur != target:
+                setattr(mod, "P8_NATIVE_COMPILE_VERSION", target)
+    return fc2_cs
+
+
 def _resolve_v070_reserve_sms() -> int:
     raw = os.environ.get("SPARK_V070_RESERVE_SMS")
     if raw is None or not raw.strip():
@@ -1684,6 +1733,9 @@ def build_p8_runtime_from_sidecar(
         if hasattr(device, "index") and device.index is not None
         else 0
     )
+    # P1-1: Synchronize P8_NATIVE_COMPILE_VERSION BEFORE constructing runtime.launch_spec(...)
+    # so KernelCompileSpec / launch_spec embeds the exact FC2_CS-isolated compile version.
+    fc2_cs_flag = int(_sync_b12x_fc2_cs_compile_version())
     prog_spec = (
         runtime.launch_spec(launch_config)
         if hasattr(runtime, "launch_spec")
@@ -1698,7 +1750,7 @@ def build_p8_runtime_from_sidecar(
         token_buckets = tuple(sorted((*token_buckets, 512)))
     max_scratch_nbytes = 0
     for tokens in token_buckets:
-        cache_key = (prog_spec, int(tokens), ordinal)
+        cache_key = (prog_spec, int(tokens), ordinal, fc2_cs_flag)
         programs = _COMPILED_P8_PROGRAM_CACHE.get(cache_key)
         if programs is None:
             programs = compile_p8_programs(prog_spec, tokens, ordinal)
@@ -3934,6 +3986,7 @@ def _import_b12x_p8_internals():
             effective_cooperative_sms,
             get_visible_sm_count,
         )
+    _sync_b12x_fc2_cs_compile_version()
     return (
         cutlass,
         p8_scratch_layout_for,

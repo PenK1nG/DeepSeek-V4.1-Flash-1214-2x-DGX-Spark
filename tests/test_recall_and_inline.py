@@ -616,7 +616,7 @@ class SeedRecallCLITests(unittest.TestCase):
         self.assertEqual(by_name["headless_inline_core_hook"]["status"], "ready")
         with mock.patch.dict(os.environ, {"SPARK_ATTACH_DIR": "off"}, clear=False):
             reg = plugin_hook.register_1214_stack()
-        self.assertEqual(len(reg), 27)
+        self.assertEqual(len(reg), 30)
         self.assertIn("headless_inline_core_hook", reg)
         self.assertIn("sink_request_error_hook", reg)
         self.assertIn("dynamic_mixed_prefill_hook", reg)
@@ -628,6 +628,9 @@ class SeedRecallCLITests(unittest.TestCase):
         self.assertIn("v070_row_price_hook", reg)
         self.assertIn("v070_output_slice_hook", reg)
         self.assertIn("v070_copy_524k_hook", reg)
+        self.assertIn("v080_copy_v3_hook", reg)
+        self.assertIn("v080_spec_ewma_hook", reg)
+        self.assertIn("vision_mxfp8_hook", reg)
 
     def test_p1_p2_audit_regressions(self) -> None:
         import io

@@ -21,6 +21,8 @@ tiles of each expert into adaptive M128xN128 super-tiles with dynamic `valid1 ==
 
 from __future__ import annotations
 
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -348,6 +350,14 @@ def _p8_fc2_ld_shared_v4_u32(addr: Int32, *, loc=None, ip=None):
     )
 
 
+def _v080_fc2_cs_enabled() -> bool:
+    """Opt-in v0.8.0 K3 cache-streaming (`st.global.cs`) FC2 route stores (`default=0`)."""
+    raw = os.environ.get("SPARK_V080_FC2_CS")
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 @dsl_user_op
 def _p8_fc2_st_global_v4_u32(
     ptr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None
@@ -363,6 +373,59 @@ def _p8_fc2_st_global_v4_u32(
         ],
         "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _p8_fc2_st_global_cs_v4_u32(
+    ptr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None
+):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(ptr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _p8_fc2_st_global_cs_v4_f32(
+    ptr: Int64,
+    v0: cutlass.Float32,
+    v1: cutlass.Float32,
+    v2: cutlass.Float32,
+    v3: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(ptr).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -536,6 +599,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             per_expert_rates=bool(per_expert_rates),
         )
         self.fp16_route_output = False
+        self.p8_fc2_cs = bool(_v080_fc2_cs_enabled())
         if (self.tile_m, self.tile_n, self.source_tile_m) != (64, 128, 64):
             raise ValueError("coupled P8 prefill FC2 requires M64/N128 physical tiles")
         self.shared_words = (self.shared_bytes + 3) // 4
@@ -597,6 +661,99 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 source_tile_m = 64
                 p8_cold_m16_from_m64 = True
                 p8_use_pdl = True
+                p8_fc2_cs = False
+
+                @cute.jit
+                def _run_task(
+                    self,
+                    intermediate_u32: cute.Tensor,
+                    down_rp: cute.Tensor,
+                    down_sfb_rp: cute.Tensor,
+                    scatter_output: cute.Tensor,
+                    token_map: cute.Tensor,
+                    token_weights: cute.Tensor,
+                    down_alpha: cute.Tensor,
+                    global_scale: cute.Tensor,
+                    trellis_lut: cute.Tensor,
+                    scale_component: cute.Tensor,
+                    smem_base: Int32,
+                    tid: Int32,
+                    warp_idx: Int32,
+                    source_m_tile: Int32,
+                    route_offset: Int32,
+                    expert_idx: Int32,
+                    output_tile: Int32,
+                    valid_rows: Int32,
+                    rows_capacity: Int32,
+                    intermediate_tiles: Int32,
+                    packed_output_tiles: Int32,
+                    expert_rate: cute.Tensor,
+                    expert_base: cute.Tensor,
+                    pre_wait_pdl: Int32 = Int32(0),
+                ):
+                    if cutlass.const_expr(bool(getattr(self, "p8_fc2_cs", False))):
+                        _ = token_weights
+                        _ = trellis_lut
+                        _ = route_offset
+                        scatter_stride = (
+                            packed_output_tiles * Int32(128)
+                            if cutlass.const_expr(
+                                getattr(self, "fp16_route_output", False)
+                            )
+                            else Int32(scatter_output.shape[1])
+                        )
+                        self._run_task_strip(
+                            intermediate_u32,
+                            down_rp,
+                            down_sfb_rp,
+                            scatter_output,
+                            token_map,
+                            down_alpha,
+                            global_scale,
+                            scale_component,
+                            smem_base,
+                            tid,
+                            warp_idx,
+                            source_m_tile,
+                            expert_idx,
+                            output_tile,
+                            output_tile,
+                            scatter_stride,
+                            valid_rows,
+                            rows_capacity,
+                            intermediate_tiles,
+                            packed_output_tiles,
+                            expert_rate,
+                            expert_base,
+                            pre_wait_pdl,
+                        )
+                    else:
+                        super()._run_task(
+                            intermediate_u32,
+                            down_rp,
+                            down_sfb_rp,
+                            scatter_output,
+                            token_map,
+                            token_weights,
+                            down_alpha,
+                            global_scale,
+                            trellis_lut,
+                            scale_component,
+                            smem_base,
+                            tid,
+                            warp_idx,
+                            source_m_tile,
+                            route_offset,
+                            expert_idx,
+                            output_tile,
+                            valid_rows,
+                            rows_capacity,
+                            intermediate_tiles,
+                            packed_output_tiles,
+                            expert_rate,
+                            expert_base,
+                            pre_wait_pdl,
+                        )
 
                 @cute.jit
                 def _run_task_strip(
@@ -797,7 +954,14 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                                     Int64(output_row) * Int64(scatter_stride)
                                     + Int64(col_u32),
                                 )
-                                _p8_st_global_v4_u32(dst_ptr, u0, u1, u2, u3)
+                                if cutlass.const_expr(
+                                    bool(getattr(self, "p8_fc2_cs", False))
+                                ):
+                                    _p8_fc2_st_global_cs_v4_u32(
+                                        dst_ptr, u0, u1, u2, u3
+                                    )
+                                else:
+                                    _p8_st_global_v4_u32(dst_ptr, u0, u1, u2, u3)
                             base_row += Int32(self.num_warps * 2)
                         cute.arch.sync_threads()
                     else:
@@ -833,17 +997,21 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                                 output_row = token_map[
                                     physical_row_base + hrow
                                 ].to(Int32)
-                                _p8_st_global_v4_f32(
-                                    get_ptr_as_int64(
-                                        scatter_output,
-                                        Int64(output_row) * Int64(scatter_stride)
-                                        + Int64(local_col),
-                                    ),
-                                    h0,
-                                    h1,
-                                    h2,
-                                    h3,
+                                dst_f32_ptr = get_ptr_as_int64(
+                                    scatter_output,
+                                    Int64(output_row) * Int64(scatter_stride)
+                                    + Int64(local_col),
                                 )
+                                if cutlass.const_expr(
+                                    bool(getattr(self, "p8_fc2_cs", False))
+                                ):
+                                    _p8_fc2_st_global_cs_v4_f32(
+                                        dst_f32_ptr, h0, h1, h2, h3
+                                    )
+                                else:
+                                    _p8_st_global_v4_f32(
+                                        dst_f32_ptr, h0, h1, h2, h3
+                                    )
                         cute.arch.sync_threads()
 
                 @cute.jit
@@ -6196,7 +6364,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                         scatter_u32,
                         Int64(output_row) * Int64(scatter_stride) + Int64(col_u32),
                     )
-                    _p8_fc2_st_global_v4_u32(dst_ptr, u0, u1, u2, u3)
+                    if cutlass.const_expr(bool(getattr(self, "p8_fc2_cs", False))):
+                        _p8_fc2_st_global_cs_v4_u32(dst_ptr, u0, u1, u2, u3)
+                    else:
+                        _p8_fc2_st_global_v4_u32(dst_ptr, u0, u1, u2, u3)
                 base_row += Int32(24)
             sub = _p8_fc2_licm_fence_i32(sub + Int32(1))
 
@@ -6252,7 +6423,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                             scatter_u32,
                             Int64(output_row) * Int64(scatter_stride) + Int64(col_u32),
                         )
-                        _p8_fc2_st_global_v4_u32(dst_ptr, u0, u1, u2, u3)
+                        if cutlass.const_expr(bool(getattr(self, "p8_fc2_cs", False))):
+                            _p8_fc2_st_global_cs_v4_u32(dst_ptr, u0, u1, u2, u3)
+                        else:
+                            _p8_fc2_st_global_v4_u32(dst_ptr, u0, u1, u2, u3)
                     base_row += Int32(12)
                 sub = _p8_fc2_licm_fence_i32(sub + Int32(1))
         else:
@@ -6292,7 +6466,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                         scatter_output,
                         Int64(output_row) * Int64(scatter_stride) + Int64(scatter_col),
                     )
-                    st_global_v4_f32(dst_ptr, h0, h1, h2, h3)
+                    if cutlass.const_expr(bool(getattr(self, "p8_fc2_cs", False))):
+                        _p8_fc2_st_global_cs_v4_f32(dst_ptr, h0, h1, h2, h3)
+                    else:
+                        st_global_v4_f32(dst_ptr, h0, h1, h2, h3)
                     local_row += Int32(6)
                 sub += Int32(1)
 
@@ -6400,6 +6577,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 getattr(self, "trellis_alphabet", "e4m3")
             )
             self.cold_m16_kernel.fp16_route_output = bool(self.fp16_route_output)
+            self.cold_m16_kernel.p8_fc2_cs = bool(getattr(self, "p8_fc2_cs", False))
             self.cold_m16_kernel(
                 intermediate_u32,
                 down_rp,
@@ -6498,6 +6676,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 getattr(self, "trellis_alphabet", "e4m3")
             )
             self.cold_m16_kernel.fp16_route_output = bool(self.fp16_route_output)
+            self.cold_m16_kernel.p8_fc2_cs = bool(getattr(self, "p8_fc2_cs", False))
             self.cold_m16_kernel.launch_strip(
                 intermediate_u32,
                 down_rp,

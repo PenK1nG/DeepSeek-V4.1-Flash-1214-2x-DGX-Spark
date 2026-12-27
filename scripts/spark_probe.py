@@ -296,11 +296,45 @@ HOOK_SPECS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], str], ...] =
         (
             "V070SpecConfig",
             "install_v070_spec_hooks",
+            "install_v080_spec_hooks",
             "should_broadcast_tp_confidences",
             "slice_async_output_tokens",
         ),
         (),
-        "Restore patches/spark_ds41_trellismx/v070_spec_hooks.py (v0.7.0 Dinkelbach adaptive tau, c=2..4 row pricing, AsyncOutput slicing & 524K copy hooks).",
+        "Restore patches/spark_ds41_trellismx/v070_spec_hooks.py (v0.7.0/v0.8.0 Dinkelbach adaptive tau, row pricing, AsyncOutput slicing & CopyDrafter 524K/v3 hooks).",
+    ),
+    (
+        "v080_online_spec_controller",
+        "patches/spark_ds41_trellismx/v080_online_spec_controller.py",
+        (
+            "V080SpecEwmaConfig",
+            "OnlineSpecEwmaController",
+            "install_v080_online_spec_controller_hook",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/v080_online_spec_controller.py (v0.8.0 Rank-0 TP=2-broadcast online EWMA speculation controller).",
+    ),
+    (
+        "uma_tier_guard",
+        "patches/spark_ds41_trellismx/uma_tier_guard.py",
+        (
+            "UMATierDecision",
+            "evaluate_uma_tier",
+            "normalize_expanded_kv_tier",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/uma_tier_guard.py (v0.7.1/v0.8.0 independent dual-node GB10 UMA excursion & tier guard).",
+    ),
+    (
+        "vision_mxfp8_hook",
+        "patches/spark_ds41_trellismx/vision_mxfp8_hook.py",
+        (
+            "VisionMXFP8Config",
+            "prepare_vision_linear_for_direct_mxfp8",
+            "install_vision_mxfp8_hook",
+        ),
+        (),
+        "Restore patches/spark_ds41_trellismx/vision_mxfp8_hook.py (v0.8.0 research-only Direct-Load Block-32 MXFP8 Vision Tower & Aligner hook).",
     ),
 )
 

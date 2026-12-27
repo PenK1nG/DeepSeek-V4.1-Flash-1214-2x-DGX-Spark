@@ -1,0 +1,69 @@
+{
+  "version": "v0.8.0",
+  "base_image": "deepseek-v41-1214-spark:v0.7.0",
+  "base_image_digest": "sha256:4e013212ea15191dfc09c7dcebf8935500572fd71c9338c0e07ddc85b28eb4a2",
+  "pristine_engram_sha256": {
+    "/opt/spark-ds41f/candidate/spark_ds41/spark_ds41/engram_rows/_row_plan.h": "37cde2cc2da3bbf0cb84fa13d422522a0ffcdbc826e3998cf1c4d39567e89d58",
+    "/opt/spark-ds41f/candidate/spark_ds41/spark_ds41/engram_rows/_reader.c": "67fb7530515b063a9ffb15115b9153fe393547b6de40914913178d9f85b31ac6"
+  },
+  "pristine_tilelang_headers_sha256": {
+    "/usr/local/lib/python3.12/dist-packages/tilelang/src/tl_templates/cuda/cuda_fp4.h": "76f5f8ea17d57fac4066188507e13190a9b8794d21df5bee2c7cd270680c5226",
+    "/usr/local/lib/python3.12/dist-packages/tilelang/src/tl_templates/cuda/cuda_fp8.h": "3cd6c0a57ea3f224c4e998dac53b035bc7c1def1fe550883a5197e06da7748f5"
+  },
+  "v070_base_dest_sha256": {
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/model.py": "a7accd4de69141d8f9ec2a594fe9bb167c1ca9176c3b99ed1fc38ab8810f0663",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/scheduler/mixin.py": "6479ce74e6703a5c40a3ff881a039a4b3b1455bbe1435071596d9c0c932d6e61",
+    "/opt/spark-ds41f/candidate/vllm/vllm/v1/core/sched/scheduler.py": "b82edc9046c7a664ebaf3b41992a07cad864bcb661bf577351bf102c116fefc4",
+    "/opt/spark-ds41f/candidate/vllm/vllm/v1/worker/gpu/model_runner.py": "9063786eed35d02d7b4d42c0c96404802b06128f46df2fbd7e558cfe49e5b5dd",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/sp_prefill.py": "8a61be0bb49eff7f4c2c233b8c1483c9ab1bfa71a725ef6270c44ac84cf7d8ff",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/engram.py": "0720f0868d4765a1f0cd09e4d34445417703b076152d308141d28e284de06320",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/collectives.py": "8d57ea23e9341759bcddfce201de352d6422c0b0a935f3c0dec8cd8a7eae8acf",
+    "/usr/local/lib/python3.12/dist-packages/sparknet/oneshot/mesh.py": "00b14e53a95a85e8a81f17157d3f1f2c4aab80f28e9c83052ac16668e1dbf9e0",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/mhc.py": "f38f77bc3c92a302d69308b24029eb597aeea04956d7f250c28ec7fd4ebfde01",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/l2_prefetch.py": "8143e7fe57eddc6c6f8c7b356330bd4438feb0394b218a6471a1e39245957b31",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/moe.py": "76e78c6ec622e69550c0771bafe975f590f39f4c5c56f8a1549c3b5a58054be2",
+    "/usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/_shared/p8/kernels/grouped_fc2_grid376.py": "2927fbe48f0023af82397e134a2b26987564e0e605def2f5a1bdd8a9e4984358",
+    "/usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/_shared/p8/kernels/route_hoist_dynamic.py": "a87e6e787770f14b108aceb3078ad3c757984bf1fd58b6710ab1b564e011bae0",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/indexer.py": "6956f516145d07f2a46d71d30a2b534ae03de6978c9835fd540a26b6eaf4bc8f",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/attention.py": "ef6cd8a7e52f474f4ef75287968d376858c84f9eec7726832e4312d6386d0826",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/spec_decode/adaptive_verification.py": "7815ff568e0cfbe14982ccce9e9384479ee096bbae74a3e953e09101f8d32c5c",
+    "/opt/spark-ds41f/candidate/vllm/vllm/v1/worker/gpu/async_utils.py": "4e2a2088f01f0b34f35b8a374b35962d22298557af9586fff824e4bb22ec6f31",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/sampling/tilelang_copy.py": "d11dd6a6830ef00607e24850bc80649acf1f800ef7c74b7db820eb928b1a2074",
+    "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/sparse_mla.py": "b3115f0950a51b55595add6cfefb2e5f3352b0cbb76d7ed3425fedfb47e2c865"
+  },
+  "files": [
+    {
+      "source": "patches/v080_upstream/sparse_mla.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/tilelang/sparse_mla.py",
+      "base_v070_sha256": "b3115f0950a51b55595add6cfefb2e5f3352b0cbb76d7ed3425fedfb47e2c865",
+      "feature_flags": [
+        "SPARK_V080_SMLA32",
+        "SPARK_V080_SMLA_TAIL"
+      ],
+      "description": "v0.8.0 K4: 32-head unified TP=2 sparse MLA eliminating 2x-KV-dequantizing 16H extend_compact (M<=6 -> 16H split, M=7..19 -> 32H smla4_qk_softmax 4-warp MMA decode, M>=20 -> 32H extend, 0-ULP exact) plus separate experimental M=49..64 wave-1 32H extend + tail decode split (SPARK_V080_SMLA_TAIL=1, zero post-profile WorkspaceManager growth)"
+    },
+    {
+      "source": "patches/v070_upstream/adaptive_verification.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/spec_decode/adaptive_verification.py",
+      "base_v070_sha256": "7815ff568e0cfbe14982ccce9e9384479ee096bbae74a3e953e09101f8d32c5c",
+      "feature_flags": [
+        "SPARK_V070_ADAPTIVE_TAU",
+        "SPARK_V070_C1_DINKELBACH_RC_SCALE",
+        "SPARK_V070_ROW_PRICE",
+        "SPARK_V070_ROW_PRICE_BONUS",
+        "SPARK_V080_SPEC_EWMA"
+      ],
+      "description": "v0.8.0-S1a SPARK_V080_SPEC_EWMA=1: Rank-0 TP=2-broadcast online EWMA q=5<->7 speculation controller piggybacked on _confidence_buffer metadata row (1.015x hysteresis retreat, c<=2 wide cap, c>=5 k<=5 cap independent of profitable CopyDrafter runs, retaining v0.7.0 S2a/S2b parity)"
+    },
+    {
+      "source": "patches/v070_upstream/tilelang_copy.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/sampling/tilelang_copy.py",
+      "base_v070_sha256": "d11dd6a6830ef00607e24850bc80649acf1f800ef7c74b7db820eb928b1a2074",
+      "feature_flags": [
+        "SPARK_V070_COPY_524K",
+        "SPARK_V080_COPY_V3"
+      ],
+      "description": "v0.8.0-S2 SPARK_V080_COPY_V3=1: verified-run CopyDrafter v3 fast-ramp (best_run>=16 -> d>=2, best_run>=32 -> d>=3) applied before cap computation with updated acceptance estimate >=0.85, complete-match bounds, positive slot generation, and non-rejection guard"
+    }
+  ]
+}

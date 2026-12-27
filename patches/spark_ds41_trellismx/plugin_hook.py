@@ -61,6 +61,9 @@ _STATE: dict[str, bool] = {
     "v070_row_price_hook": False,
     "v070_output_slice_hook": False,
     "v070_copy_524k_hook": False,
+    "v080_copy_v3_hook": False,
+    "v080_spec_ewma_hook": False,
+    "vision_mxfp8_hook": False,
 }
 
 _ROUTED_EXPERT_WEIGHT_RE = re.compile(
@@ -807,6 +810,13 @@ def _record_stack_attach_ledger(results: dict[str, bool]) -> None:
             "Verify spark_ds41 DSparkSpeculator is installed",
             "SPARK_COPY_FIRST=0",
         ),
+        (
+            "vision_mxfp8_hook",
+            _env_on("SPARK_V080_VISION_MXFP8", "0"),
+            "spark_ds41.model.tilelang_vision not importable",
+            "Run inside spark-ds41f GPU worker container",
+            "SPARK_V080_VISION_MXFP8=0 (research opt-in disabled)",
+        ),
     ]
     for name, cfg_enabled, off_reason, off_fix, idle_reason in specs:
         ok = bool(results.get(name, False))
@@ -842,13 +852,15 @@ def register_1214_stack() -> dict[str, bool]:
     from .short_indexer_skip_hook import install_short_indexer_skip_hook
     from .sink_request_error_hook import install_sink_request_error_hook
     from .sparse_cudagraph_hook import install_sparse_cudagraph_hook
-    from .v070_spec_hooks import install_v070_spec_hooks
+    from .v070_spec_hooks import install_v080_spec_hooks
+    from .vision_mxfp8_hook import install_vision_mxfp8_hook
 
     # Install lm_head_fp8_hook BEFORE post_load_trim_hook so on GPUModelRunner.load_model
     # return, online FP8 lm_head drops the 631 MiB BF16 weight first and post_load_trim_hook
     # runs reclaim_post_load_host_memory (gc + empty_cache + malloc_trim) immediately after.
     lm_head_ok = install_lm_head_fp8_hook()
-    v070_spec_res = install_v070_spec_hooks()
+    vision_mxfp8_ok = install_vision_mxfp8_hook()
+    v080_spec_res = install_v080_spec_hooks()
     results = {
         "cli_hook": install_cli_arg_hook(),
         "encoding_hook": install_1214_encoding_hook(),
@@ -873,7 +885,8 @@ def register_1214_stack() -> dict[str, bool]:
         "copy_first_hook": install_copy_first_hook(),
         "scheduler_priority_hook": install_scheduler_priority_hook(),
         "copy_drafter_dual_window_hook": install_copy_drafter_dual_window_hook(),
-        **v070_spec_res,
+        "vision_mxfp8_hook": vision_mxfp8_ok,
+        **v080_spec_res,
     }
     for key in (
         "sink_request_error_hook",
@@ -895,6 +908,9 @@ def register_1214_stack() -> dict[str, bool]:
         "v070_row_price_hook",
         "v070_output_slice_hook",
         "v070_copy_524k_hook",
+        "v080_copy_v3_hook",
+        "v080_spec_ewma_hook",
+        "vision_mxfp8_hook",
     ):
         _STATE[key] = results[key]
     _record_stack_attach_ledger(results)

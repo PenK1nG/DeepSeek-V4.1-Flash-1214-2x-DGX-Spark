@@ -11,7 +11,7 @@ ok()  { printf '  ok   %s\n' "$*"; }
 bad() { printf '  FAIL %s\n' "$*" >&2; fail=1; }
 
 echo "== 1. Shell syntax checks (bash -n) =="
-for f in start.sh scripts/ci-validate.sh; do
+for f in start.sh scripts/ci-validate.sh scripts/build_v080.sh; do
   if [[ -f "${f}" ]]; then
     if bash -n "${f}"; then
       ok "bash -n ${f}"
@@ -39,8 +39,165 @@ else
   fi
 fi
 
+echo "== 2b. Undefined-global (symtable) sweep across repo Python & embedded Dockerfile/script heredocs =="
+if python3 - <<'PY'; then
+import builtins
+from pathlib import Path
+import re
+import symtable
+import sys
+
+BUILTIN_NAMES = set(dir(builtins)) | {
+    "__annotations__",
+    "__conditional_annotations__",
+    "__annotate__",
+    "__firstlineno__",
+    "__static_attributes__",
+    "__file__",
+    "__name__",
+    "__package__",
+    "__doc__",
+    "__spec__",
+    "__loader__",
+    "__builtins__",
+    "__cached__",
+    "__path__",
+    "__class__",
+}
+
+
+def find_undefined_globals_in_source(src: str, label: str) -> list[str]:
+    top = symtable.symtable(src, label, "exec")
+    top_defined = {
+        s.get_name()
+        for s in top.get_symbols()
+        if s.is_imported() or s.is_assigned() or s.is_namespace() or s.is_parameter()
+    }
+    bad: list[str] = []
+
+    def walk(tbl: symtable.SymbolTable, enclosing_defs: set[str]) -> None:
+        local_defs = set(enclosing_defs)
+        if tbl.get_type() != "class":
+            for sym in tbl.get_symbols():
+                if (
+                    sym.is_local()
+                    or sym.is_imported()
+                    or sym.is_parameter()
+                    or sym.is_namespace()
+                ):
+                    local_defs.add(sym.get_name())
+        for sym in tbl.get_symbols():
+            name = sym.get_name()
+            if (
+                sym.is_global()
+                and sym.is_referenced()
+                and not sym.is_assigned()
+                and not sym.is_imported()
+            ):
+                if (
+                    name not in top_defined
+                    and name not in local_defs
+                    and name not in BUILTIN_NAMES
+                ):
+                    bad.append(f"{tbl.get_name()}:{name}")
+        for child in tbl.get_children():
+            walk(child, local_defs)
+
+    walk(top, top_defined)
+    return sorted(set(bad))
+
+
+failures: dict[str, list[str]] = {}
+for py_path in sorted(Path("patches").rglob("*.py")) + sorted(Path("scripts").glob("*.py")):
+    src = py_path.read_text(encoding="utf-8")
+    undef = find_undefined_globals_in_source(src, str(py_path))
+    if undef:
+        failures[str(py_path)] = undef
+
+# Scan EVERY embedded Python heredoc (<<'PY' ... PY, including multi-line `\`
+# continuations, `wrun "... <<'PY' ... PY"`, AND nested Python heredocs inside
+# outer Dockerfile `<<'BUILD_EOF'` shell blocks) (#558/#562 P2)
+def extract_quoted_py_heredocs(text: str, base_line: int = 1) -> list[tuple[int, str, str]]:
+    lines = text.splitlines()
+    blocks: list[tuple[int, str, str]] = []
+    i = 0
+    open_rx = re.compile(r"<<'([A-Za-z0-9_]+)'")
+    while i < len(lines):
+        m = open_rx.search(lines[i])
+        if not m:
+            i += 1
+            continue
+        tag = m.group(1)
+        in_wrun_dq = 'wrun "' in lines[i]
+        ctx_start = i
+        while ctx_start > 0 and lines[ctx_start - 1].rstrip().endswith("\\"):
+            ctx_start -= 1
+        cmd_ctx = " ".join(lines[ctx_start : i + 1])
+        is_py_block = (tag == "PY") or ("python3" in cmd_ctx)
+        start_line = base_line + i
+        body_lines: list[str] = []
+        i += 1
+        while i < len(lines):
+            cur = lines[i]
+            stripped = cur.strip()
+            if stripped == tag or (
+                in_wrun_dq and cur.lstrip().startswith(f'{tag}"')
+            ):
+                break
+            if in_wrun_dq:
+                cur = cur.replace('\\"', '"').replace("\\$", "$").replace("\\\\", "\\")
+            body_lines.append(cur)
+            i += 1
+        body_text = "\n".join(body_lines) + "\n"
+        if is_py_block:
+            blocks.append((start_line, tag, body_text))
+        else:
+            # Outer shell heredoc (e.g. Dockerfile `RUN <<'BUILD_EOF'`): recursively extract nested Python heredocs!
+            blocks.extend(extract_quoted_py_heredocs(body_text, base_line=start_line + 1))
+        i += 1
+    return blocks
+
+
+heredoc_targets = (
+    sorted(Path("docker").glob("Dockerfile*"))
+    + [Path("start.sh")]
+    + sorted(Path("scripts").glob("*.sh"))
+)
+heredoc_count = 0
+per_file_counts: dict[str, int] = {}
+for target in heredoc_targets:
+    if not target.is_file():
+        continue
+    txt = target.read_text(encoding="utf-8")
+    file_blocks = extract_quoted_py_heredocs(txt)
+    per_file_counts[str(target)] = len(file_blocks)
+    for idx, (lineno, tag, code) in enumerate(file_blocks, start=1):
+        label = f"{target}:{lineno}#heredoc{idx}({tag})"
+        compile(code, label, "exec")
+        undef = find_undefined_globals_in_source(code, label)
+        if undef:
+            failures[label] = undef
+        heredoc_count += 1
+
+assert per_file_counts.get("start.sh", 0) >= 12, (
+    f"Expected >=12 embedded Python heredocs in start.sh, found {per_file_counts.get('start.sh', 0)}"
+)
+assert per_file_counts.get("docker/Dockerfile.v080", 0) >= 5, (
+    f"Expected >=5 embedded Python heredocs in docker/Dockerfile.v080, found {per_file_counts.get('docker/Dockerfile.v080', 0)}"
+)
+assert heredoc_count >= 17, f"Expected >=17 embedded Python heredocs across Dockerfile* + start.sh + scripts, found {heredoc_count}"
+if failures:
+    for k, v in sorted(failures.items()):
+        print(f"  UNDEFINED GLOBALS in {k}: {v}", file=sys.stderr)
+    sys.exit(1)
+PY
+  ok "symtable zero-undefined-global sweep (patches/, scripts/, docker/Dockerfile*, start.sh)"
+else
+  bad "symtable undefined-global sweep detected missing imports/globals"
+fi
+
 echo "== 3. DRY_RUN=1 ./start.sh operational CLI & Dual-Profile checks =="
-for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld probe attach breakdown tune router autoshed seed-recall --help; do
+for sub in doctor download quantize pack serve stop status logs smoke bench eval realworld probe attach breakdown tune router autoshed seed-recall build-v080 --help; do
   if DRY_RUN=1 ./start.sh "${sub}" >/dev/null 2>&1; then
     ok "DRY_RUN=1 ./start.sh ${sub}"
   else
@@ -761,10 +918,34 @@ for v070_suite in test_v070_l2_once.py test_v070_kernels.py test_v070_spec.py te
   fi
 done
 
-if python3 -c "import sys, unittest; sys.modules['numpy'] = None; sys.modules['torch'] = None; sys.path.insert(0, 'patches'); import spark_ds41_trellismx as pkg; assert pkg.attach_ledger.STACK_VERSION == 'v0.7.0'; suite = unittest.defaultTestLoader.loadTestsFromNames(['tests.test_v062_kernels', 'tests.test_v062_kv_recall', 'tests.test_v062_sched_spec', 'tests.test_v070_l2_once', 'tests.test_v070_kernels', 'tests.test_v070_spec', 'tests.test_v070_kv_memory']); res = unittest.TextTestRunner(verbosity=1).run(suite); sys.exit(0 if res.wasSuccessful() else 1)"; then
-  ok "stdlib-only (numpy=None, torch=None) v0.6.2 + v0.7.0 import & unit suites"
+for v080_suite in test_v080_integration.py test_v080_kernels.py test_v080_spec.py test_v080_kv_memory.py; do
+  if [[ -f "tests/${v080_suite}" ]]; then
+    if python3 -m unittest discover -s tests -p "${v080_suite}" -v; then
+      ok "tests/${v080_suite}"
+    else
+      bad "tests/${v080_suite} failed"
+    fi
+  else
+    bad "missing required v0.8.0 test suite tests/${v080_suite}"
+  fi
+done
+
+for v080_cli in scripts/api_gateway_v071.py scripts/kvpeer_v080.py; do
+  if [[ -f "${v080_cli}" ]]; then
+    if python3 "${v080_cli}" --offline-self-test >/dev/null; then
+      ok "${v080_cli} --offline-self-test"
+    else
+      bad "${v080_cli} --offline-self-test failed"
+    fi
+  else
+    bad "missing required v0.7.1/v0.8.0 standalone daemon ${v080_cli}"
+  fi
+done
+
+if python3 -c "import sys, unittest; sys.modules['numpy'] = None; sys.modules['torch'] = None; sys.path.insert(0, 'patches'); import spark_ds41_trellismx as pkg; assert pkg.attach_ledger.STACK_VERSION == 'v0.8.0'; suite = unittest.defaultTestLoader.loadTestsFromNames(['tests.test_v062_kernels', 'tests.test_v062_kv_recall', 'tests.test_v062_sched_spec', 'tests.test_v070_l2_once', 'tests.test_v070_kernels', 'tests.test_v070_spec', 'tests.test_v070_kv_memory', 'tests.test_v080_integration', 'tests.test_v080_kernels', 'tests.test_v080_spec', 'tests.test_v080_kv_memory']); res = unittest.TextTestRunner(verbosity=1).run(suite); sys.exit(0 if res.wasSuccessful() else 1)"; then
+  ok "stdlib-only (numpy=None, torch=None) v0.6.2 + v0.7.0 + v0.8.0 import & unit suites"
 else
-  bad "stdlib-only (numpy=None, torch=None) v0.6.2 + v0.7.0 import & unit suites failed"
+  bad "stdlib-only (numpy=None, torch=None) v0.6.2 + v0.7.0 + v0.8.0 import & unit suites failed"
 fi
 
 if [[ -f tests/test_trellismx_quantizer.py ]] && python3 -c "import numpy" >/dev/null 2>&1; then

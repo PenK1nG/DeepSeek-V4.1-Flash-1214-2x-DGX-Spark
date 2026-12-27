@@ -3,14 +3,19 @@
 <p align="center">
   <a href="README.md">English</a> · <b>简体中文</b>
   <br><br>
-  <img src="https://img.shields.io/badge/Release-v0.7.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.7.0 + 43L LDLQ" />
+  <img src="https://img.shields.io/badge/Release-v0.8.0%20%2B%2043L%20LDLQ-0A66C2?style=for-the-badge" alt="v0.8.0 + 43L LDLQ" />
   <img src="https://img.shields.io/badge/Hardware-2%C3%97%20NVIDIA%20DGX%20Spark%20(GB10%20%2F%20SM121a)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="2x NVIDIA DGX Spark GB10 SM121a" />
-  <img src="https://img.shields.io/badge/Prefill-7%2C364%20tok%2Fs%20(%2B92%25)-D9534F?style=for-the-badge" alt="7,364 tok/s Prefill (+92%)" />
-  <img src="https://img.shields.io/badge/Decode%208K%20c%3D10-343.9%20tok%2Fs%20(100%25%20%E6%97%A0%E6%8D%9F)-8A2BE2?style=for-the-badge" alt="343.9 tok/s 8K c=10 Decode" />
+  <img src="https://img.shields.io/badge/Prefill-7%2C368%E2%80%937%2C426%20tok%2Fs%20(%2B92%25)-D9534F?style=for-the-badge" alt="7,368-7,426 tok/s Prefill (+92%)" />
+  <img src="https://img.shields.io/badge/Decode%208K%20c%3D10-420.4%20tok%2Fs%20(%2B22.2%25%20%E6%97%A0%E6%8D%9F)-8A2BE2?style=for-the-badge" alt="420.4 tok/s 8K c=10 Decode" />
   <img src="https://img.shields.io/badge/Multimodal-512K%20%2B%20Vision%20%2B%20PyAV%20Video-2F6F4E?style=for-the-badge" alt="512K + Vision + PyAV Video" />
 </p>
 
 在 **两台 NVIDIA DGX Spark**（GB10 `sm_121a`，双机 2 × 121.69 GiB 可用统一内存，双轨 200GbE ConnectX-7 RoCEv2 或路由 TCP-Ring，`TP=2`）上全内存常驻部署 **`deepseek-ai/DeepSeek-V4.1-Flash-1214`**（总参 763.2B：552B MoE CED + 196.6B Engram + 14.2B DSpark MTP + 原生 ViT/Aligner），并支持通过 **三层多对 Spark 缓存复用架构** 横向扩展至 **`N` 对集群**，提供完整 **512K 上下文** 与 **文本 + 多图 + PyAV 视频** OpenAI 兼容 API。
+
+- **`v0.8.0`（`+ v0.7.1`）32 头统一 `SMLA32` + `.cs` 流式写回 `FC2_CS` + 48-CTA L2 环 `INDEX_STRIP_V2` + 持久化协同 `MHC_PERSIST`（`8K c=10` `420.4 tok/s` `+22.2%` / 双机空闲 UMA `+951 / +466 MiB` / `780.6 MiB/s` `2.0×` `kvpeer_v080` / P0 `#528` `SLRU=1` `10/10` `0.000000` 位精确）：** 双机锁频真机 `13/13` 质检门全绿认证的 4 层 `:v0.8.0` 镜像（`docker/Dockerfile.v080`，`sha256:89944176`，`30` 项运行时钩子 `on=22, idle=9, off=0, fallbacks=0`，100% Prompt 无关 & 0-ULP 无损，[`RESULTS-V0.8.0.md`](results/RESULTS-V0.8.0.md)）：
+  - **P0 `#528` `264-v1` 压缩 Engram Scale 位精确恢复（`SPARK_ENGRAM_SLRU=1` `10/10` `0.000000`）与 `+951 / +466 MiB` 双机 UMA 净回收：** 在 `ds41_engram_cache_create_v2` 每个 SLRU 槽位中完整保存并恢复 `96 B` UE8M0 缩放因子（`PLE_SLRU_PACKED_SCALES_V080` + `SPARK_V071_SLRU_EXACT_BUDGET=1`），开启 `SPARK_ENGRAM_SLRU=1` 后 `aba10` **`10/10` `0.000000` 位精确**对齐 `SLRU=0` 且 `parity_100` **`100/100` `0.000000` 零差异**；`SPARK_V080_INDEX_STRIP_V2=1`（48-CTA 协同 L2 环分条打分 + 128T 基数选择 + L20 候选块分数直存零重算，`L20 6/6 exact 0.0`）将空闲 UMA 推高 **`+950.7 / +465.5 MiB`（压测前 `4,001 / 5,107 MiB`、压测后 `3,704 / 4,792 MiB` = `1,536 MiB` 安全线的 `2.4×–3.1×`）**，同时保持 **`7,255–7,368 tok/s`** 冷预填充（`K3 FC2_CS=1` 单项峰值 **`7,422 / 7,426 tok/s`** @ `109K / 180K`）与 **`324.8K` NIAH 冷启 `45.00 s`（`7,218 tok/s`）→ 热 RAM APC `0.874 s`（`371,606 tok/s`，`99.95%` 命中）**！
+  - **`8K c=10` `420.4 tok/s`（`+22.2%`）与 `100K c=10` `338.3 tok/s`（`+10.3%`）无损解码突破 + `135.0 ms` 混布极限平滑 ITL：** 联合 `SPARK_V080_SMLA32=1`（消除 `M=7..19` 双倍 KV 反量化 16H `extend_compact` 的 32 头统一稀疏 MLA）、`SPARK_V080_FC2_CS=1`（避免 24 MiB L2 污染的 `.cs` 流式 MoE FC2 写回）与 `SPARK_V080_MHC_PERSIST=1`，在锁频 `2418 MHz` 同机对比 `v0.7.0` 全线提速（`8K` `c=1` **`86.3 tok/s` `+6.2%`** `49.7 ms`、`c=4` **`234.3 tok/s` `+6.4%`**、`c=8` **`350.9 tok/s` `+10.9%`** `85.9 ms` 单步 `-10.2%`、**`c=10` `420.4 tok/s` `+22.2%`** `95.8 ms` 单步 `-10.0%`；`100K` `c=4` **`214.3 tok/s` `+12.0%`**、`c=10` **`338.3 tok/s` `+10.3%`**），并将 `c=4 + 110K` 混布解码尾延迟压平至 **`ITL p50/p95/p99/max = 109.5/125.3/129.6/135.0 ms`**。
+  - **结构化 `COPY_V3` + `RECALL_SLRU`（`+18.3%`）、防饥饿 `PRIORITY_FAIRNESS`、`780.6 MiB/s`（`2.0×`）`kvpeer_v080` 与三级 `NVME_QOS`：** `SPARK_V080_COPY_V3=1` + `SPARK_V080_RECALL_SLRU=1`（默认 `SPARK_RECALL_SINGLE_TENANT=0` 强认证租户隔离）将 `copy_v3` 提至 **`240.0 tok/s`（`+18.3%`，单项 `241.0`，`Y=21.39`）** 及 `Long-Copy` **`274.5 tok/s`**；`SPARK_V071_PRIORITY_FAIRNESS=1` 使 `priority_flood` 从 Arm 0 失败跃升为 **`5/5` 抢占全通**（`0 ms` 零间隔 `-10` 洪泛下前台 `fg <= 1.00 s`、`<5%` 控制流最高 `0.311 s`）；`scripts/kvpeer_v080.py`（`SPARK_V080_KVPEER_V2=1`, `SPARK_V080_NVME_QOS=1`）在 `--memory 64m` 下以 **`24.45 MiB` `RssAnon`** 实现 4 并发条带 ARM64 `crc32c` **`780.6 MiB/s`（`v0.7.0` 的 `2.00×`）** 流式传输，并支持 `QD 16 → 2 → 16` 三级 NVMe 写节流与死进程租约自动回收（`SPARK_V071_PREFIX_ROUTER=1` + `SPARK_V071_UMA_TIER_GUARD=1` 全通）。
 
 - **`v0.7.0` DirectMesh `WQA_MESH`（单步延迟 `-6.6%..-10.0%` / `8K c=10` `343.9 tok/s`）+ `P0-Bubble` 零气泡（`7,364 tok/s` `100/100` `0.000000`）+ 可缓存 `MTP_FRM`（`+540 MiB/卡`）+ 全 `524K` `CopyDrafter` + `391.3 MiB/s` C++ 流式 `kvpeer_v070`：** 双机锁频真机认证的 3 层 `:v0.7.0` 镜像（`docker/Dockerfile.v070`，`sha256:4e013212`，`27` 项运行时钩子 `on=21, idle=7, off=0, fallbacks=0`，[`RESULTS-V0.7.0.md`](results/RESULTS-V0.7.0.md)）：
   - **DirectMesh `fused_wqa_wkv` 解码（`SPARK_V070_WQA_MESH=1`）与 `P0-Bubble` 消除（`L2_ONCE=1`, `PREFILL_POOL=1`, `COPY_ELISION=1`, `RP2_HIST=1`, `OUTPUT_SLICE=1`）：** 预冻结双阶段 `fused_wqa_wkv` 在全 43 层实现 `0` 回退融合通信，将 `8K` 解码单步耗时直降 **`-3.7 至 -8.6 ms/步`（`-6.6%..-10.0%`）**（`c=1` **`51.42 ms`**、`c=2` **`135.2 tok/s`** 单步 `-10.0%`、`c=4` **`220.2 tok/s` `+10.0%`**、`c=8` **`316.5 tok/s`**、`c=10` **`343.9 tok/s` `+6.7%`** 单步 `-7.5%`；`bench_v05` 纯文本 `c=8` **`+9.1%`** `155.2 → 169.25 tok/s`、`p99 131.3 → 118.5 ms`；`100K` `c=1` **`51.88 ms`** / `c=10` **`306.6 tok/s`**）；配合跨度感知无重叠 `DirectMesh` 交换/AG 环形租约与每上下文单次持久化 L2，冷预填充达 **`6,371`（`13K`，较 `:v0.6.1` `+19.4%`）→ `7,247`（`52K`）→ `7,364`（`104K`，`+14.1%`）→ `7,337`（`208K`）→ `7,238`（`368K`）→ `7,144 tok/s`（`473K`）**，`c=4` + `107K` 混布预填充达 **`4,883 tok/s`（`+15.7%`）+ 并发解码 `23.12 tok/s/路`（较 `:v0.6.1` `+48.7%`、`p95 126.5 ms` `-38.7%`）**，100 题贪心对比 **`0` 差异（`max_lp0_diff = 0.000000`）** 且 Layer-20 穿插压测 **`6/6` 完全一致**！
@@ -124,8 +129,8 @@ cp .env.example .env             # 配置 HEAD_CX7_IP、WORKER_CX7_IP、WORKER_H
 # 多模态 524K 生产启动（保守 0-ULP 默认：priority 优先级调度、16 档 [1..60] CUDA 图、OMP=1、memguard/准入线=1536 MiB）
 ENABLE_VISION=1 ./start.sh serve
 
-# 双机真机认证的 v0.7.0 Max-Speed 满血生产预设（7,364 tok/s 100/100 0.000000 预填充 + 8K c=10 343.9 tok/s WQA_MESH + 可缓存 MTP_FRM + COPY_524K）
-IMAGE=deepseek-v41-1214-spark:v0.7.0 ENABLE_VISION=1 \
+# 双机真机 13/13 全绿认证的 v0.8.0 Winning 满血生产预设（8K c=10 420.4 tok/s +22.2% + 7,368 tok/s 预填充 + +951/+466 MiB UMA + 780.6 MiB/s kvpeer_v080；详见 results/RESULTS-V0.8.0.md）
+IMAGE=deepseek-v41-1214-spark:v0.8.0 ENABLE_VISION=1 SPARK_ENGRAM_SLRU=1 \
   SPARK_TRELLISMX_BANDED_SP=1 SPARK_TRELLISMX_PREPACK_SP=1 \
   SPARK_COPY_FIRST_PARTIAL=1 SPARK_COPY_DRAFTER_DUAL_WINDOW=1 SPARK_SCHEDULER_POLICY=priority \
   MEMGUARD_MIN_AVAIL_MIB=1536 SPARK_UMA_ADMISSION_FLOOR_MIB=1536 \
@@ -134,6 +139,11 @@ IMAGE=deepseek-v41-1214-spark:v0.7.0 ENABLE_VISION=1 \
   SPARK_V070_ENGRAM_RIGHTSIZE=1 SPARK_V070_ENGRAM_PAR_QD=64 \
   SPARK_V070_OUTPUT_SLICE=1 SPARK_V070_RP2_HIST=1 \
   SPARK_V070_WQA_MESH=1 SPARK_V070_COPY_524K=1 SPARK_V070_KVPEER_STREAM=1 \
+  SPARK_V071_EAGER_DIAG=1 SPARK_V071_PREFIX_ROUTER=1 SPARK_V071_SLRU_EXACT_BUDGET=1 \
+  SPARK_V071_UMA_TIER_GUARD=1 SPARK_V071_PRIORITY_FAIRNESS=1 \
+  SPARK_V080_MHC_PERSIST=1 SPARK_V080_INDEX_STRIP_V2=1 SPARK_V080_FC2_CS=1 SPARK_V080_SMLA32=1 \
+  SPARK_V080_COPY_V3=1 SPARK_V080_RECALL_SLRU=1 SPARK_V080_KVPEER_V2=1 SPARK_V080_NVME_QOS=1 \
+  SPARK_RECALL_SINGLE_TENANT=0 \
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False,garbage_collection_threshold:0.5 ./start.sh serve
 
 # 高余量 UMA-Saver 变体（通过 FC2_STRIP + INDEX_STRIP 每卡额外释放 +389..+573 MiB 空闲 UMA，建议配对 SPARK_UMA_ADMISSION_FLOOR_MIB=2048）
@@ -166,7 +176,10 @@ DRY_RUN=1 ./start.sh serve && bash scripts/ci-validate.sh   # 在 macOS/Linux �
 | `SPARK_SCHEDULER_POLICY` / `PRIORITY_AGING_S` / `UMA_ADMISSION_FLOOR_MIB` | `priority` / `30` / `1536` | **`v0.7.0`：** 原生 `-10/0/+5/+10` 整数优先级抢占 + RAM 前缀盲区修复 + 分配感知 UMA 准入保护（Max-Speed 默认 `1536`；开启 `FC2_STRIP`/`INDEX_STRIP` 时设 `2048`）+ `OMP_NUM_THREADS=1` |
 | `SPARK_V070_WQA_MESH` / `L2_ONCE` / `PREFILL_POOL` / `COPY_ELISION` | `0`（`v0.7.0` 预设设 `1`） | **`v0.7.0`：** DirectMesh `fused_wqa_wkv` 解码（单步 `-6.6%..-10.0%`、`8K c=10` `343.9 tok/s`）+ 单次持久化 L2 + 预填充池复用 + 跨度感知 `DirectMesh` 零拷贝租约（`7,364 tok/s`, `100/100 0.000000`） |
 | `SPARK_V070_MTP_FRM` / `MTP_FRM_CACHEABLE` / `ENGRAM_RIGHTSIZE` | `0` / `0` / `0`（预设 `1`/`1`/`1`） | **`v0.7.0`：** `+540 MiB/卡` 可缓存 `DISPLAY_FRM` MTP 回收（**`MTP_FRM=1` 必须同时配对 `MTP_FRM_CACHEABLE=1`**）+ `+59.4 MiB/卡` Engram 缩容（`ENGRAM_PAR_QD=64`）；按需 `INDEX_STRIP`（`-184 MiB`）与 `FC2_STRIP`（`-389 MiB`） |
-| `SPARK_V070_COPY_524K` / `KVPEER_STREAM` / `RP2_HIST` / `OUTPUT_SLICE` | `0`（`v0.7.0` 预设设 `1`） | **`v0.7.0`：** 全 `524K` 18 位双步长 `CopyDrafter`（`100K` 回溯 `273.2 tok/s`）、`391.3 MiB/s` C++ 流式 `kvpeer_v070.py`（`20.45 MiB` `RssAnon`）、O(1) RP2 直方图与活跃行 `AsyncOutput` 切片 |
+| `SPARK_V070_COPY_524K` / `KVPEER_STREAM` / `RP2_HIST` / `OUTPUT_SLICE` | `0`（`v0.7.0+` 预设设 `1`） | **`v0.7.0`：** 全 `524K` 18 位双步长 `CopyDrafter`（`100K` 回溯 `273.2 tok/s`）、`391.3 MiB/s` C++ 流式 `kvpeer_v070.py`（`20.45 MiB` `RssAnon`）、O(1) RP2 直方图与活跃行 `AsyncOutput` 切片 |
+| `SPARK_V071_PRIORITY_FAIRNESS` / `PREFIX_ROUTER` / `UMA_TIER_GUARD` / `SLRU_EXACT_BUDGET` / `EAGER_DIAG` | `0`（`v0.8.0` 预设设 `1`） | **`v0.7.1` Wave 1（`5/5` 全部晋升）：** 零饥饿 `-10/0/+10` 优先级公平调度（`0 ms` 洪泛下前台 `fg <= 1.00 s`）、LPM TTFT 最小化 + 双节点 UMA 健康路由、事务级 UMA 扩容守卫与精确 SLRU 内存账本 |
+| `SPARK_V080_SMLA32` / `FC2_CS` / `INDEX_STRIP_V2` / `MHC_PERSIST` | `0`（`v0.8.0` 预设设 `1`） | **`v0.8.0` Wave 2 内核：** 32 头统一稀疏 MLA + `.cs` 流式 MoE FC2 + 48-CTA L2 环 Indexer v2 + 持久化 `mhc`（**`8K c=10` `420.4 tok/s` `+22.2%`、`100K c=10` `338.3 tok/s` `+10.3%`、空闲 UMA `+951/+466 MiB`**，[`RESULTS-V0.8.0.md`](results/RESULTS-V0.8.0.md)） |
+| `SPARK_V080_COPY_V3` / `RECALL_SLRU` / `KVPEER_V2` / `NVME_QOS` / `SPARK_RECALL_SINGLE_TENANT` | `0`（预设 `1`/`1`/`1`/`1`/`0`） | **`v0.8.0` Wave 2 投机与存储：** 结构化 `CopyDrafter` v3 + 双段 SLRU 召回（`+18.3%`，默认 `SINGLE_TENANT=0` 强认证多租户隔离）、**`780.6 MiB/s`（`2.0×`）** 4 条带 ARM64 `crc32c` `kvpeer_v080.py`（`24.45 MiB` `RssAnon`）、`QD 16→2→16` 三级 NVMe QoS |
 | `ADAPTIVE_VERIFICATION_ROW_COST` / `C1_SCALE` | `0.08` / `1.09375` | **`v0.6.0`：** GB10 Phase-0 帕累托最优标定（`c=10` `206.9 tok/s`，`c=1` `+12.4%`，完全无损）+ 16 档 `[1..60]` CUDA 图 |
 | `SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS` / `ENABLE_PREFILL_LAYER_SEGMENTS` | `1` / `1` | 每卡回收 `+1.35 GiB` 显示预留 UMA + 每 2 层预填充抢占（`[2..38]`，含 Layer-20 `_PausedCandidateSnapshot` 位精确快照） |
 | `ENABLE_VISION` / `SPARK_ENGRAM_SLRU_BUDGET_MIB` | `0` / `128`（视觉 `64`） | `1` = 原生 ViT + PyAV 视频（`v0.5.0` 下满 `524K` & `KV=1.20G` 全通 `3/3`）；纯文本默认 `128 MiB` |

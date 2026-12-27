@@ -1,0 +1,650 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# DeepSeek-V4.1-Flash-1214 v0.8.0 single-layer BuildKit overlay for 2x NVIDIA DGX Spark (GB10, sm_121a).
+#
+# Immutable base image provenance (P1-19):
+#   Pinned to silicon-qualified deepseek-v41-1214-spark:v0.7.0 image ID
+#   sha256:4e013212ea15191dfc09c7dcebf8935500572fd71c9338c0e07ddc85b28eb4a2.
+#   Mandatory build entrypoint: `./scripts/build_v080.sh` (or `./start.sh build-v080`)
+#   verifies `docker image inspect deepseek-v41-1214-spark:v0.7.0 --format '{{.Id}}'`
+#   against MANIFEST.json's 64-hex `base_image_digest` on the host BEFORE invoking
+#   BuildKit, and passes `--build-arg HOST_VERIFIED_BASE_IMAGE_ID=<sha256:...>`.
+#   Step 1 below fails closed if `HOST_VERIFIED_BASE_IMAGE_ID` is absent/mismatched
+#   AND cryptographically verifies all 19 untouched base destination Python files,
+#   both pristine Engram C sources, and both pristine TileLang CUDA headers against
+#   patches/v080_upstream/MANIFEST.json (with zero prior-overlay fallback).
+
+ARG BASE_IMAGE=deepseek-v41-1214-spark:v0.7.0
+ARG EXPECTED_BASE_IMAGE_DIGEST=sha256:4e013212ea15191dfc09c7dcebf8935500572fd71c9338c0e07ddc85b28eb4a2
+ARG HOST_VERIFIED_BASE_IMAGE_ID=""
+FROM ${BASE_IMAGE} AS runtime-1214-v080
+ARG EXPECTED_BASE_IMAGE_DIGEST
+ARG HOST_VERIFIED_BASE_IMAGE_ID
+
+USER root
+
+LABEL org.opencontainers.image.title="deepseek-v41-1214-spark" \
+      org.opencontainers.image.version="v0.8.0" \
+      org.opencontainers.image.base.name="deepseek-v41-1214-spark:v0.7.0" \
+      org.opencontainers.image.base.digest="${EXPECTED_BASE_IMAGE_DIGEST}" \
+      org.opencontainers.image.description="DeepSeek-V4.1-Flash-1214 v0.7.1 + v0.8.0 on 2x DGX Spark (Packed Engram Scale Fix, Prefix Router, Exact SLRU & Dual-Node UMA Tier Guard, Persistent mHC, 32-Head Sparse-MLA, Online EWMA Spec, Zero-Copy CRC32C kvpeer v2 & Research Direct-Load Vision MXFP8)"
+
+ENV OMP_NUM_THREADS=1 \
+    OMP_WAIT_POLICY=PASSIVE \
+    GOMP_SPINCOUNT=0 \
+    SPARK_TRELLISMX_AB_FFN=1 \
+    SPARK_TRELLISMX_DIRECT_ROCE=1 \
+    SPARK_TRELLISMX_BANDED_SP=0 \
+    SPARK_TRELLISMX_BANDED_SP_BANDS=10 \
+    SPARK_TRELLISMX_PREPACK_SP=0 \
+    SPARK_P8_ROCE_PDL=1 \
+    SPARK_DYNAMIC_MIXED_PREFILL=1 \
+    SPARK_MIXED_PREFILL_CHUNK=4096 \
+    SPARK_MIXED_PREFILL_HIGH_C=3 \
+    SPARK_MIXED_PREFILL_CHUNK_HIGH_C=2048 \
+    SPARK_SHORT_INDEXER_SKIP=1 \
+    SPARK_COPY_FIRST=1 \
+    SPARK_COPY_FIRST_PARTIAL=0 \
+    SPARK_COPY_DRAFTER_DUAL_WINDOW=0 \
+    SPARK_SCHEDULER_POLICY=priority \
+    SPARK_PRIORITY_AGING_S=30 \
+    SPARK_UMA_ADMISSION_FLOOR_MIB=1536 \
+    SPARK_KV_PEER_PROBE_DEADLINE_MS=150 \
+    SPARK_ENGRAM_EARLY_PREFETCH=0 \
+    SPARK_ENGRAM_SLRU=1 \
+    SPARK_ENGRAM_SLRU_BUDGET_MIB=64 \
+    SPARK_LM_HEAD_FP8=0 \
+    SPARK_EXPERT_BUDGET=0 \
+    SPARK_V070_L2_ONCE=0 \
+    SPARK_V070_L2_PERSIST_MB=12 \
+    SPARK_V070_PREFILL_POOL=0 \
+    SPARK_V070_COPY_ELISION=0 \
+    SPARK_V070_RP2_HIST=0 \
+    SPARK_V070_RESERVE_SMS=0 \
+    SPARK_V070_OUTPUT_SLICE=0 \
+    SPARK_V070_ADAPTIVE_TAU=0 \
+    SPARK_V070_C1_DINKELBACH_RC_SCALE=2.75 \
+    SPARK_V070_ROW_PRICE=0 \
+    SPARK_V070_ROW_PRICE_BONUS=0.24 \
+    SPARK_V070_MTP_FRM=0 \
+    SPARK_V070_MTP_FRM_CACHEABLE=0 \
+    SPARK_V070_ENGRAM_RIGHTSIZE=0 \
+    SPARK_V070_ENGRAM_PAR_QD=0 \
+    SPARK_V070_INDEX_STRIP=0 \
+    SPARK_V070_FC2_STRIP=0 \
+    SPARK_V070_WQA_MESH=0 \
+    SPARK_V070_COPY_524K=0 \
+    SPARK_V070_KVPEER_STREAM=0 \
+    SPARK_V071_EAGER_DIAG=0 \
+    SPARK_V071_PREFIX_ROUTER=0 \
+    SPARK_V071_SLRU_EXACT_BUDGET=0 \
+    SPARK_V071_UMA_TIER_GUARD=0 \
+    SPARK_V071_PRIORITY_FAIRNESS=0 \
+    SPARK_V080_MHC_PERSIST=0 \
+    SPARK_V080_MHC_DECODE=0 \
+    SPARK_V080_INDEX_STRIP_V2=0 \
+    SPARK_V080_FC2_CS=0 \
+    SPARK_V080_SMLA32=0 \
+    SPARK_V080_SMLA_TAIL=0 \
+    SPARK_V080_SPEC_EWMA=0 \
+    SPARK_V080_COPY_V3=0 \
+    SPARK_V080_RECALL_SLRU=0 \
+    SPARK_V080_KVPEER_V2=0 \
+    SPARK_V080_KV_ZEROCOPY=0 \
+    SPARK_V080_NVME_QOS=0 \
+    SPARK_V080_EXPANDED_KV=0 \
+    SPARK_V080_VISION_MXFP8=0 \
+    SPARK_RECALL_SINGLE_TENANT=0
+
+RUN --mount=type=bind,source=.,target=/src,readonly <<'BUILD_EOF'
+set -eux
+
+# 1. Strict cryptographic base provenance verification & upstream overlay installation (P1-19 & P1-3)
+python3 - <<'PY'
+import hashlib
+import importlib.metadata as metadata
+import json
+import os
+import py_compile
+import shutil
+from pathlib import Path
+
+src_root = Path("/src")
+v080_manifest_path = src_root / "patches/v080_upstream/MANIFEST.json"
+assert v080_manifest_path.is_file(), f"missing merged v080 manifest: {v080_manifest_path}"
+m080 = json.loads(v080_manifest_path.read_text(encoding="utf-8"))
+
+expected_digest = m080["base_image_digest"].strip().lower()
+assert expected_digest.startswith("sha256:") and len(expected_digest) == 71, expected_digest
+arg_expected_digest = os.environ.get("EXPECTED_BASE_IMAGE_DIGEST", "").strip().lower()
+host_verified_id = os.environ.get("HOST_VERIFIED_BASE_IMAGE_ID", "").strip().lower()
+assert arg_expected_digest == expected_digest, (
+    f"EXPECTED_BASE_IMAGE_DIGEST={arg_expected_digest!r} != manifest {expected_digest!r}"
+)
+assert host_verified_id == expected_digest, (
+    f"Fail-closed (P1-19): missing or mismatched host-verified base image ID "
+    f"(HOST_VERIFIED_BASE_IMAGE_ID={host_verified_id!r}, expected {expected_digest!r}). "
+    f"Build via ./scripts/build_v080.sh or ./start.sh build-v080."
+)
+base_pkg_ver = metadata.version("deepseek-v41-1214-spark")
+assert base_pkg_ver == "0.7.0", (
+    f"Dockerfile.v080 requires exact v0.7.0 base image ({expected_digest}), got package version {base_pkg_ver!r}"
+)
+
+# 1a. Verify ALL 19 untouched base destination hashes + pristine Engram & TileLang headers BEFORE modifying anything!
+v070_dest_shas: dict[str, str] = m080["v070_base_dest_sha256"]
+assert len(v070_dest_shas) == 19, f"expected 19 pinned v0.7.0 destination hashes, got {len(v070_dest_shas)}"
+for dest_str, exp_sha in sorted(v070_dest_shas.items()):
+    dp = Path(dest_str)
+    assert dp.is_file(), f"base image missing expected file {dp}"
+    got_sha = hashlib.sha256(dp.read_bytes()).hexdigest()
+    assert got_sha == exp_sha, (
+        f"Untouched base destination SHA-256 mismatch for {dp}: got {got_sha}, expected {exp_sha}"
+    )
+
+for c_str, exp_sha in sorted(m080["pristine_engram_sha256"].items()):
+    cp = Path(c_str)
+    assert cp.is_file(), f"base image missing mandatory pristine Engram source {cp}"
+    got_sha = hashlib.sha256(cp.read_bytes()).hexdigest()
+    assert got_sha == exp_sha, f"Pristine Engram source SHA mismatch for {cp}: {got_sha} != {exp_sha}"
+    assert "SPARK_DS41_SLRU_PATCHED" not in cp.read_text(encoding="utf-8"), (
+        f"Pristine Engram source {cp} unexpectedly contains prior SLRU patch markers"
+    )
+
+for th_str, exp_sha in sorted(m080["pristine_tilelang_headers_sha256"].items()):
+    thp = Path(th_str)
+    assert thp.is_file(), f"base image missing TileLang CUDA header {thp}"
+    got_sha = hashlib.sha256(thp.read_bytes()).hexdigest()
+    assert got_sha == exp_sha, f"Base TileLang header SHA mismatch for {thp}: {got_sha} != {exp_sha}"
+
+
+def _mirror_candidate(src_file: Path, dest_path: Path) -> None:
+    prefix = "/usr/local/lib/python3.12/dist-packages/spark_ds41/"
+    dest_str = str(dest_path)
+    if dest_str.startswith(prefix):
+        cand = Path("/opt/spark-ds41f/candidate/spark_ds41/spark_ds41") / dest_str[len(prefix):]
+        if cand.is_file():
+            shutil.copy2(src_file, cand)
+
+
+installed_dests: list[Path] = []
+
+
+def _install_manifest(rel_manifest: str, *, expected_count: int) -> dict[str, str]:
+    mpath = src_root / rel_manifest
+    assert mpath.is_file(), f"missing manifest: {mpath}"
+    mdata = json.loads(mpath.read_text(encoding="utf-8"))
+    entries = mdata.get("files") or []
+    assert len(entries) == expected_count, (
+        f"{rel_manifest}: expected {expected_count} entries, got {len(entries)}"
+    )
+    seen_local: dict[str, str] = {}
+    for item in entries:
+        s = src_root / item["source"]
+        d = Path(item["container_dest"])
+        assert s.is_file(), f"missing overlay source: {s}"
+        dest_key = str(d)
+        assert dest_key in v070_dest_shas, f"unpinned destination {dest_key} in {rel_manifest}"
+        assert dest_key not in seen_local, f"duplicate destination in {rel_manifest}: {dest_key}"
+        seen_local[dest_key] = item["source"]
+        if "base_v070_sha256" in item:
+            assert item["base_v070_sha256"].strip().lower() == v070_dest_shas[dest_key], (
+                f"{rel_manifest} base_v070_sha256 mismatch for {dest_key}"
+            )
+        shutil.copy2(s, d)
+        _mirror_candidate(s, d)
+        installed_dests.append(d)
+        print(f"Installed {rel_manifest} override: {s.name} -> {d}")
+    return seen_local
+
+
+dests_061 = _install_manifest("patches/v061_upstream/MANIFEST.json", expected_count=8)
+dests_070 = _install_manifest("patches/v070_upstream/MANIFEST.json", expected_count=10)
+assert set(dests_061).isdisjoint(dests_070), f"v061/v070 manifest overlap: {set(dests_061) & set(dests_070)}"
+dests_080 = _install_manifest("patches/v080_upstream/MANIFEST.json", expected_count=3)
+assert set(dests_080).isdisjoint(dests_061), (
+    f"v080 manifest overlaps v061 destinations: {set(dests_080) & set(dests_061)}"
+)
+for shared_dest in set(dests_080) & set(dests_070):
+    assert dests_080[shared_dest] == dests_070[shared_dest], (
+        f"Conflicting v070/v080 sources for {shared_dest}: "
+        f"{dests_070[shared_dest]} vs {dests_080[shared_dest]}"
+    )
+
+for dest in installed_dests:
+    py_compile.compile(str(dest), doraise=True)
+
+# 1b. Apply & verify deterministic build-time TileLang CUDA header patches ONCE during image construction (P1-3)
+from spark_ds41.tilelang.sparse_mla import (
+    _TILELANG_OLD_FP8_ELIF,
+    apply_v080_tilelang_cuda_header_patches,
+    verify_v080_tilelang_cuda_header_patches,
+)
+
+tl_cuda_dir = Path("/usr/local/lib/python3.12/dist-packages/tilelang/src/tl_templates/cuda")
+tl_patch_res = apply_v080_tilelang_cuda_header_patches(tl_cuda_dir)
+tl_verify_res = verify_v080_tilelang_cuda_header_patches(tl_cuda_dir)
+assert tl_verify_res == {"cuda_fp4.h": "verified", "cuda_fp8.h": "verified"}, (
+    f"Build-time TileLang header verification returned unexpected status: {tl_verify_res}"
+)
+assert "cvt.rn.bf16x2.e2m1x2" in (tl_cuda_dir / "cuda_fp4.h").read_text(encoding="utf-8"), (
+    "Build-time TileLang cuda_fp4.h patch verification failed"
+)
+assert _TILELANG_OLD_FP8_ELIF not in (tl_cuda_dir / "cuda_fp8.h").read_text(encoding="utf-8"), (
+    "Build-time TileLang cuda_fp8.h patch verification failed"
+)
+print("Verified build-time TileLang cuda_fp4.h & cuda_fp8.h patches:", tl_patch_res, tl_verify_res)
+PY
+
+# 2. Sync updated v0.8.0 patches & standalone stdlib daemons/scripts
+mkdir -p /opt/deepseek-v41-1214/patches /opt/deepseek-v41-1214/scripts /opt/deepseek-v41-1214/csrc
+cp -f /src/patches/deepseek_v41_1214_encoding.py /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py
+rm -rf /opt/deepseek-v41-1214/patches/spark_ds41_trellismx \
+       /opt/deepseek-v41-1214/patches/v061_upstream \
+       /opt/deepseek-v41-1214/patches/v070_upstream \
+       /opt/deepseek-v41-1214/patches/v080_upstream \
+       /opt/deepseek-v41-1214/patches/__pycache__
+cp -a /src/patches/spark_ds41_trellismx /opt/deepseek-v41-1214/patches/spark_ds41_trellismx
+cp -a /src/patches/v061_upstream /opt/deepseek-v41-1214/patches/v061_upstream
+cp -a /src/patches/v070_upstream /opt/deepseek-v41-1214/patches/v070_upstream
+cp -a /src/patches/v080_upstream /opt/deepseek-v41-1214/patches/v080_upstream
+find /opt/deepseek-v41-1214/patches -name '__pycache__' -type d -exec rm -rf {} +
+for scr_path in /src/scripts/*.py; do
+  if [ -f "${scr_path}" ]; then
+    scr="$(basename "${scr_path}")"
+    cp -f "${scr_path}" "/opt/deepseek-v41-1214/scripts/${scr}"
+    chmod +x "/opt/deepseek-v41-1214/scripts/${scr}"
+  fi
+done
+
+# 3. Rebuild C++/io_uring/CRC32C shared libraries (NVMe KV store + QoS + exact SLRU cache)
+for cf in kv_nvme_store.h kv_nvme_store.cpp kv_nvme_store.py engram_lru_cache.h engram_lru_cache.cpp engram_lru_cache.py Makefile; do
+  if [ -f "/src/csrc/${cf}" ]; then
+    cp -f "/src/csrc/${cf}" "/opt/deepseek-v41-1214/csrc/${cf}"
+  fi
+done
+make -C /opt/deepseek-v41-1214/csrc -B -j4 libkv_nvme_store.so libengram_lru_cache.so
+ldd /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "liburing.so"
+nm -D /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "ds41_kv_ro_index_open"
+nm -D /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "ds41_kv_ro_index_stream_skvb_to_fd"
+nm -D /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "ds41_kv_ro_index_stream_skvb_v2_to_fd"
+nm -D /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "ds41_kv_recv_skvb_from_fd"
+nm -D /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so | grep -q "ds41_nvme_qos_open"
+nm -D /opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so | grep -q "ds41_engram_cache_create_v2"
+cp -f /opt/deepseek-v41-1214/csrc/build/libkv_nvme_store.so /opt/deepseek-v41-1214/csrc/build/libengram_lru_cache.so /usr/local/lib/
+ldconfig
+
+# 4. Unconditional verified pristine restore + #528 packed-scale Engram SLRU build & C99 proof (P0-8)
+test -f /opt/spark-ds41f/candidate/spark_ds41/spark_ds41/engram_rows/_row_plan.h
+test -f /opt/spark-ds41f/candidate/spark_ds41/spark_ds41/engram_rows/_reader.c
+cp -f /opt/spark-ds41f/candidate/spark_ds41/spark_ds41/engram_rows/_row_plan.h \
+  /usr/local/lib/python3.12/dist-packages/spark_ds41/engram_rows/_row_plan.h
+cp -f /opt/spark-ds41f/candidate/spark_ds41/spark_ds41/engram_rows/_reader.c \
+  /usr/local/lib/python3.12/dist-packages/spark_ds41/engram_rows/_reader.c
+python3 /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/engram_slru_patch.py
+grep -q "PLE_SLRU_PACKED_SCALES_V080" /usr/local/lib/python3.12/dist-packages/spark_ds41/engram_rows/_row_plan.h
+grep -q "ple_slru_is_packed" /usr/local/lib/python3.12/dist-packages/spark_ds41/engram_rows/_row_plan.h
+grep -q "slru_has_scales" /usr/local/lib/python3.12/dist-packages/spark_ds41/engram_rows/_row_plan.h
+grep -q "SPARK_KV_NVME_RING_PATH" /usr/local/lib/python3.12/dist-packages/spark_ds41/engram_rows/_row_plan.h
+rm -rf /opt/spark-ds41f/native/engram_rows /opt/spark-ds41f/native/*engram*.so
+LIBRARY_PATH=/usr/local/cuda/lib64/stubs python3 - <<'PY'
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from spark_ds41.engram_rows import _native as engram_native
+from spark_ds41_trellismx.engram_slru_patch import is_v080_packed_scales_patched
+
+rp_txt = Path("/usr/local/lib/python3.12/dist-packages/spark_ds41/engram_rows/_row_plan.h").read_text(encoding="utf-8")
+assert "PLE_SLRU_PACKED_SCALES_V080" in rp_txt, "Missing versioned #528 marker PLE_SLRU_PACKED_SCALES_V080"
+assert is_v080_packed_scales_patched(rp_txt), "is_v080_packed_scales_patched(_row_plan.h) returned False"
+assert "ple_slru_ensure_packed_compat" in rp_txt, "Missing packed SLRU scale-slab compatibility guard"
+
+builder = getattr(engram_native, "prebuild", engram_native._build)
+native_path = Path(builder())
+linked = subprocess.check_output(["ldd", str(native_path)], text=True)
+assert "liburing.so" in linked, f"engram_rows rebuilt without io_uring: {linked}"
+native_bytes = native_path.read_bytes()
+assert b"ds41_engram_cache_lookup_batch" in native_bytes, (
+    f"engram_rows missing SLRU batch lookup symbol in {native_path}"
+)
+assert b"PLE_SLRU_PACKED_SCALES_V080" in native_bytes, (
+    f"engram_rows binary missing .rodata marker PLE_SLRU_PACKED_SCALES_V080 in {native_path}"
+)
+
+# Functional build-time C99 packed 264-v1 scale-restoration proof against live libengram_lru_cache.so
+c_probe = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "/opt/deepseek-v41-1214/csrc/engram_lru_cache.h"
+
+int main(void) {
+    Ds41EngramCacheConfig cfg = {64u, 1u, 0.25f, 0u};
+    Ds41EngramLruCache* c = ds41_engram_cache_create(&cfg);
+    assert(c != NULL);
+    int64_t ids[2] = {101, 202};
+    uint8_t w_in[512], s_in[16];
+    for (int i = 0; i < 512; ++i) w_in[i] = (uint8_t)(i & 0xFF);
+    for (int i = 0; i < 16; ++i) s_in[i] = (uint8_t)(118 + i);
+    int64_t inserted = ds41_engram_cache_insert_batch(c, 0u, 2u, ids, w_in, s_in, 0);
+    assert(inserted == 2);
+
+    uint8_t w_out_a[512], s_out_a[16];
+    uint8_t w_out_b[512], s_out_b[16];
+    uint32_t miss_idx_a[2], misses_a = 99u;
+    uint32_t miss_idx_b[2], misses_b = 99u;
+    int64_t miss_ids_a[2], miss_ids_b[2];
+    memset(w_out_a, 0x00, sizeof(w_out_a));
+    memset(s_out_a, 0x00, sizeof(s_out_a));
+    memset(w_out_b, 0x3D, sizeof(w_out_b));
+    memset(s_out_b, 0x3D, sizeof(s_out_b));
+    int rc_a = ds41_engram_cache_lookup_batch(
+        c, 0u, 2u, ids, w_out_a, s_out_a, miss_idx_a, miss_ids_a, &misses_a);
+    int rc_b = ds41_engram_cache_lookup_batch(
+        c, 0u, 2u, ids, w_out_b, s_out_b, miss_idx_b, miss_ids_b, &misses_b);
+    assert(rc_a == 0 && misses_a == 0u);
+    assert(rc_b == 0 && misses_b == 0u);
+    assert(memcmp(w_out_a, w_in, 512) == 0);
+    assert(memcmp(w_out_b, w_in, 512) == 0);
+    assert(memcmp(s_out_a, s_in, 16) == 0);
+    assert(memcmp(s_out_b, s_in, 16) == 0);
+    ds41_engram_cache_destroy(c);
+    return 0;
+}
+"""
+with tempfile.TemporaryDirectory() as td:
+    c_file = Path(td) / "packed_scale_probe.c"
+    bin_file = Path(td) / "packed_scale_probe"
+    c_file.write_text(c_probe, encoding="utf-8")
+    subprocess.run(
+        [
+            "gcc",
+            "-O2",
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            str(c_file),
+            "-L/usr/local/lib",
+            "-Wl,-rpath,/usr/local/lib",
+            "-lengram_lru_cache",
+            "-o",
+            str(bin_file),
+        ],
+        check=True,
+    )
+    subprocess.run([str(bin_file)], check=True)
+
+print("Prebuilt & verified v0.8.0 #528 packed-scale batched-SLRU Engram reader:", native_path)
+sys.stdout.flush()
+os._exit(0)
+PY
+
+# 5. Bump Python package dist-info metadata to 0.8.0
+python3 - <<'PY'
+import shutil
+import sysconfig
+from pathlib import Path
+
+pure = Path(sysconfig.get_paths()["purelib"])
+for old_di in pure.glob("deepseek_v41_1214_spark-*.dist-info"):
+    shutil.rmtree(old_di, ignore_errors=True)
+dist_info = pure / "deepseek_v41_1214_spark-0.8.0.dist-info"
+dist_info.mkdir(parents=True, exist_ok=True)
+(dist_info / "METADATA").write_text(
+    "Metadata-Version: 2.1\n"
+    "Name: deepseek-v41-1214-spark\n"
+    "Version: 0.8.0\n"
+    "Summary: DeepSeek-V4.1-Flash-1214 v0.8.0 lossless GB10 kernel, memory, speculation, and multi-pair KV plugin\n",
+    encoding="utf-8",
+)
+(dist_info / "entry_points.txt").write_text(
+    "[vllm.general_plugins]\n"
+    "deepseek_v41_1214 = spark_ds41_trellismx.plugin_hook:register_1214_stack\n",
+    encoding="utf-8",
+)
+(dist_info / "INSTALLER").write_text("docker\n", encoding="utf-8")
+PY
+
+# 6. Build-time symtable undefined-symbol gate, standalone daemon self-tests, nvcc sm_121a & hook verification
+python3 -m py_compile \
+  /opt/deepseek-v41-1214/patches/deepseek_v41_1214_encoding.py \
+  /opt/deepseek-v41-1214/patches/spark_ds41_trellismx/*.py \
+  /opt/deepseek-v41-1214/scripts/*.py
+
+python3 - <<'PY'
+import builtins
+import symtable
+from pathlib import Path
+
+BUILTIN_NAMES = set(dir(builtins)) | {
+    "__annotations__",
+    "__annotate__",
+    "__conditional_annotations__",
+    "__class__",
+    "__classcell__",
+    "__classdict__",
+    "__doc__",
+    "__file__",
+    "__firstlineno__",
+    "__name__",
+    "__package__",
+    "__spec__",
+    "__static_attributes__",
+}
+
+
+def find_undefined_globals(py_path: Path) -> list[str]:
+    src = py_path.read_text(encoding="utf-8")
+    if "import *" in src:
+        return []
+    top = symtable.symtable(src, str(py_path), "exec")
+    top_defined = {
+        sym.get_name()
+        for sym in top.get_symbols()
+        if sym.is_assigned() or sym.is_imported() or sym.is_namespace()
+    }
+    missing: set[str] = set()
+
+    def walk(tbl: symtable.SymbolTable, enclosing_defs: set[str]) -> None:
+        local_defs = set(enclosing_defs)
+        for sym in tbl.get_symbols():
+            if sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace():
+                local_defs.add(sym.get_name())
+        for sym in tbl.get_symbols():
+            name = sym.get_name()
+            if sym.is_global() and sym.is_referenced() and not (sym.is_assigned() or sym.is_imported()):
+                if name not in top_defined and name not in local_defs and name not in BUILTIN_NAMES:
+                    missing.add(f"{tbl.get_name()}:{name}")
+        for child in tbl.get_children():
+            next_defs = enclosing_defs if tbl.get_type() == "class" else local_defs
+            walk(child, next_defs)
+
+    walk(top, top_defined)
+    return sorted(missing)
+
+
+root = Path("/opt/deepseek-v41-1214")
+scan_files = sorted(root.glob("patches/**/*.py")) + sorted(root.glob("scripts/*.py"))
+failures: dict[str, list[str]] = {}
+for f in scan_files:
+    bad = find_undefined_globals(f)
+    if bad:
+        failures[str(f)] = bad
+assert not failures, f"Undefined global symbol references detected: {failures}"
+print(f"symtable zero-undefined-symbol gate PASSED across {len(scan_files)} Python files!")
+PY
+
+for self_test_scr in kvpeer_v062.py kvpeer_v070.py kvpeer_v080.py api_gateway_v062.py api_gateway_v071.py; do
+  if [ -f "/opt/deepseek-v41-1214/scripts/${self_test_scr}" ]; then
+    python3 "/opt/deepseek-v41-1214/scripts/${self_test_scr}" --offline-self-test
+  fi
+done
+python3 -m spark_ds41_trellismx.uma_tier_guard --tier 1.50 --head-idle-mib 4800 --worker-idle-mib 4800 >/dev/null
+
+python3 - <<'PY'
+import sys
+
+assert "torch" not in sys.modules, "autoload .pth must not eagerly import torch"
+assert "numpy" not in sys.modules, "autoload .pth must not eagerly import numpy"
+
+import spark_ds41_trellismx
+
+assert "torch" not in sys.modules, "import spark_ds41_trellismx must not eagerly import torch"
+assert "numpy" not in sys.modules, "import spark_ds41_trellismx must not eagerly import numpy"
+assert spark_ds41_trellismx.attach_ledger.STACK_VERSION == "v0.8.0", (
+    spark_ds41_trellismx.attach_ledger.STACK_VERSION
+)
+
+import hashlib
+import importlib
+import importlib.metadata as metadata
+import importlib.util
+import inspect
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+assert metadata.version("deepseek-v41-1214-spark") == "0.8.0"
+eps = {ep.name: ep.value for ep in metadata.entry_points(group="vllm.general_plugins")}
+assert "spark_ds41" in eps and "deepseek_v41_1214" in eps, eps
+
+from spark_ds41_trellismx import p8_direct_roce, p8_prepack_input
+
+src_roce = p8_direct_roce.render_p8_roce_cuda_source(
+    topk=6, hidden=5120, experts=192, intermediate=1536
+)
+prep_sig = inspect.signature(p8_prepack_input.render_p8_prepack_cuda_source)
+prep_kw = {
+    k: v
+    for k, v in {"hidden": 5120, "experts": 192, "topk": 6}.items()
+    if k in prep_sig.parameters
+}
+src_prep = p8_prepack_input.render_p8_prepack_cuda_source(**prep_kw)
+with tempfile.TemporaryDirectory() as td:
+    for name, src in (("p8_roce.cu", src_roce), ("p8_prepack.cu", src_prep)):
+        cu = Path(td) / name
+        cu.write_text(src, encoding="utf-8")
+        subprocess.run(
+            [
+                "/usr/local/cuda/bin/nvcc",
+                "-O3",
+                "-std=c++17",
+                "-arch=sm_121a",
+                "--cubin",
+                str(cu),
+                "-o",
+                f"{cu}.cubin",
+            ],
+            check=True,
+        )
+
+# Verify ALL imported module origins (INCLUDING b12x & flashinfer.experimental.b12x aliases, P1-19)
+opt_root = Path("/opt/deepseek-v41-1214")
+dist_prefix = "/usr/local/lib/python3.12/dist-packages/"
+
+
+def _verify_module_origin_sha(mod_name: str, expected_sha: str, rel_src: str) -> None:
+    spec = None
+    try:
+        spec = importlib.util.find_spec(mod_name)
+    except (ModuleNotFoundError, ValueError):
+        spec = None
+    if spec is not None and getattr(spec, "origin", None):
+        loaded_file = Path(spec.origin).resolve()
+    else:
+        mod_obj = importlib.import_module(mod_name)
+        loaded_file = Path(getattr(mod_obj, "__file__", "")).resolve()
+    origin_sha = hashlib.sha256(loaded_file.read_bytes()).hexdigest()
+    assert origin_sha == expected_sha, (
+        f"Module {mod_name} resolved to {loaded_file} with SHA {origin_sha} != {expected_sha} ({rel_src})"
+    )
+
+
+for rel_m in (
+    "patches/v061_upstream/MANIFEST.json",
+    "patches/v070_upstream/MANIFEST.json",
+    "patches/v080_upstream/MANIFEST.json",
+):
+    mp = opt_root / rel_m
+    mdata = json.loads(mp.read_text(encoding="utf-8"))
+    for entry in mdata.get("files") or []:
+        rel_src = entry["source"]
+        cdest = entry["container_dest"]
+        expected_sha = hashlib.sha256((opt_root / rel_src).read_bytes()).hexdigest()
+        actual_dest_sha = hashlib.sha256(Path(cdest).read_bytes()).hexdigest()
+        assert actual_dest_sha == expected_sha, (
+            f"{cdest} SHA mismatch ({actual_dest_sha} != {expected_sha})"
+        )
+        if cdest.startswith(dist_prefix) and cdest.endswith(".py"):
+            rel_py = cdest[len(dist_prefix):-3]
+            if rel_py.endswith("/__init__"):
+                rel_py = rel_py[:-9]
+            mod_name = rel_py.replace("/", ".")
+            _verify_module_origin_sha(mod_name, expected_sha, rel_src)
+            if mod_name.startswith("flashinfer.experimental.b12x."):
+                alias_mod = "b12x." + mod_name[len("flashinfer.experimental.b12x."):]
+                _verify_module_origin_sha(alias_mod, expected_sha, rel_src)
+
+import vllm.platforms as _vp
+if not getattr(_vp.current_platform, "device_type", ""):
+    _vp.current_platform.device_type = "cuda"
+
+# Eagerly import all TileLang JIT kernel modules at image build time so any
+# `@tilelang.jit` / `make_closure` AST compilation error fails fast in Step 6 (#572)
+for _tl_mod_name in (
+    "spark_ds41.tilelang.collectives",
+    "spark_ds41.tilelang.indexer",
+    "spark_ds41.tilelang.mhc",
+    "spark_ds41.tilelang.moe",
+    "spark_ds41.tilelang.sparse_mla",
+):
+    importlib.import_module(_tl_mod_name)
+
+import spark_ds41.plugin as _s41_plugin
+from spark_ds41.tilelang.sparse_mla import verify_v080_tilelang_cuda_header_patches
+
+assert verify_v080_tilelang_cuda_header_patches() == {
+    "cuda_fp4.h": "verified",
+    "cuda_fp8.h": "verified",
+}
+
+_s41_plugin.register()
+res = spark_ds41_trellismx.register_1214_stack()
+print("v0.8.0 plugin registration:", res)
+assert len(res) == 30, f"expected 30 registered hooks, got {len(res)}: {sorted(res)}"
+
+status_payload = spark_ds41_trellismx.build_spark_status_payload()
+assert status_payload["version"] == "v0.8.0", status_payload["version"]
+assert status_payload["summary"]["total_fallbacks"] == 0, status_payload["summary"]
+hooks_ledger = status_payload["hooks"]
+gpu_only_buildkit_off_allowed = {
+    "copy_first_hook",
+    "cross_session_copy_hook",
+    "post_load_trim_hook",
+    "short_indexer_skip_hook",
+    "sink_merge_slice_hook",
+}
+unexpected_off = {
+    h: info
+    for h, info in hooks_ledger.items()
+    if info.get("status") == "off" and h not in gpu_only_buildkit_off_allowed
+}
+assert not unexpected_off, f"Unexpected 'off' hooks during BuildKit check: {unexpected_off}"
+for idle_v080_hook in ("v080_copy_v3_hook", "v080_spec_ewma_hook", "vision_mxfp8_hook"):
+    assert hooks_ledger.get(idle_v080_hook, {}).get("status") == "idle", (
+        f"{idle_v080_hook}: {hooks_ledger.get(idle_v080_hook)}"
+    )
+
+shutil.rmtree("/tmp/spark-ds41-attach", ignore_errors=True)
+print("ALL v0.8.0 overlay build checks PASSED!")
+sys.stdout.flush()
+os._exit(0)
+PY
+BUILD_EOF

@@ -164,6 +164,140 @@ int ds41_kv_store_wait_job(
 // Snapshot live store statistics.
 void ds41_kv_store_get_stats(DS41KvStore* store, DS41KvStats* out_stats);
 
+// ---------------------------------------------------------------------------
+// Read-Only Zero-Dict mmap Index + v0.7.0 / v0.8.0 SKVB Streamers
+// ---------------------------------------------------------------------------
+
+typedef struct DS41KvRoIndex DS41KvRoIndex;
+
+DS41KvRoIndex* ds41_kv_ro_index_open(const char* ring_path);
+void           ds41_kv_ro_index_close(DS41KvRoIndex* ro);
+int            ds41_kv_ro_index_refresh(DS41KvRoIndex* ro);
+uint64_t       ds41_kv_ro_index_count(DS41KvRoIndex* ro);
+uint32_t       ds41_kv_ro_index_has_batch(
+    DS41KvRoIndex* ro,
+    const uint8_t* keys_flat,
+    uint32_t count,
+    uint8_t* out_present);
+int64_t        ds41_kv_ro_index_read_block(
+    DS41KvRoIndex* ro,
+    const uint8_t* key32,
+    uint8_t* dst_buf,
+    size_t dst_cap);
+
+// v0.8.0 SKVB v2 stream flags (`ds41_kv_ro_index_stream_skvb_v2_to_fd`)
+#define DS41_SKVB_V2_FLAG_HTTP_CHUNKED (1u << 0)
+#define DS41_SKVB_V2_FLAG_CRC32C       (1u << 1)
+#define DS41_SKVB_V2_FLAG_ZEROCOPY     (1u << 2)
+#define DS41_SKVB_V2_FLAG_NVME_QOS     (1u << 3)
+
+typedef struct DS41KvStreamV2Stats {
+    uint32_t requested_keys;
+    uint32_t emitted_keys;
+    uint32_t found_blocks;
+    uint32_t missing_blocks;
+    uint32_t crc_failures;
+    uint32_t truncated_by_budget;
+    uint64_t payload_bytes_sent;
+    uint64_t wire_bytes_sent;
+    uint32_t uring_waves;
+    uint32_t sync_pread_fallbacks;
+    uint32_t zc_sends;
+    uint32_t zc_completions;
+    uint32_t zc_copy_fallbacks;
+    uint32_t zc_detached_slots;
+    uint32_t crc32c_wire_active;
+    uint32_t _pad;
+} DS41KvStreamV2Stats;
+
+int ds41_kv_ro_index_stream_skvb_v2_to_fd(
+    DS41KvRoIndex* ro,
+    int out_fd,
+    const uint8_t* keys_flat,
+    uint32_t count,
+    uint32_t max_response_bytes,
+    uint32_t timeout_ms,
+    uint32_t flags,
+    DS41KvStreamV2Stats* out_stats);
+
+uint32_t ds41_kv_stream_v2_busy_mask(void);
+uint32_t ds41_kv_stream_v2_quarantined_mask(void);
+void     ds41_kv_stream_v2_set_zerocopy_sim_for_test(int mode);
+void     ds41_kv_stream_v2_set_fail_remap_mask_for_test(uint32_t mask);
+void     ds41_kv_stream_v2_reset_quarantine_for_test(void);
+
+// Fast C socket-to-buffer SKVB receiver (releases Python GIL across recv + __crc32cd).
+// `dst_ptrs[i]` / `dst_caps[i]` map expected blocks by order or key table; borrows `sock_fd`
+// and NEVER closes `sock_fd`.
+typedef struct DS41KvRecvItem {
+    uint8_t  key[DS41_KV_KEY_BYTES];
+    uint64_t dst_ptr;
+    uint32_t dst_cap;
+    uint32_t actual_len;
+    uint8_t  found;
+    uint8_t  verified;
+    uint8_t  crc_error;
+    uint8_t  _pad;
+} DS41KvRecvItem;
+
+int ds41_kv_recv_skvb_from_fd(
+    int sock_fd,
+    DS41KvRecvItem* items,
+    uint32_t max_items,
+    uint32_t use_crc32c,
+    uint32_t http_chunked,
+    uint32_t max_response_bytes,
+    uint32_t timeout_ms,
+    uint32_t* out_emitted_items,
+    uint32_t* out_crc_errors);
+
+// ---------------------------------------------------------------------------
+// v0.8.0 `<ring_path>.qos`: 3-Tier Shared-Mount Lock-Free NVMe I/O QoS
+// ---------------------------------------------------------------------------
+
+#define DS41_NVME_QOS_TIER0_CRITICAL_READ 0u
+#define DS41_NVME_QOS_TIER1_PEER_STREAM   1u
+#define DS41_NVME_QOS_TIER2_BG_WRITE      2u
+
+typedef struct DS41NvmeQosHandle DS41NvmeQosHandle;
+
+typedef struct DS41NvmeQosStats {
+    uint32_t active_slots;
+    uint32_t tier0_inflight_ops;
+    uint32_t tier1_inflight_ops;
+    uint32_t tier2_inflight_ops;
+    uint32_t recommended_write_qd;
+    uint32_t last_tier2_write_qd;
+    uint64_t stale_reclaims_total;
+    uint64_t tier2_throttled_waves;
+} DS41NvmeQosStats;
+
+DS41NvmeQosHandle* ds41_nvme_qos_open(
+    const char* qos_path,
+    uint32_t tier,
+    uint32_t lease_timeout_ms);
+void     ds41_nvme_qos_close(DS41NvmeQosHandle* h);
+int      ds41_nvme_qos_enter(DS41NvmeQosHandle* h, uint32_t ops_count);
+void     ds41_nvme_qos_heartbeat(DS41NvmeQosHandle* h);
+void     ds41_nvme_qos_exit(DS41NvmeQosHandle* h, uint32_t ops_count);
+uint32_t ds41_nvme_qos_recommend_write_qd(
+    DS41NvmeQosHandle* h,
+    uint32_t default_qd,
+    uint32_t* out_reclaimed);
+int      ds41_nvme_qos_snapshot(
+    const char* qos_path,
+    uint32_t lease_timeout_ms,
+    DS41NvmeQosStats* out_stats);
+int      ds41_nvme_qos_inject_slot_for_test(
+    const char* qos_path,
+    uint32_t slot_idx,
+    uint32_t tier,
+    int32_t fake_pid,
+    uint64_t fake_start_ticks,
+    uint64_t fake_pid_ns,
+    uint32_t inflight_ops,
+    int64_t heartbeat_age_ms);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

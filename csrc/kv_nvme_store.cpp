@@ -41,13 +41,18 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <linux/errqueue.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #if defined(DS41_HAVE_LIBURING) && DS41_HAVE_LIBURING
@@ -831,6 +836,771 @@ inline bool read_all_fd(int fd, void* buf, size_t len) {
 // Store Implementation
 // ---------------------------------------------------------------------------
 
+namespace {
+
+inline bool env_flag_enabled(const char* name, bool default_val = false) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return default_val;
+    if (std::strcmp(v, "0") == 0 ||
+        strcasecmp(v, "false") == 0 ||
+        strcasecmp(v, "no") == 0 ||
+        strcasecmp(v, "off") == 0) {
+        return false;
+    }
+    return true;
+}
+
+inline uint64_t monotonic_now_ns() noexcept {
+    struct timespec ts{};
+#if defined(CLOCK_MONOTONIC)
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+               static_cast<uint64_t>(ts.tv_nsec);
+    }
+#endif
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+inline uint64_t read_self_pid_ns_inum() noexcept {
+#if defined(__linux__)
+    struct stat st{};
+    if (::stat("/proc/self/ns/pid", &st) == 0) {
+        return static_cast<uint64_t>(st.st_ino);
+    }
+#endif
+    return 0ULL;
+}
+
+inline uint64_t read_proc_starttime_ticks(int32_t pid) noexcept {
+    if (pid <= 0) return 0ULL;
+#if defined(__linux__)
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%d/stat", static_cast<int>(pid));
+    int fd = ::open(path, O_RDONLY);
+    if (fd < 0) return 0ULL;
+    char buf[1024];
+    ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) return 0ULL;
+    buf[n] = '\0';
+    // comm field is enclosed in parentheses and may contain spaces/parens; find last ')'
+    const char* rp = std::strrchr(buf, ')');
+    if (!rp || !rp[1]) return 0ULL;
+    const char* p = rp + 1;
+    // Field 3 starts after ')'; starttime is field 22 (20th token after ')')
+    for (int field = 3; field <= 22; ++field) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) return 0ULL;
+        if (field == 22) {
+            char* endp = nullptr;
+            unsigned long long ticks = std::strtoull(p, &endp, 10);
+            return (endp != p) ? static_cast<uint64_t>(ticks) : 0ULL;
+        }
+        while (*p && *p != ' ' && *p != '\t') ++p;
+    }
+    return 0ULL;
+#else
+    return static_cast<uint64_t>(pid) * 0x9E3779B97F4A7C15ULL;
+#endif
+}
+
+constexpr size_t   kQosPageBytes          = 4096u;
+constexpr uint32_t kQosMagicVer           = 5u;
+constexpr uint32_t kQosMaxSlots           = 16u;
+constexpr uint32_t kQosReservedTier0Slots = 4u;   // Slots [12..15] reserved strictly for Tier-0 Critical Readers (#546 P1-15)
+constexpr int      kQosOverflowLeaseToken = 0x40000000;
+constexpr uint32_t kQosSlotFree           = 0u;
+constexpr uint32_t kQosSlotClaiming       = 1u;
+constexpr uint32_t kQosSlotActive         = 2u;
+constexpr uint64_t kQosDefaultLeaseNs     = 2000000000ULL;  // 2.0 s
+constexpr uint64_t kQosHoldoverNs         = 1000000ULL;     // 1.0 ms post-drain holdover
+constexpr uint32_t kQosGenMask            = 0x00FFFFFFu;    // 24-bit generation paired across ctrl & hb_gen (#546 P1-14)
+constexpr uint64_t kQosHbMsMask           = 0x000000FFFFFFFFFFULL;  // 40-bit monotonic ms (~34.8 years)
+constexpr uint32_t kQosOvEpochMask        = 0xFFFFu;                // 16-bit nonzero overflow epoch (#558 #9)
+constexpr uint32_t kQosOvCountMax         = 0x0FFFu;                // 12-bit saturating overflow count (4095)
+constexpr uint64_t kQosOvMsMask           = 0x0000000FFFFFFFFFULL;  // 36-bit monotonic overflow ms (~795 days)
+
+std::mutex g_qos_slowpath_mu;
+
+class QosScopedSlowpathLock {
+public:
+    explicit QosScopedSlowpathLock(int fd) noexcept
+        : proc_lk_(g_qos_slowpath_mu), fd_(fd), locked_(false) {
+        if (fd_ >= 0) {
+            for (;;) {
+                if (::flock(fd_, LOCK_EX) == 0) {
+                    locked_ = true;
+                    break;
+                }
+                if (errno == EINTR) continue;
+                break;
+            }
+        }
+    }
+    ~QosScopedSlowpathLock() {
+        if (locked_ && fd_ >= 0) {
+            (void)::flock(fd_, LOCK_UN);
+        }
+    }
+    bool locked() const noexcept { return locked_; }
+    QosScopedSlowpathLock(const QosScopedSlowpathLock&) = delete;
+    QosScopedSlowpathLock& operator=(const QosScopedSlowpathLock&) = delete;
+
+private:
+    std::unique_lock<std::mutex> proc_lk_;
+    int  fd_ = -1;
+    bool locked_ = false;
+};
+
+inline uint64_t monotonic_now_ms_from_ns(uint64_t now_ns) noexcept {
+    uint64_t ms = now_ns / 1000000ULL;
+    return (ms == 0ULL) ? 1ULL : (ms & kQosHbMsMask);
+}
+
+inline uint64_t qos_ov_now_ms_from_ns(uint64_t now_ns) noexcept {
+    uint64_t ms = (now_ns / 1000000ULL) & kQosOvMsMask;
+    return (ms == 0ULL) ? 1ULL : ms;
+}
+
+// Coupled 64-bit slot control word (#546 P1-14 + #558 #8):
+//   [59:58] = 2-bit QoS tier (0=CriticalRead, 1=PeerStream, 2=BgWrite)
+//   [57:34] = 24-bit nonzero slot generation
+//   [33:32] = 2-bit slot state (Free=0, Claiming=1, Active=2)
+//   [31:0]  = 32-bit inflight_ops
+inline constexpr uint64_t qos_make_ctrl(
+    uint32_t state,
+    uint32_t gen,
+    uint32_t inflight,
+    uint32_t tier = 0u) noexcept {
+    return (static_cast<uint64_t>(tier & 0x3u) << 58u) |
+           (static_cast<uint64_t>(gen & kQosGenMask) << 34u) |
+           (static_cast<uint64_t>(state & 0x3u) << 32u) |
+           static_cast<uint64_t>(inflight);
+}
+
+inline constexpr uint32_t qos_ctrl_tier(uint64_t ctrl) noexcept {
+    return static_cast<uint32_t>((ctrl >> 58u) & 0x3u);
+}
+
+inline constexpr uint32_t qos_ctrl_state(uint64_t ctrl) noexcept {
+    return static_cast<uint32_t>((ctrl >> 32u) & 0x3u);
+}
+
+inline constexpr uint32_t qos_ctrl_gen(uint64_t ctrl) noexcept {
+    return static_cast<uint32_t>((ctrl >> 34u) & kQosGenMask);
+}
+
+inline constexpr uint32_t qos_ctrl_inflight(uint64_t ctrl) noexcept {
+    return static_cast<uint32_t>(ctrl & 0xFFFFFFFFULL);
+}
+
+inline constexpr uint64_t qos_make_hb(uint32_t gen, uint64_t hb_ms) noexcept {
+    return (static_cast<uint64_t>(gen & kQosGenMask) << 40u) |
+           ((hb_ms == 0ULL ? 1ULL : hb_ms) & kQosHbMsMask);
+}
+
+inline constexpr uint32_t qos_hb_gen(uint64_t hb_word) noexcept {
+    return static_cast<uint32_t>((hb_word >> 40u) & kQosGenMask);
+}
+
+inline constexpr uint64_t qos_hb_ms(uint64_t hb_word) noexcept {
+    return hb_word & kQosHbMsMask;
+}
+
+inline constexpr uint32_t qos_next_nonzero_gen(uint32_t prev_gen) noexcept {
+    uint32_t nxt = (prev_gen + 1u) & kQosGenMask;
+    return (nxt == 0u) ? 1u : nxt;
+}
+
+inline constexpr bool qos_is_expected_pred_gen(uint32_t hb_g, uint32_t target_gen) noexcept {
+    if (target_gen == 1u) {
+        return (hb_g == 0u || hb_g == kQosGenMask);
+    }
+    return hb_g == (target_gen - 1u);
+}
+
+inline bool qos_publish_gen_heartbeat(
+    const uint64_t* ctrl_word_ptr,
+    uint64_t expected_ctrl,
+    uint64_t* hb_word_ptr,
+    uint32_t expected_gen,
+    uint64_t now_ms) noexcept {
+    uint64_t cur = __atomic_load_n(hb_word_ptr, __ATOMIC_ACQUIRE);
+    while (qos_hb_gen(cur) == expected_gen) {
+        if (__atomic_load_n(ctrl_word_ptr, __ATOMIC_ACQUIRE) != expected_ctrl) {
+            return false;
+        }
+        const uint64_t eff_ms = std::max<uint64_t>(now_ms, qos_hb_ms(cur));
+        const uint64_t des = qos_make_hb(expected_gen, eff_ms);
+        if (cur == des ||
+            __atomic_compare_exchange_n(
+                hb_word_ptr, &cur, des, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return (__atomic_load_n(ctrl_word_ptr, __ATOMIC_ACQUIRE) == expected_ctrl);
+        }
+    }
+    return false;
+}
+
+// Single-word atomic 64-bit overflow word (#553 P1-15 + #558 #9):
+//   [63:48] = 16-bit nonzero epoch (bumped atomically on every lease-expiry reclaim)
+//   [47:36] = 12-bit active overflow count in current epoch (0..4095)
+//   [35:0]  = 36-bit monotonic last_active_ms (~795 days; published in the SAME CAS as count!)
+inline constexpr uint64_t qos_make_overflow(
+    uint32_t epoch,
+    uint32_t count,
+    uint64_t last_ms) noexcept {
+    const uint32_t eff_ep =
+        ((epoch & kQosOvEpochMask) == 0u) ? 1u : (epoch & kQosOvEpochMask);
+    const uint32_t eff_cnt = (count > kQosOvCountMax) ? kQosOvCountMax : count;
+    const uint64_t masked_ms = last_ms & kQosOvMsMask;
+    const uint64_t eff_ms = (eff_cnt > 0u && masked_ms == 0ULL) ? 1ULL : masked_ms;
+    return (static_cast<uint64_t>(eff_ep) << 48u) |
+           (static_cast<uint64_t>(eff_cnt) << 36u) |
+           eff_ms;
+}
+
+inline constexpr uint32_t qos_ov_epoch(uint64_t word) noexcept {
+    const uint32_t ep = static_cast<uint32_t>((word >> 48u) & kQosOvEpochMask);
+    return (ep == 0u) ? 1u : ep;
+}
+
+inline constexpr uint32_t qos_ov_count(uint64_t word) noexcept {
+    return static_cast<uint32_t>((word >> 36u) & kQosOvCountMax);
+}
+
+inline constexpr uint64_t qos_ov_ms(uint64_t word) noexcept {
+    return word & kQosOvMsMask;
+}
+
+inline constexpr uint32_t qos_next_nonzero_epoch16(uint32_t prev_ep) noexcept {
+    const uint32_t nxt = (prev_ep + 1u) & kQosOvEpochMask;
+    return (nxt == 0u) ? 1u : nxt;
+}
+
+// Rejects over-capacity admission (`cnt + delta > kQosOvCountMax`) with `false` instead of
+// saturating/clamping so active holds are NEVER lost on exit (#562 #9)!
+inline bool qos_overflow_enter_atomic(
+    uint64_t* ov_word,
+    uint32_t delta,
+    uint64_t now_ms,
+    uint32_t* out_epoch) noexcept {
+    if (delta == 0u || delta > kQosOvCountMax) {
+        return false;
+    }
+    const uint64_t cur_ms =
+        ((now_ms & kQosOvMsMask) == 0ULL) ? 1ULL : (now_ms & kQosOvMsMask);
+    uint64_t cur = __atomic_load_n(ov_word, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t ep = qos_ov_epoch(cur);
+        const uint32_t cnt = qos_ov_count(cur);
+        if (cnt >= kQosOvCountMax || delta > (kQosOvCountMax - cnt)) {
+            return false;
+        }
+        const uint32_t nxt_cnt = cnt + delta;
+        const uint64_t prev_ms = (cnt > 0u) ? qos_ov_ms(cur) : 0ULL;
+        const uint64_t eff_ms = std::max<uint64_t>(cur_ms, prev_ms);
+        const uint64_t des = qos_make_overflow(ep, nxt_cnt, eff_ms);
+        if (__atomic_compare_exchange_n(
+                ov_word, &cur, des, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (out_epoch) *out_epoch = ep;
+            return true;
+        }
+    }
+}
+
+inline void qos_overflow_heartbeat_atomic(
+    uint64_t* ov_word,
+    uint32_t expected_epoch,
+    uint64_t now_ms) noexcept {
+    if (expected_epoch == 0u) return;
+    const uint64_t cur_ms =
+        ((now_ms & kQosOvMsMask) == 0ULL) ? 1ULL : (now_ms & kQosOvMsMask);
+    uint64_t cur = __atomic_load_n(ov_word, __ATOMIC_ACQUIRE);
+    while (qos_ov_epoch(cur) == expected_epoch) {
+        const uint32_t cnt = qos_ov_count(cur);
+        if (cnt == 0u) return;
+        const uint64_t eff_ms = std::max<uint64_t>(cur_ms, qos_ov_ms(cur));
+        const uint64_t des = qos_make_overflow(expected_epoch, cnt, eff_ms);
+        if (cur == des ||
+            __atomic_compare_exchange_n(
+                ov_word, &cur, des, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+}
+
+// Decrements overflow count ONLY if `ov_word`'s epoch STILL equals `expected_epoch`,
+// updating `(count, last_active_ms)` together in one 64-bit CAS (#553 P1-15 + #558 #9).
+inline std::pair<bool, uint32_t> qos_overflow_exit_if_epoch(
+    uint64_t* ov_word,
+    uint32_t expected_epoch,
+    uint32_t delta,
+    uint64_t now_ms) noexcept {
+    if (expected_epoch == 0u || delta == 0u) {
+        return {false, qos_ov_count(__atomic_load_n(ov_word, __ATOMIC_ACQUIRE))};
+    }
+    const uint64_t cur_ms =
+        ((now_ms & kQosOvMsMask) == 0ULL) ? 1ULL : (now_ms & kQosOvMsMask);
+    uint64_t cur = __atomic_load_n(ov_word, __ATOMIC_ACQUIRE);
+    while (qos_ov_epoch(cur) == expected_epoch) {
+        const uint32_t cnt = qos_ov_count(cur);
+        if (cnt == 0u) {
+            return {false, 0u};
+        }
+        const uint32_t nxt_cnt = (cnt > delta) ? (cnt - delta) : 0u;
+        const uint64_t eff_ms =
+            (nxt_cnt == 0u) ? 0ULL : std::max<uint64_t>(cur_ms, qos_ov_ms(cur));
+        const uint64_t des = qos_make_overflow(expected_epoch, nxt_cnt, eff_ms);
+        if (__atomic_compare_exchange_n(
+                ov_word, &cur, des, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return {true, nxt_cnt};
+        }
+    }
+    return {false, qos_ov_count(cur)};
+}
+
+struct alignas(64) DS41NvmeQosHeaderRaw {
+    char     magic[8];  // "DS41QOS5"
+    uint32_t version;
+    uint32_t num_slots;
+    uint64_t stale_reclaims_total;
+    uint64_t tier0_last_drain_ns;
+    uint64_t tier1_last_drain_ns;
+    uint64_t tier2_throttled_waves;
+    uint32_t last_tier2_write_qd;
+    uint32_t _pad0;
+    uint64_t tier0_overflow_inflight;  // Shared atomic overflow hold for >=17th critical readers (#546 P1-15)
+    uint64_t tier0_overflow_last_ns;
+    uint64_t tier1_overflow_inflight;
+    uint64_t tier1_overflow_last_ns;
+    uint8_t  _pad[160];
+};
+
+struct alignas(64) DS41NvmeQosSlotRaw {
+    uint64_t ctrl;              // Atomic 64-bit [57:34]=gen(24b), [33:32]=state(2b), [31:0]=inflight_ops (#546 P1-14)
+    uint32_t tier;
+    uint32_t _reserved0;
+    int32_t  owner_pid;
+    uint32_t owner_tid_hash;
+    uint64_t pid_ns_inum;
+    uint64_t proc_start_ticks;
+    uint64_t hb_gen;            // Atomic 64-bit [63:40]=gen(24b), [39:0]=heartbeat_ms(40b) (#546 P1-14)
+    uint64_t last_active_ns;
+    uint64_t reclaim_count;
+    uint8_t  _pad[56];
+};
+
+static_assert(sizeof(DS41NvmeQosHeaderRaw) == 256, "QoS header must be 256 B");
+static_assert(sizeof(DS41NvmeQosSlotRaw) == 128, "QoS slot must be 128 B");
+static_assert(sizeof(DS41NvmeQosHeaderRaw) + kQosMaxSlots * sizeof(DS41NvmeQosSlotRaw) <= kQosPageBytes,
+              "QoS table must fit in single 4096 B page");
+
+struct DS41NvmeQosPage {
+    DS41NvmeQosHeaderRaw hdr;
+    DS41NvmeQosSlotRaw   slots[kQosMaxSlots];
+};
+
+inline bool qos_slot_owner_is_dead_or_stale(
+    const DS41NvmeQosSlotRaw& slot,
+    int32_t owner_pid,
+    uint64_t owner_ns,
+    uint64_t owner_ticks,
+    uint64_t hb_ms,
+    uint32_t inflight,
+    uint64_t my_pid_ns,
+    uint64_t now_ms,
+    uint64_t lease_timeout_ms) noexcept {
+    if (owner_pid <= 0) return true;
+    // Fast-path same-PID-namespace process death / PID-reuse check (0 ms lag on SIGKILL!)
+    const bool same_ns = (my_pid_ns == 0ULL && owner_ns == 0ULL) ||
+                         (my_pid_ns != 0ULL && owner_ns == my_pid_ns);
+    if (same_ns) {
+        if (::kill(static_cast<pid_t>(owner_pid), 0) != 0 && errno == ESRCH) {
+            return true;
+        }
+#if defined(__linux__)
+        if (owner_ticks != 0ULL) {
+            uint64_t live_ticks = read_proc_starttime_ticks(owner_pid);
+            if (live_ticks == 0ULL || live_ticks != owner_ticks) {
+                return true;
+            }
+        }
+#else
+        (void)owner_ticks;
+#endif
+    }
+    // Cross-PID-namespace (or hung/SIGSTOPped owner) monotonic heartbeat lease check:
+    // active inflight slots expire after `lease_timeout_ms`; idle slots expire after 15x lease.
+    const uint64_t eff_timeout_ms = (inflight > 0u) ? lease_timeout_ms : (lease_timeout_ms * 15ULL);
+    if (hb_ms > 0ULL && now_ms > hb_ms && (now_ms - hb_ms) > eff_timeout_ms) {
+        return true;
+    }
+    (void)slot;
+    return false;
+}
+
+inline uint32_t qos_scan_and_reclaim(
+    DS41NvmeQosPage* page,
+    uint64_t my_pid_ns,
+    uint64_t lease_timeout_ns,
+    uint32_t* out_active_slots,
+    uint32_t* out_t0,
+    uint32_t* out_t1,
+    uint32_t* out_t2) noexcept {
+    uint32_t reclaimed = 0u;
+    uint32_t active = 0u;
+    uint32_t t0 = 0u;
+    uint32_t t1 = 0u;
+    uint32_t t2 = 0u;
+    const uint64_t now_ns = monotonic_now_ns();
+    const uint64_t now_ms = monotonic_now_ms_from_ns(now_ns);
+    const uint64_t lease_ms = std::max<uint64_t>(1ULL, (lease_timeout_ns + 999999ULL) / 1000000ULL);
+
+    for (uint32_t i = 0; i < kQosMaxSlots; ++i) {
+        DS41NvmeQosSlotRaw& sl = page->slots[i];
+        uint64_t ctrl_snap = __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE);
+        const uint32_t st  = qos_ctrl_state(ctrl_snap);
+        const uint32_t gen = qos_ctrl_gen(ctrl_snap);
+        const uint32_t inf = qos_ctrl_inflight(ctrl_snap);
+        if (st == kQosSlotClaiming) {
+            uint64_t hb_c = __atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) != ctrl_snap) {
+                continue;
+            }
+            if (qos_hb_gen(hb_c) != gen) {
+                // P1-14 (#553): Permit ONLY the exact expected predecessor generation AND
+                // revalidate the exact `ctrl_snap` word before CASing `hb_gen`! Because no
+                // slot ever exits `Claiming(gen)` while `qos_hb_gen(hb_gen)` is still at
+                // `pred(gen)`, `hb_c` cannot match if the slot moved on to a newer owner.
+                if (!qos_is_expected_pred_gen(qos_hb_gen(hb_c), gen)) {
+                    continue;
+                }
+                if (__atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) != ctrl_snap) {
+                    continue;
+                }
+                const uint64_t init_hb = qos_make_hb(gen, now_ms);
+                (void)__atomic_compare_exchange_n(
+                    &sl.hb_gen, &hb_c, init_hb, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                continue;
+            }
+            const uint64_t claim_ms = qos_hb_ms(hb_c);
+            if (claim_ms > 0ULL && now_ms > claim_ms && (now_ms - claim_ms) > lease_ms) {
+                uint64_t expected_c = ctrl_snap;
+                const uint32_t next_gc = qos_next_nonzero_gen(gen);
+                const uint64_t reclaim_claiming = qos_make_ctrl(kQosSlotClaiming, next_gc, 0u);
+                if (__atomic_compare_exchange_n(
+                        &sl.ctrl, &expected_c, reclaim_claiming, false,
+                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    // Advance `hb_gen` from exact predecessor `gen` -> `next_gc` BEFORE publishing `Free(next_gc)`!
+                    uint64_t exp_hb_c = hb_c;
+                    while (qos_hb_gen(exp_hb_c) == gen &&
+                           __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) == reclaim_claiming) {
+                        if (__atomic_compare_exchange_n(
+                                &sl.hb_gen, &exp_hb_c, qos_make_hb(next_gc, now_ms), true,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                            break;
+                        }
+                    }
+                    if (qos_hb_gen(__atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE)) == next_gc) {
+                        uint64_t exp_rc = reclaim_claiming;
+                        if (__atomic_compare_exchange_n(
+                                &sl.ctrl, &exp_rc, qos_make_ctrl(kQosSlotFree, next_gc, 0u), false,
+                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                            __atomic_fetch_add(&page->hdr.stale_reclaims_total, 1ULL, __ATOMIC_RELAXED);
+                            reclaimed++;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if (st != kQosSlotActive) continue;
+
+        const int32_t  opid    = __atomic_load_n(&sl.owner_pid, __ATOMIC_RELAXED);
+        const uint64_t ons     = __atomic_load_n(&sl.pid_ns_inum, __ATOMIC_RELAXED);
+        const uint64_t oticks  = __atomic_load_n(&sl.proc_start_ticks, __ATOMIC_RELAXED);
+        const uint64_t hb_snap = __atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE);
+        const uint32_t tier    = qos_ctrl_tier(ctrl_snap);
+
+        // Generation-pair `ctrl` and `hb_gen` BEFORE evaluating staleness (#546/#553 P1-14):
+        if (__atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) != ctrl_snap ||
+            qos_hb_gen(hb_snap) != gen) {
+            continue;
+        }
+        const uint64_t hb_verified = __atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE);
+        if (qos_hb_gen(hb_verified) != gen ||
+            __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) != ctrl_snap) {
+            continue;
+        }
+
+        if (qos_slot_owner_is_dead_or_stale(
+                sl, opid, ons, oticks, qos_hb_ms(hb_verified), inf, my_pid_ns, now_ms, lease_ms)) {
+            uint64_t expected_a = ctrl_snap;
+            const uint32_t next_g = qos_next_nonzero_gen(gen);
+            const uint64_t claiming_ctrl = qos_make_ctrl(kQosSlotClaiming, next_g, 0u);
+            if (__atomic_compare_exchange_n(
+                    &sl.ctrl, &expected_a, claiming_ctrl, false,
+                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                uint64_t exp_hb = hb_verified;
+                while (qos_hb_gen(exp_hb) == gen &&
+                       __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) == claiming_ctrl) {
+                    if (__atomic_compare_exchange_n(
+                            &sl.hb_gen, &exp_hb, qos_make_hb(next_g, now_ms), true,
+                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        break;
+                    }
+                }
+                __atomic_store_n(&sl.owner_pid, 0, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&sl.reclaim_count, 1ULL, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&page->hdr.stale_reclaims_total, 1ULL, __ATOMIC_RELAXED);
+                if (qos_hb_gen(__atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE)) == next_g) {
+                    uint64_t exp_claim = claiming_ctrl;
+                    (void)__atomic_compare_exchange_n(
+                        &sl.ctrl, &exp_claim, qos_make_ctrl(kQosSlotFree, next_g, 0u), false,
+                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                }
+                reclaimed++;
+                continue;
+            }
+            continue;
+        }
+
+        active++;
+        if (tier == DS41_NVME_QOS_TIER0_CRITICAL_READ) {
+            t0 += inf;
+        } else if (tier == DS41_NVME_QOS_TIER1_PEER_STREAM) {
+            t1 += inf;
+        } else {
+            t2 += inf;
+        }
+    }
+
+    // Fold in single-word `[epoch:16 | count:12 | ms:36]` overflow-hold counters (#546/#553 P1-15 + #558 #9)
+    const uint64_t ov_now_ms = qos_ov_now_ms_from_ns(now_ns);
+    uint64_t ov0 = __atomic_load_n(&page->hdr.tier0_overflow_inflight, __ATOMIC_ACQUIRE);
+    uint32_t ov0_cnt = qos_ov_count(ov0);
+    if (ov0_cnt > 0u) {
+        const uint64_t ov0_ms = qos_ov_ms(ov0);
+        if (ov0_ms > 0ULL && ov_now_ms > ov0_ms && (ov_now_ms - ov0_ms) > lease_ms) {
+            uint64_t exp_ov0 = ov0;
+            const uint32_t next_ep0 = qos_next_nonzero_epoch16(qos_ov_epoch(ov0));
+            if (__atomic_compare_exchange_n(
+                    &page->hdr.tier0_overflow_inflight, &exp_ov0,
+                    qos_make_overflow(next_ep0, 0u, 0ULL), false,
+                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_fetch_add(&page->hdr.stale_reclaims_total, 1ULL, __ATOMIC_RELAXED);
+                reclaimed++;
+                ov0_cnt = 0u;
+            } else {
+                ov0_cnt = qos_ov_count(exp_ov0);
+            }
+        }
+        t0 += ov0_cnt;
+    }
+
+    uint64_t ov1 = __atomic_load_n(&page->hdr.tier1_overflow_inflight, __ATOMIC_ACQUIRE);
+    uint32_t ov1_cnt = qos_ov_count(ov1);
+    if (ov1_cnt > 0u) {
+        const uint64_t ov1_ms = qos_ov_ms(ov1);
+        if (ov1_ms > 0ULL && ov_now_ms > ov1_ms && (ov_now_ms - ov1_ms) > lease_ms) {
+            uint64_t exp_ov1 = ov1;
+            const uint32_t next_ep1 = qos_next_nonzero_epoch16(qos_ov_epoch(ov1));
+            if (__atomic_compare_exchange_n(
+                    &page->hdr.tier1_overflow_inflight, &exp_ov1,
+                    qos_make_overflow(next_ep1, 0u, 0ULL), false,
+                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_fetch_add(&page->hdr.stale_reclaims_total, 1ULL, __ATOMIC_RELAXED);
+                reclaimed++;
+                ov1_cnt = 0u;
+            } else {
+                ov1_cnt = qos_ov_count(exp_ov1);
+            }
+        }
+        t1 += ov1_cnt;
+    }
+
+    if (out_active_slots) *out_active_slots = active;
+    if (out_t0) *out_t0 = t0;
+    if (out_t1) *out_t1 = t1;
+    if (out_t2) *out_t2 = t2;
+    return reclaimed;
+}
+
+}  // namespace
+
+struct DS41NvmeQosHandle {
+    std::string      path;
+    int              qos_fd = -1;
+    DS41NvmeQosPage* page = nullptr;
+    uint32_t         tier = DS41_NVME_QOS_TIER2_BG_WRITE;
+    uint32_t         slot_idx = UINT32_MAX;
+    uint32_t         my_gen = 0u;
+    uint32_t         overflow_inflight = 0u;
+    uint32_t         overflow_epoch = 0u;
+    int32_t          my_pid = 0;
+    uint64_t         my_pid_ns = 0ULL;
+    uint64_t         my_start_ticks = 0ULL;
+    uint64_t         lease_timeout_ns = kQosDefaultLeaseNs;
+};
+
+namespace {
+
+DS41NvmeQosPage* map_or_init_qos_page(const char* qos_path, int* out_fd = nullptr) noexcept {
+    if (out_fd) *out_fd = -1;
+    if (!qos_path || !qos_path[0]) return nullptr;
+    int fd = ::open(qos_path, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return nullptr;
+
+    // Cross-process / cross-container serialized page initialization via flock (#538 P1-14):
+    // guarantees ftruncate + header/slot initialization completes atomically before any peer
+    // observes the page, and NEVER overwrites a claimed version word back to zero!
+    while (::flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        int saved = errno;
+        ::close(fd);
+        errno = saved;
+        return nullptr;
+    }
+
+    struct stat sb{};
+    if (::fstat(fd, &sb) != 0) {
+        int saved = errno;
+        (void)::flock(fd, LOCK_UN);
+        ::close(fd);
+        errno = saved;
+        return nullptr;
+    }
+    if (static_cast<size_t>(sb.st_size) < kQosPageBytes) {
+        if (::ftruncate(fd, static_cast<off_t>(kQosPageBytes)) != 0) {
+            int saved = errno;
+            (void)::flock(fd, LOCK_UN);
+            ::close(fd);
+            errno = saved;
+            return nullptr;
+        }
+    }
+    void* mem = ::mmap(nullptr, kQosPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED || !mem) {
+        int saved = errno;
+        (void)::flock(fd, LOCK_UN);
+        ::close(fd);
+        errno = saved;
+        return nullptr;
+    }
+    auto* page = static_cast<DS41NvmeQosPage*>(mem);
+
+    const uint32_t ver = __atomic_load_n(&page->hdr.version, __ATOMIC_ACQUIRE);
+    if (ver != kQosMagicVer ||
+        std::memcmp(page->hdr.magic, "DS41QOS5", 8) != 0 ||
+        page->hdr.num_slots != kQosMaxSlots) {
+        std::memset(page->slots, 0, sizeof(page->slots));
+        page->hdr.num_slots               = kQosMaxSlots;
+        page->hdr.stale_reclaims_total    = 0ULL;
+        page->hdr.tier0_last_drain_ns     = 0ULL;
+        page->hdr.tier1_last_drain_ns     = 0ULL;
+        page->hdr.tier2_throttled_waves   = 0ULL;
+        page->hdr.last_tier2_write_qd     = 0u;
+        page->hdr._pad0                   = 0u;
+        page->hdr.tier0_overflow_inflight = qos_make_overflow(1u, 0u, 0ULL);
+        page->hdr.tier0_overflow_last_ns  = 0ULL;
+        page->hdr.tier1_overflow_inflight = qos_make_overflow(1u, 0u, 0ULL);
+        page->hdr.tier1_overflow_last_ns  = 0ULL;
+        std::memset(page->hdr._pad, 0, sizeof(page->hdr._pad));
+        std::memcpy(page->hdr.magic, "DS41QOS5", 8);
+        __atomic_store_n(&page->hdr.version, kQosMagicVer, __ATOMIC_RELEASE);
+    }
+
+    (void)::flock(fd, LOCK_UN);
+    if (out_fd) {
+        *out_fd = fd;
+    } else {
+        ::close(fd);
+    }
+    return page;
+}
+
+// Caller MUST hold `QosScopedSlowpathLock(h->qos_fd)` (#558 #8)!
+bool claim_qos_slot_locked(DS41NvmeQosHandle* h, uint32_t initial_inflight = 0u) noexcept {
+    if (!h || !h->page) return false;
+    (void)qos_scan_and_reclaim(
+        h->page, h->my_pid_ns, h->lease_timeout_ns, nullptr, nullptr, nullptr, nullptr);
+    const uint64_t now_ns = monotonic_now_ns();
+    const uint64_t now_ms = monotonic_now_ms_from_ns(now_ns);
+    const uint32_t tid_h = static_cast<uint32_t>(
+        std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    // P1-15 (#546): Reserve `kQosReservedTier0Slots` (`[12..15]`) exclusively for Tier-0 Critical Readers!
+    const uint32_t slot_limit =
+        (h->tier == DS41_NVME_QOS_TIER0_CRITICAL_READ)
+            ? kQosMaxSlots
+            : (kQosMaxSlots - kQosReservedTier0Slots);
+
+    for (uint32_t i = 0; i < slot_limit; ++i) {
+        DS41NvmeQosSlotRaw& sl = h->page->slots[i];
+        uint64_t ctrl_cur = __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE);
+        if (qos_ctrl_state(ctrl_cur) != kQosSlotFree) continue;
+        const uint32_t prev_gen = qos_ctrl_gen(ctrl_cur);
+        const uint32_t new_gen = qos_next_nonzero_gen(prev_gen);
+        const uint64_t claiming_ctrl = qos_make_ctrl(kQosSlotClaiming, new_gen, 0u, h->tier);
+        if (__atomic_compare_exchange_n(
+                &sl.ctrl, &ctrl_cur, claiming_ctrl, false,
+                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            // Publish `(new_gen, now_ms)` into `hb_gen` FIRST via CAS while verifying exact
+            // `ctrl == claiming_ctrl` AND permitting ONLY expected predecessor `prev_gen` (#553 P1-14)!
+            uint64_t hb_prev = __atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE);
+            while (qos_hb_gen(hb_prev) != new_gen) {
+                if (__atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) != claiming_ctrl) {
+                    break;
+                }
+                if (qos_hb_gen(hb_prev) != prev_gen &&
+                    !qos_is_expected_pred_gen(qos_hb_gen(hb_prev), new_gen)) {
+                    break;
+                }
+                if (__atomic_compare_exchange_n(
+                        &sl.hb_gen, &hb_prev, qos_make_hb(new_gen, now_ms), true,
+                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    break;
+                }
+            }
+            if (__atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) != claiming_ctrl ||
+                qos_hb_gen(__atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE)) != new_gen) {
+                continue;
+            }
+            __atomic_store_n(&sl.tier, h->tier, __ATOMIC_RELAXED);
+            __atomic_store_n(&sl.owner_pid, h->my_pid, __ATOMIC_RELAXED);
+            __atomic_store_n(&sl.owner_tid_hash, tid_h, __ATOMIC_RELAXED);
+            __atomic_store_n(&sl.pid_ns_inum, h->my_pid_ns, __ATOMIC_RELAXED);
+            __atomic_store_n(&sl.proc_start_ticks, h->my_start_ticks, __ATOMIC_RELAXED);
+            __atomic_store_n(&sl.last_active_ns, now_ns, __ATOMIC_RELAXED);
+            if (!qos_publish_gen_heartbeat(
+                    &sl.ctrl,
+                    claiming_ctrl,
+                    &sl.hb_gen,
+                    new_gen,
+                    monotonic_now_ms_from_ns(monotonic_now_ns()))) {
+                continue;
+            }
+
+            uint64_t exp_claim = claiming_ctrl;
+            const uint64_t active_ctrl =
+                qos_make_ctrl(kQosSlotActive, new_gen, initial_inflight, h->tier);
+            if (__atomic_compare_exchange_n(
+                    &sl.ctrl, &exp_claim, active_ctrl, false,
+                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                h->slot_idx = i;
+                h->my_gen = new_gen;
+                return true;
+            }
+        }
+    }
+    h->slot_idx = UINT32_MAX;
+    h->my_gen = 0u;
+    return false;
+}
+
+}  // namespace
+
 struct DS41KvStore {
     std::string ring_path;
     std::string idx_path;
@@ -851,6 +1621,11 @@ struct DS41KvStore {
     // Double-buffered 64 KiB-aligned pinned UMA bounce pool for cudaMalloc / unaligned / multi-seg
     DS41KvUmaBuffer bounce[2]{};
     void*           cuda_stream = nullptr;
+    bool               qos_enabled      = false;
+    DS41NvmeQosHandle* qos_read_handle  = nullptr;
+    DS41NvmeQosHandle* qos_write_handle = nullptr;
+    uint32_t           qos_cur_write_qd = 16u;
+    uint32_t           qos_quiet_streak = 0u;
 
     // Index state guarded by index_mu; index file write/fsync/rename serialized by
     // idx_io_mu so disk I/O NEVER blocks concurrent contains/read/write index_mu ops.
@@ -1069,9 +1844,10 @@ struct DS41KvStore {
     }
 
     // ----- Run io_uring or POSIX fallback -----
-    int run_disk_ops(std::vector<RwOpState>& ops, bool is_write, uint64_t* bytes_out) {
+    int run_disk_ops_qd(std::vector<RwOpState>& ops, uint32_t eff_qd, bool is_write, uint64_t* bytes_out) {
+        const uint32_t qd = std::max<uint32_t>(1u, std::min<uint32_t>(eff_qd, queue_depth));
         if (!uring_fallback_posix) {
-            int rc = uring.run_ops(fd, ops, queue_depth, is_write, bytes_out);
+            int rc = uring.run_ops(fd, ops, qd, is_write, bytes_out);
             if (rc < 0 && uring.aborted_inflight()) {
                 // Closing the io_uring fd synchronously cancels/drains any kernel SQEs
                 // so bounce buffers are never referenced after run_disk_ops returns.
@@ -1102,6 +1878,10 @@ struct DS41KvStore {
         }
         if (bytes_out) *bytes_out = total;
         return 0;
+    }
+
+    int run_disk_ops(std::vector<RwOpState>& ops, bool is_write, uint64_t* bytes_out) {
+        return run_disk_ops_qd(ops, queue_depth, is_write, bytes_out);
     }
 
     void drop_page_cache_range(uint64_t offset, uint64_t len) {
@@ -1264,7 +2044,80 @@ struct DS41KvStore {
             }
 
             uint64_t disk_bytes = 0;
-            int io_rc = run_disk_ops(disk_ops, /*is_write=*/true, &disk_bytes);
+            int io_rc = 0;
+            if (qos_enabled) {
+                // v0.8.0 KV3 (#566 #8): Drained sub-wave background KV write pacing (`QD<=2` during Tier-0 reads,
+                // AND permanent degraded `QD<=2` pacing if `.qos` open/`flock` failed so writes NEVER bypass QoS!).
+                const uint32_t max_idle_qd = std::max<uint32_t>(1u, std::min<uint32_t>(queue_depth, 16u));
+                size_t pos = 0;
+                uint64_t paused_us_total = 0;
+                while (pos < disk_ops.size() && io_rc == 0) {
+                    if (qos_write_handle != nullptr && qos_read_handle != nullptr) {
+                        uint32_t target_qd = ds41_nvme_qos_recommend_write_qd(
+                            qos_write_handle, max_idle_qd, nullptr);
+                        if (target_qd < qos_cur_write_qd) {
+                            // Immediate step-down at drained sub-wave boundary when Tier-0/1 becomes active
+                            qos_cur_write_qd = target_qd;
+                            qos_quiet_streak = 0u;
+                        } else if (target_qd > qos_cur_write_qd) {
+                            // Hysteretic geometric step-up (2 -> 4 -> 8 -> 16) ONLY after 2 consecutive drained quiet sub-waves (#538 P1-15)
+                            if (++qos_quiet_streak >= 2u) {
+                                uint32_t doubled = std::max<uint32_t>(2u, qos_cur_write_qd * 2u);
+                                qos_cur_write_qd = std::min<uint32_t>(target_qd, doubled);
+                                qos_quiet_streak = 0u;
+                            }
+                        } else {
+                            qos_quiet_streak = 0u;
+                        }
+                    } else {
+                        qos_cur_write_qd = std::min<uint32_t>(2u, max_idle_qd);
+                        qos_quiet_streak = 0u;
+                    }
+                    const int qos_enter_rc =
+                        (qos_write_handle != nullptr)
+                            ? ds41_nvme_qos_enter(
+                                  qos_write_handle,
+                                  static_cast<uint32_t>(std::max<uint32_t>(1u, qos_cur_write_qd)))
+                            : -ENOLCK;
+                    if (qos_enter_rc <= 0) {
+                        // Fail-safe on degraded handle or saturated 16-slot QoS table: pace conservatively at QD<=2
+                        qos_cur_write_qd = std::min<uint32_t>(qos_cur_write_qd, 2u);
+                        qos_quiet_streak = 0u;
+                    }
+                    if (qos_cur_write_qd <= 2u && paused_us_total < 20000ULL) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(150));
+                        paused_us_total += 150ULL;
+                    }
+                    const size_t sub_n = std::min<size_t>(
+                        disk_ops.size() - pos, static_cast<size_t>(std::max<uint32_t>(1u, qos_cur_write_qd)));
+                    std::vector<RwOpState> sub_ops(
+                        disk_ops.begin() + static_cast<std::ptrdiff_t>(pos),
+                        disk_ops.begin() + static_cast<std::ptrdiff_t>(pos + sub_n));
+                    if (qos_write_handle != nullptr && qos_write_handle->page) {
+                        __atomic_store_n(
+                            &qos_write_handle->page->hdr.last_tier2_write_qd,
+                            qos_cur_write_qd,
+                            __ATOMIC_RELAXED);
+                        if (qos_cur_write_qd <= 2u) {
+                            __atomic_fetch_add(
+                                &qos_write_handle->page->hdr.tier2_throttled_waves,
+                                1ULL,
+                                __ATOMIC_RELAXED);
+                        }
+                    }
+                    uint64_t sub_bytes = 0;
+                    io_rc = run_disk_ops_qd(sub_ops, qos_cur_write_qd, /*is_write=*/true, &sub_bytes);
+                    if (qos_enter_rc > 0 && qos_write_handle != nullptr) {
+                        ds41_nvme_qos_exit(
+                            qos_write_handle,
+                            static_cast<uint32_t>(std::max<uint32_t>(1u, qos_cur_write_qd)));
+                    }
+                    disk_bytes += sub_bytes;
+                    pos += sub_n;
+                }
+            } else {
+                io_rc = run_disk_ops(disk_ops, /*is_write=*/true, &disk_bytes);
+            }
             if (io_rc != 0) {
                 first_err = io_rc;
                 break;
@@ -1371,8 +2224,14 @@ struct DS41KvStore {
             };
             std::vector<ReadWaveEntry> wave;
             std::vector<RwOpState> disk_ops;
+            // #566 #9 Fix: Split oversized read batches into bounded sub-waves (`<= 64 << 4095`)
+            const size_t max_read_wave_ops = static_cast<size_t>(
+                std::max<uint32_t>(1u, std::min<uint32_t>(queue_depth, 64u)));
 
             while (i < resolved.size()) {
+                if (disk_ops.size() >= max_read_wave_ops) {
+                    break;
+                }
                 if (!resolved[i].found) {
                     i++;
                     continue;
@@ -1433,7 +2292,30 @@ struct DS41KvStore {
             if (wave.empty()) break;
 
             uint64_t disk_bytes = 0;
+            int qos_read_rc = 1;
+            if (qos_enabled) {
+                if (qos_read_handle == nullptr) {
+                    qos_read_rc = -ENOLCK;
+                } else {
+                    const uint32_t req_ops = static_cast<uint32_t>(disk_ops.size());
+                    qos_read_rc = ds41_nvme_qos_enter(qos_read_handle, req_ops);
+                    uint32_t waited_us = 0u;
+                    while (qos_read_rc == -EBUSY && waited_us < 5000u) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                        waited_us += 200u;
+                        qos_read_rc = ds41_nvme_qos_enter(qos_read_handle, req_ops);
+                    }
+                }
+                if (qos_read_rc <= 0) {
+                    // #566 #9 Fix: Require successful QoS admission (`> 0`) before submitting read I/O!
+                    if (first_err == 0) first_err = (qos_read_rc < 0) ? qos_read_rc : -EBUSY;
+                    break;
+                }
+            }
             int io_rc = run_disk_ops(disk_ops, /*is_write=*/false, &disk_bytes);
+            if (qos_enabled && qos_read_rc > 0 && qos_read_handle != nullptr) {
+                ds41_nvme_qos_exit(qos_read_handle, static_cast<uint32_t>(disk_ops.size()));
+            }
             if (io_rc != 0) {
                 if (first_err == 0) first_err = io_rc;
                 break;
@@ -1759,6 +2641,27 @@ DS41KvStore* ds41_kv_store_open(const DS41KvConfig* cfg) {
         (void)st->load_index_unlocked();
     }
 
+    if (env_flag_enabled("SPARK_V080_NVME_QOS", false)) {
+        st->qos_enabled = true;
+        std::string qos_p = st->ring_path + ".qos";
+        const char* env_qp = std::getenv("SPARK_V080_NVME_QOS_PATH");
+        if (env_qp && env_qp[0]) qos_p = env_qp;
+        uint32_t lease_ms = 2000u;
+        const char* env_lm = std::getenv("SPARK_V080_NVME_QOS_LEASE_MS");
+        if (env_lm && env_lm[0]) {
+            long v = std::strtol(env_lm, nullptr, 10);
+            if (v >= 50L && v <= 60000L) lease_ms = static_cast<uint32_t>(v);
+        }
+        st->qos_read_handle  = ds41_nvme_qos_open(qos_p.c_str(), DS41_NVME_QOS_TIER0_CRITICAL_READ, lease_ms);
+        st->qos_write_handle = ds41_nvme_qos_open(qos_p.c_str(), DS41_NVME_QOS_TIER2_BG_WRITE, lease_ms);
+        if (st->qos_write_handle != nullptr && st->qos_read_handle != nullptr) {
+            st->qos_cur_write_qd = std::max<uint32_t>(1u, std::min<uint32_t>(st->queue_depth, 16u));
+        } else {
+            // #566 #8 Fix: Retain conservative degraded `QD <= 2` pacing if `.qos` open/flock fails!
+            st->qos_cur_write_qd = std::min<uint32_t>(2u, std::max<uint32_t>(1u, st->queue_depth));
+        }
+    }
+
     st->worker = std::thread(&DS41KvStore::worker_loop, st);
     return st;
 }
@@ -1774,6 +2677,14 @@ void ds41_kv_store_close(DS41KvStore* store) {
         store->worker.join();
     }
     (void)store->save_index_unlocked_io();
+    if (store->qos_read_handle) {
+        ds41_nvme_qos_close(store->qos_read_handle);
+        store->qos_read_handle = nullptr;
+    }
+    if (store->qos_write_handle) {
+        ds41_nvme_qos_close(store->qos_write_handle);
+        store->qos_write_handle = nullptr;
+    }
     if (store->cuda_stream && CudaApi::get().loaded && CudaApi::get().stream_destroy) {
         (void)CudaApi::get().stream_destroy(store->cuda_stream);
         store->cuda_stream = nullptr;
@@ -2884,6 +3795,1908 @@ int ds41_kv_ro_index_stream_skvb_to_fd(
     if (out_stats) {
         *out_stats = st;
     }
+    return 0;
+}
+
+}  // extern "C"
+
+// ---------------------------------------------------------------------------
+// v0.8.0 KV3 (`SPARK_V080_NVME_QOS=1`): `<ring_path>.qos` Public C ABI
+// ---------------------------------------------------------------------------
+
+extern "C" {
+
+DS41NvmeQosHandle* ds41_nvme_qos_open(
+    const char* qos_path,
+    uint32_t tier,
+    uint32_t lease_timeout_ms) {
+    if (!qos_path || !qos_path[0] || tier > DS41_NVME_QOS_TIER2_BG_WRITE) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    int qos_fd = -1;
+    DS41NvmeQosPage* page = map_or_init_qos_page(qos_path, &qos_fd);
+    if (!page) return nullptr;
+
+    auto* h = new (std::nothrow) DS41NvmeQosHandle();
+    if (!h) {
+        ::munmap(page, kQosPageBytes);
+        if (qos_fd >= 0) ::close(qos_fd);
+        errno = ENOMEM;
+        return nullptr;
+    }
+    h->path             = qos_path;
+    h->qos_fd           = qos_fd;
+    h->page             = page;
+    h->tier             = tier;
+    h->my_pid           = static_cast<int32_t>(::getpid());
+    h->my_pid_ns        = read_self_pid_ns_inum();
+    h->my_start_ticks   = read_proc_starttime_ticks(h->my_pid);
+    uint32_t eff_ms     = (lease_timeout_ms == 0u) ? 2000u : std::clamp<uint32_t>(lease_timeout_ms, 20u, 120000u);
+    h->lease_timeout_ns = static_cast<uint64_t>(eff_ms) * 1000000ULL;
+    {
+        QosScopedSlowpathLock slow_lk(h->qos_fd);
+        if (slow_lk.locked()) {
+            (void)claim_qos_slot_locked(h);
+        }
+    }
+    return h;
+}
+
+void ds41_nvme_qos_close(DS41NvmeQosHandle* h) {
+    if (!h) return;
+    if (h->page) {
+        {
+            QosScopedSlowpathLock slow_lk(h->qos_fd);
+            if (slow_lk.locked()) {
+                const uint64_t now_ns = monotonic_now_ns();
+                const uint64_t now_ms = monotonic_now_ms_from_ns(now_ns);
+                const uint64_t ov_ms  = qos_ov_now_ms_from_ns(now_ns);
+                if (h->overflow_inflight > 0u) {
+                    const uint32_t ov_delta = h->overflow_inflight;
+                    const uint32_t my_ep = h->overflow_epoch;
+                    h->overflow_inflight = 0u;
+                    h->overflow_epoch = 0u;
+                    if (h->tier == DS41_NVME_QOS_TIER0_CRITICAL_READ) {
+                        auto [matched, rem] = qos_overflow_exit_if_epoch(
+                            &h->page->hdr.tier0_overflow_inflight, my_ep, ov_delta, ov_ms);
+                        if (matched && rem == 0u) {
+                            __atomic_store_n(&h->page->hdr.tier0_last_drain_ns, now_ns, __ATOMIC_RELEASE);
+                        }
+                    } else if (h->tier == DS41_NVME_QOS_TIER1_PEER_STREAM) {
+                        auto [matched, rem] = qos_overflow_exit_if_epoch(
+                            &h->page->hdr.tier1_overflow_inflight, my_ep, ov_delta, ov_ms);
+                        if (matched && rem == 0u) {
+                            __atomic_store_n(&h->page->hdr.tier1_last_drain_ns, now_ns, __ATOMIC_RELEASE);
+                        }
+                    }
+                }
+                if (h->slot_idx < kQosMaxSlots && h->my_gen != 0u) {
+                    DS41NvmeQosSlotRaw& sl = h->page->slots[h->slot_idx];
+                    uint64_t cur = __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE);
+                    while (qos_ctrl_state(cur) == kQosSlotActive && qos_ctrl_gen(cur) == h->my_gen) {
+                        const uint32_t next_g = qos_next_nonzero_gen(h->my_gen);
+                        const uint64_t claiming = qos_make_ctrl(kQosSlotClaiming, next_g, 0u, 0u);
+                        if (__atomic_compare_exchange_n(
+                                &sl.ctrl, &cur, claiming, true,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                            uint64_t hb_prev = __atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE);
+                            while (qos_hb_gen(hb_prev) == h->my_gen &&
+                                   __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE) == claiming) {
+                                if (__atomic_compare_exchange_n(
+                                        &sl.hb_gen, &hb_prev, qos_make_hb(next_g, now_ms), true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                                    break;
+                                }
+                            }
+                            __atomic_store_n(&sl.owner_pid, 0, __ATOMIC_RELAXED);
+                            if (qos_hb_gen(__atomic_load_n(&sl.hb_gen, __ATOMIC_ACQUIRE)) == next_g) {
+                                uint64_t exp_claim = claiming;
+                                (void)__atomic_compare_exchange_n(
+                                    &sl.ctrl, &exp_claim, qos_make_ctrl(kQosSlotFree, next_g, 0u, 0u), false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        ::munmap(h->page, kQosPageBytes);
+        h->page = nullptr;
+    }
+    if (h->qos_fd >= 0) {
+        ::close(h->qos_fd);
+        h->qos_fd = -1;
+    }
+    delete h;
+}
+
+int ds41_nvme_qos_enter(DS41NvmeQosHandle* h, uint32_t ops_count) {
+    if (!h || !h->page) return -EINVAL;
+    const uint32_t delta = (ops_count == 0u) ? 1u : ops_count;
+    const uint64_t now_ns = monotonic_now_ns();
+    const uint64_t now_ms = monotonic_now_ms_from_ns(now_ns);
+
+    // Lock-free fast path when handle already owns an `Active` slot!
+    if (h->slot_idx < kQosMaxSlots && h->my_gen != 0u) {
+        DS41NvmeQosSlotRaw& sl = h->page->slots[h->slot_idx];
+        uint64_t cur = __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE);
+        if (qos_ctrl_state(cur) == kQosSlotActive && qos_ctrl_gen(cur) == h->my_gen) {
+            if (qos_publish_gen_heartbeat(&sl.ctrl, cur, &sl.hb_gen, h->my_gen, now_ms)) {
+                cur = __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE);
+                while (qos_ctrl_state(cur) == kQosSlotActive && qos_ctrl_gen(cur) == h->my_gen) {
+                    const uint32_t cur_inf = qos_ctrl_inflight(cur);
+                    const uint32_t nxt_inf =
+                        (UINT32_MAX - cur_inf < delta) ? UINT32_MAX : (cur_inf + delta);
+                    const uint64_t desired =
+                        qos_make_ctrl(kQosSlotActive, h->my_gen, nxt_inf, h->tier);
+                    if (__atomic_compare_exchange_n(
+                            &sl.ctrl, &cur, desired, true,
+                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        (void)qos_publish_gen_heartbeat(
+                            &sl.ctrl, desired, &sl.hb_gen, h->my_gen, now_ms);
+                        __atomic_store_n(&sl.last_active_ns, now_ns, __ATOMIC_RELAXED);
+                        return static_cast<int>(h->my_gen & 0x7FFFFFFFu);
+                    }
+                }
+            }
+        }
+    }
+
+    errno = 0;
+    QosScopedSlowpathLock slow_lk(h->qos_fd);
+    if (!slow_lk.locked()) {
+        return (errno != 0) ? -errno : -ENOLCK;
+    }
+    if (claim_qos_slot_locked(h, /*initial_inflight=*/delta)) {
+        return static_cast<int>(h->my_gen & 0x7FFFFFFFu);
+    }
+
+    // Single-word `[epoch:16 | count:12 | ms:36]` atomic overflow (#553 P1-15 + #558/#562 #9):
+    // count AND timestamp publish together in one 64-bit CAS under `slow_lk`, and over-capacity
+    // (`cnt + delta > 4095`) is rejected with `-EBUSY` backpressure so holds are NEVER lost!
+    const uint64_t ov_ms = qos_ov_now_ms_from_ns(monotonic_now_ns());
+    if (h->tier == DS41_NVME_QOS_TIER0_CRITICAL_READ) {
+        uint32_t ep = 0u;
+        if (!qos_overflow_enter_atomic(
+                &h->page->hdr.tier0_overflow_inflight, delta, ov_ms, &ep)) {
+            return -EBUSY;
+        }
+        if (h->overflow_epoch != ep) {
+            h->overflow_epoch = ep;
+            h->overflow_inflight = 0u;
+        }
+        h->overflow_inflight += delta;
+        return static_cast<int>(static_cast<uint32_t>(kQosOverflowLeaseToken) | (ep & 0x3FFFFFFFu));
+    }
+    if (h->tier == DS41_NVME_QOS_TIER1_PEER_STREAM) {
+        uint32_t ep = 0u;
+        if (!qos_overflow_enter_atomic(
+                &h->page->hdr.tier1_overflow_inflight, delta, ov_ms, &ep)) {
+            return -EBUSY;
+        }
+        if (h->overflow_epoch != ep) {
+            h->overflow_epoch = ep;
+            h->overflow_inflight = 0u;
+        }
+        h->overflow_inflight += delta;
+        return static_cast<int>(static_cast<uint32_t>(kQosOverflowLeaseToken) | (ep & 0x3FFFFFFFu));
+    }
+    return -EBUSY;
+}
+
+void ds41_nvme_qos_heartbeat(DS41NvmeQosHandle* h) {
+    if (!h || !h->page) return;
+    const uint64_t now_ns = monotonic_now_ns();
+    const uint64_t now_ms = monotonic_now_ms_from_ns(now_ns);
+    if (h->overflow_inflight > 0u && h->overflow_epoch != 0u) {
+        const uint64_t ov_ms = qos_ov_now_ms_from_ns(now_ns);
+        if (h->tier == DS41_NVME_QOS_TIER0_CRITICAL_READ) {
+            qos_overflow_heartbeat_atomic(
+                &h->page->hdr.tier0_overflow_inflight, h->overflow_epoch, ov_ms);
+        } else if (h->tier == DS41_NVME_QOS_TIER1_PEER_STREAM) {
+            qos_overflow_heartbeat_atomic(
+                &h->page->hdr.tier1_overflow_inflight, h->overflow_epoch, ov_ms);
+        }
+    }
+    if (h->slot_idx >= kQosMaxSlots || h->my_gen == 0u) return;
+    DS41NvmeQosSlotRaw& sl = h->page->slots[h->slot_idx];
+    const uint64_t cur = __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE);
+    if (qos_ctrl_state(cur) == kQosSlotActive && qos_ctrl_gen(cur) == h->my_gen) {
+        (void)qos_publish_gen_heartbeat(&sl.ctrl, cur, &sl.hb_gen, h->my_gen, now_ms);
+    }
+}
+
+void ds41_nvme_qos_exit(DS41NvmeQosHandle* h, uint32_t ops_count) {
+    if (!h || !h->page) return;
+    uint32_t rem_delta = (ops_count == 0u) ? 1u : ops_count;
+    const uint64_t now_ns = monotonic_now_ns();
+    const uint64_t now_ms = monotonic_now_ms_from_ns(now_ns);
+
+    if (h->overflow_inflight > 0u && rem_delta > 0u) {
+        QosScopedSlowpathLock slow_lk(h->qos_fd);
+        if (slow_lk.locked()) {
+            const uint64_t ov_now_ns = monotonic_now_ns();
+            const uint64_t ov_ms = qos_ov_now_ms_from_ns(ov_now_ns);
+            const uint32_t ov_sub = std::min<uint32_t>(h->overflow_inflight, rem_delta);
+            const uint32_t my_ep = h->overflow_epoch;
+            h->overflow_inflight -= ov_sub;
+            if (h->overflow_inflight == 0u) {
+                h->overflow_epoch = 0u;
+            }
+            rem_delta -= ov_sub;
+            if (h->tier == DS41_NVME_QOS_TIER0_CRITICAL_READ) {
+                auto [matched, rem] = qos_overflow_exit_if_epoch(
+                    &h->page->hdr.tier0_overflow_inflight, my_ep, ov_sub, ov_ms);
+                if (matched) {
+                    if (rem == 0u) {
+                        __atomic_store_n(&h->page->hdr.tier0_last_drain_ns, ov_now_ns, __ATOMIC_RELEASE);
+                    }
+                } else {
+                    // Lease epoch already expired & reclaimed — drop stale local remainder cleanly!
+                    h->overflow_inflight = 0u;
+                    h->overflow_epoch = 0u;
+                }
+            } else if (h->tier == DS41_NVME_QOS_TIER1_PEER_STREAM) {
+                auto [matched, rem] = qos_overflow_exit_if_epoch(
+                    &h->page->hdr.tier1_overflow_inflight, my_ep, ov_sub, ov_ms);
+                if (matched) {
+                    if (rem == 0u) {
+                        __atomic_store_n(&h->page->hdr.tier1_last_drain_ns, ov_now_ns, __ATOMIC_RELEASE);
+                    }
+                } else {
+                    h->overflow_inflight = 0u;
+                    h->overflow_epoch = 0u;
+                }
+            }
+        } else {
+            return;
+        }
+    }
+    if (rem_delta == 0u || h->slot_idx >= kQosMaxSlots || h->my_gen == 0u) return;
+
+    DS41NvmeQosSlotRaw& sl = h->page->slots[h->slot_idx];
+    uint64_t cur = __atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE);
+    while (qos_ctrl_state(cur) == kQosSlotActive && qos_ctrl_gen(cur) == h->my_gen) {
+        const uint32_t cur_inf = qos_ctrl_inflight(cur);
+        if (cur_inf == 0u) break;
+        (void)qos_publish_gen_heartbeat(&sl.ctrl, cur, &sl.hb_gen, h->my_gen, now_ms);
+        const uint32_t next_inf = (cur_inf > rem_delta) ? (cur_inf - rem_delta) : 0u;
+        const uint64_t desired =
+            qos_make_ctrl(kQosSlotActive, h->my_gen, next_inf, h->tier);
+        if (__atomic_compare_exchange_n(
+                &sl.ctrl, &cur, desired, true,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            (void)qos_publish_gen_heartbeat(&sl.ctrl, desired, &sl.hb_gen, h->my_gen, now_ms);
+            if (next_inf == 0u) {
+                if (h->tier == DS41_NVME_QOS_TIER0_CRITICAL_READ) {
+                    __atomic_store_n(&h->page->hdr.tier0_last_drain_ns, now_ns, __ATOMIC_RELEASE);
+                } else if (h->tier == DS41_NVME_QOS_TIER1_PEER_STREAM) {
+                    __atomic_store_n(&h->page->hdr.tier1_last_drain_ns, now_ns, __ATOMIC_RELEASE);
+                }
+            }
+            break;
+        }
+    }
+}
+
+uint32_t ds41_nvme_qos_recommend_write_qd(
+    DS41NvmeQosHandle* h,
+    uint32_t default_qd,
+    uint32_t* out_reclaimed) {
+    const uint32_t idle_qd = std::max<uint32_t>(1u, std::min<uint32_t>(default_qd ? default_qd : 16u, 64u));
+    if (!h || !h->page) {
+        if (out_reclaimed) *out_reclaimed = 0u;
+        return idle_qd;
+    }
+    uint32_t t0 = 0u;
+    uint32_t t1 = 0u;
+    uint32_t reclaimed = 0u;
+    {
+        QosScopedSlowpathLock slow_lk(h->qos_fd);
+        if (!slow_lk.locked()) {
+            // #562 #8 Fix: Prohibit unlocked shared-page mutation and conservatively cap write QD at 2!
+            if (out_reclaimed) *out_reclaimed = 0u;
+            return std::min<uint32_t>(2u, idle_qd);
+        }
+        reclaimed = qos_scan_and_reclaim(
+            h->page, h->my_pid_ns, h->lease_timeout_ns, nullptr, &t0, &t1, nullptr);
+    }
+    if (out_reclaimed) *out_reclaimed = reclaimed;
+    const uint64_t now_ns = monotonic_now_ns();
+    const uint64_t t0_drain = __atomic_load_n(&h->page->hdr.tier0_last_drain_ns, __ATOMIC_ACQUIRE);
+    const uint64_t t1_drain = __atomic_load_n(&h->page->hdr.tier1_last_drain_ns, __ATOMIC_ACQUIRE);
+    if (t0 > 0u || (t0_drain > 0ULL && now_ns >= t0_drain && (now_ns - t0_drain) < kQosHoldoverNs)) {
+        return std::min<uint32_t>(2u, idle_qd);
+    }
+    if (t1 > 0u || (t1_drain > 0ULL && now_ns >= t1_drain && (now_ns - t1_drain) < kQosHoldoverNs)) {
+        return std::min<uint32_t>(4u, idle_qd);
+    }
+    return idle_qd;
+}
+
+int ds41_nvme_qos_snapshot(
+    const char* qos_path,
+    uint32_t lease_timeout_ms,
+    DS41NvmeQosStats* out_stats) {
+    if (!qos_path || !qos_path[0] || !out_stats) return -EINVAL;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    int qos_fd = -1;
+    DS41NvmeQosPage* page = map_or_init_qos_page(qos_path, &qos_fd);
+    if (!page) return -errno;
+    const uint32_t eff_ms = (lease_timeout_ms == 0u) ? 2000u : std::clamp<uint32_t>(lease_timeout_ms, 20u, 120000u);
+    const uint64_t lease_ns = static_cast<uint64_t>(eff_ms) * 1000000ULL;
+    const uint64_t my_ns = read_self_pid_ns_inum();
+    uint32_t active = 0u;
+    uint32_t t0 = 0u;
+    uint32_t t1 = 0u;
+    uint32_t t2 = 0u;
+    {
+        errno = 0;
+        QosScopedSlowpathLock slow_lk(qos_fd);
+        if (!slow_lk.locked()) {
+            int err = (errno != 0) ? errno : ENOLCK;
+            ::munmap(page, kQosPageBytes);
+            if (qos_fd >= 0) ::close(qos_fd);
+            return -err;
+        }
+        (void)qos_scan_and_reclaim(page, my_ns, lease_ns, &active, &t0, &t1, &t2);
+    }
+    const uint64_t now_ns = monotonic_now_ns();
+    const uint64_t t0_drain = __atomic_load_n(&page->hdr.tier0_last_drain_ns, __ATOMIC_ACQUIRE);
+    const uint64_t t1_drain = __atomic_load_n(&page->hdr.tier1_last_drain_ns, __ATOMIC_ACQUIRE);
+    uint32_t rec_qd = 16u;
+    if (t0 > 0u || (t0_drain > 0ULL && now_ns >= t0_drain && (now_ns - t0_drain) < kQosHoldoverNs)) {
+        rec_qd = 2u;
+    } else if (t1 > 0u || (t1_drain > 0ULL && now_ns >= t1_drain && (now_ns - t1_drain) < kQosHoldoverNs)) {
+        rec_qd = 4u;
+    }
+    out_stats->active_slots          = active;
+    out_stats->tier0_inflight_ops    = t0;
+    out_stats->tier1_inflight_ops    = t1;
+    out_stats->tier2_inflight_ops    = t2;
+    out_stats->recommended_write_qd  = rec_qd;
+    out_stats->last_tier2_write_qd   = __atomic_load_n(&page->hdr.last_tier2_write_qd, __ATOMIC_RELAXED);
+    out_stats->stale_reclaims_total  = __atomic_load_n(&page->hdr.stale_reclaims_total, __ATOMIC_RELAXED);
+    out_stats->tier2_throttled_waves = __atomic_load_n(&page->hdr.tier2_throttled_waves, __ATOMIC_RELAXED);
+    ::munmap(page, kQosPageBytes);
+    if (qos_fd >= 0) ::close(qos_fd);
+    return 0;
+}
+
+int ds41_nvme_qos_inject_slot_for_test(
+    const char* qos_path,
+    uint32_t slot_idx,
+    uint32_t tier,
+    int32_t fake_pid,
+    uint64_t fake_start_ticks,
+    uint64_t fake_pid_ns,
+    uint32_t inflight_ops,
+    int64_t heartbeat_age_ms) {
+    if (!qos_path || !qos_path[0] || slot_idx >= kQosMaxSlots || tier > DS41_NVME_QOS_TIER2_BG_WRITE) {
+        return -EINVAL;
+    }
+    int qos_fd = -1;
+    DS41NvmeQosPage* page = map_or_init_qos_page(qos_path, &qos_fd);
+    if (!page) return -errno;
+    {
+        errno = 0;
+        QosScopedSlowpathLock slow_lk(qos_fd);
+        if (!slow_lk.locked()) {
+            int err = (errno != 0) ? errno : ENOLCK;
+            ::munmap(page, kQosPageBytes);
+            if (qos_fd >= 0) ::close(qos_fd);
+            return -err;
+        }
+        const uint64_t now_ns = monotonic_now_ns();
+        const uint64_t now_ms = monotonic_now_ms_from_ns(now_ns);
+        const uint64_t age_ms = (heartbeat_age_ms > 0) ? static_cast<uint64_t>(heartbeat_age_ms) : 0ULL;
+        const uint64_t hb_ms  = (now_ms > age_ms) ? (now_ms - age_ms) : 1ULL;
+        const uint64_t age_ns = age_ms * 1000000ULL;
+        const uint64_t hb_ns  = (now_ns > age_ns) ? (now_ns - age_ns) : 1ULL;
+        DS41NvmeQosSlotRaw& sl = page->slots[slot_idx];
+        const uint32_t prev_g = qos_ctrl_gen(__atomic_load_n(&sl.ctrl, __ATOMIC_ACQUIRE));
+        const uint32_t new_g  = qos_next_nonzero_gen(prev_g);
+        __atomic_store_n(&sl.ctrl, qos_make_ctrl(kQosSlotClaiming, new_g, 0u, tier), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&sl.hb_gen, qos_make_hb(new_g, hb_ms), __ATOMIC_RELEASE);
+        __atomic_store_n(&sl.tier, tier, __ATOMIC_RELAXED);
+        __atomic_store_n(&sl.owner_pid, fake_pid, __ATOMIC_RELAXED);
+        __atomic_store_n(&sl.owner_tid_hash, 0xCAFEBABEu, __ATOMIC_RELAXED);
+        __atomic_store_n(&sl.pid_ns_inum, fake_pid_ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&sl.proc_start_ticks, fake_start_ticks, __ATOMIC_RELAXED);
+        __atomic_store_n(&sl.last_active_ns, hb_ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&sl.ctrl, qos_make_ctrl(kQosSlotActive, new_g, inflight_ops, tier), __ATOMIC_RELEASE);
+    }
+    ::munmap(page, kQosPageBytes);
+    if (qos_fd >= 0) ::close(qos_fd);
+    return 0;
+}
+
+}  // extern "C"
+
+// ---------------------------------------------------------------------------
+// v0.8.0 KV2 (`SPARK_V080_KVPEER_V2=1`): 6 MiB (`24 x 256 KiB`) Pooled Slab,
+// `io_uring` QD8 Wave Read-Ahead, Negotiated `__crc32cd` CRC32C, Completion-
+// Fenced `MSG_ZEROCOPY`, and C Socket-to-Buffer SKVB Receiver.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr size_t   kStreamV2ChunkBytes = 256u * 1024u;  // 256 KiB (matches 229,376 B aligned KV block!)
+constexpr uint32_t kStreamV2NumChunks  = 24u;           // 24 * 256 KiB = 6.00 MiB hard cap
+constexpr size_t   kStreamV2SlabBytes  = kStreamV2ChunkBytes * kStreamV2NumChunks;
+constexpr uint32_t kStreamV2WaveBlocks = 8u;            // Full QD=8 wave read-ahead (#538 P2; auto-trims under 4-stripe contention!)
+constexpr uint32_t kStreamV2UringQd    = 8u;
+
+std::atomic<int>      g_zc_sim_mode_for_test{0};
+std::atomic<uint32_t> g_zc_fail_remap_mask_for_test{0u};
+
+struct GlobalStreamStagingPoolV2 {
+    std::mutex              mu;
+    std::condition_variable cv;
+    uint8_t*                base = nullptr;
+    uint32_t                busy_mask = 0u;
+    uint32_t                quarantined_mask = 0u;
+
+    bool contains_range_locked(const void* ptr, size_t len) const noexcept {
+        if (!base || !ptr || len == 0u) return false;
+        const auto u_base = reinterpret_cast<uintptr_t>(base);
+        const auto u_ptr  = reinterpret_cast<uintptr_t>(ptr);
+        return u_ptr >= u_base && len <= kStreamV2SlabBytes &&
+               (u_ptr - u_base) <= (kStreamV2SlabBytes - len);
+    }
+
+    bool ensure_allocated_locked() noexcept {
+        if (base != nullptr) return true;
+        void* ptr = ::mmap(
+            nullptr,
+            kStreamV2SlabBytes,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0);
+        if (ptr == MAP_FAILED || !ptr) {
+            return false;
+        }
+        base = static_cast<uint8_t*>(ptr);
+        return true;
+    }
+
+    int acquire_slots(
+        uint32_t chunks_per_item,
+        uint32_t max_items,
+        std::chrono::steady_clock::time_point deadline,
+        uint8_t** out_ptrs,
+        uint32_t* out_masks,
+        uint32_t* out_got_items,
+        uint32_t* out_total_mask,
+        bool nonblocking_only = false) noexcept {
+        if (chunks_per_item == 0u || chunks_per_item > kStreamV2NumChunks ||
+            max_items == 0u || !out_ptrs || !out_masks || !out_got_items || !out_total_mask) {
+            return -ENOSPC;
+        }
+        const uint32_t all_Mask = (kStreamV2NumChunks >= 32u)
+                                      ? 0xFFFFFFFFu
+                                      : ((1u << kStreamV2NumChunks) - 1u);
+        const uint32_t run_bits = (chunks_per_item >= 32u) ? 0xFFFFFFFFu : ((1u << chunks_per_item) - 1u);
+
+        std::unique_lock<std::mutex> lk(mu);
+        if (!ensure_allocated_locked()) {
+            return -ENOMEM;
+        }
+        for (;;) {
+            if ((quarantined_mask & all_Mask) == all_Mask) {
+                return -ENOSPC;
+            }
+            uint32_t temp_busy = busy_mask | quarantined_mask;
+            uint32_t got = 0u;
+            uint32_t total_m = 0u;
+            for (uint32_t start = 0u; start + chunks_per_item <= kStreamV2NumChunks && got < max_items;) {
+                const uint32_t cand = run_bits << start;
+                if ((temp_busy & cand) == 0u) {
+                    temp_busy |= cand;
+                    total_m |= cand;
+                    out_ptrs[got] = base + static_cast<size_t>(start) * kStreamV2ChunkBytes;
+                    out_masks[got] = cand;
+                    got++;
+                    start += chunks_per_item;
+                } else {
+                    start++;
+                }
+            }
+            if (got > 0u) {
+                busy_mask = temp_busy;
+                *out_got_items = got;
+                *out_total_mask = total_m;
+                return 0;
+            }
+            if (nonblocking_only) {
+                return -EAGAIN;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return -ETIMEDOUT;
+            }
+            if (cv.wait_until(lk, deadline) == std::cv_status::timeout &&
+                std::chrono::steady_clock::now() >= deadline) {
+                return -ETIMEDOUT;
+            }
+        }
+    }
+
+    // Detach physical pages via MAP_FIXED anonymous replacement BEFORE releasing slot mask
+    // when a stream aborts/times out with un-notified MSG_ZEROCOPY SKBs in the kernel TCP queue!
+    // CRITICAL P0-11 INVARIANT: Any slot whose MAP_FIXED replacement fails MUST stay permanently
+    // quarantined in `quarantined_mask | busy_mask` so live DMA pages are NEVER re-leased!
+    uint32_t detach_unconfirmed_zerocopy_pages(uint32_t mask) noexcept {
+        if (mask == 0u) return 0u;
+        uint32_t detached = 0u;
+        uint32_t released_ok = 0u;
+        const uint32_t fail_sim = g_zc_fail_remap_mask_for_test.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mu);
+        for (uint32_t bit = 0u; bit < kStreamV2NumChunks; ++bit) {
+            const uint32_t bit_m = (1u << bit);
+            if ((mask & bit_m) == 0u) continue;
+            bool remap_ok = false;
+            if (base != nullptr && (fail_sim & bit_m) == 0u) {
+                uint8_t* slot_addr = base + static_cast<size_t>(bit) * kStreamV2ChunkBytes;
+                void* rep = ::mmap(
+                    slot_addr,
+                    kStreamV2ChunkBytes,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                    -1,
+                    0);
+                remap_ok = (rep != MAP_FAILED && rep == slot_addr);
+            }
+            if (remap_ok) {
+                detached++;
+                released_ok |= bit_m;
+            } else {
+                quarantined_mask |= bit_m;
+                busy_mask |= bit_m;
+            }
+        }
+        busy_mask = (busy_mask & ~released_ok) | quarantined_mask;
+        if (released_ok != 0u) {
+            cv.notify_all();
+        }
+        return detached;
+    }
+
+    void release_mask(uint32_t mask) noexcept {
+        if (mask == 0u) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            busy_mask = (busy_mask & ~mask) | quarantined_mask;
+        }
+        cv.notify_all();
+    }
+
+    uint32_t current_busy_mask() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        return busy_mask;
+    }
+
+    uint32_t current_quarantined_mask() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        return quarantined_mask;
+    }
+
+    void reset_quarantine_for_test() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            busy_mask &= ~quarantined_mask;
+            quarantined_mask = 0u;
+        }
+        cv.notify_all();
+    }
+};
+
+inline GlobalStreamStagingPoolV2& stream_staging_pool_v2() noexcept {
+    static GlobalStreamStagingPoolV2 kPoolV2;
+    return kPoolV2;
+}
+
+inline bool zc_seq_in_range(uint32_t seq, uint32_t lo, uint32_t hi) noexcept {
+    return static_cast<int32_t>(seq - lo) >= 0 && static_cast<int32_t>(hi - seq) >= 0;
+}
+
+// Per-socket `(fd, st_dev, st_ino)` SO_ZEROCOPY sequence counter registry (#538 P0-11):
+// Tracks exact monotonic kernel `sk_zckey` per live socket across keep-alive requests
+// (automatically resetting when an FD number is closed & recycled with a new inode) so
+// out-of-order first notifications (`ID 1` arriving before `ID 0`) NEVER mis-rebase!
+struct SocketZcSeqRegistry {
+    struct Entry {
+        uint64_t dev = 0ULL;
+        uint64_t ino = 0ULL;
+        uint32_t next_seq = 0u;
+        bool     so_zc_enabled = false;
+        bool     poisoned = false;
+    };
+
+    std::mutex mu;
+    std::unordered_map<int, Entry> by_fd;
+
+    static bool stat_fd_identity(int fd, uint64_t* out_dev, uint64_t* out_ino) noexcept {
+        struct stat st{};
+        if (fd < 0 || ::fstat(fd, &st) != 0) return false;
+        *out_dev = static_cast<uint64_t>(st.st_dev);
+        *out_ino = static_cast<uint64_t>(st.st_ino);
+        return true;
+    }
+
+    bool prepare_socket(int fd, int sim_mode, bool* out_need_setsockopt) {
+        *out_need_setsockopt = false;
+        uint64_t dev = 0ULL, ino = 0ULL;
+        if (!stat_fd_identity(fd, &dev, &ino)) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = by_fd.find(fd);
+        if (it == by_fd.end() || it->second.dev != dev || it->second.ino != ino) {
+            Entry e{};
+            e.dev = dev;
+            e.ino = ino;
+            e.next_seq = 0u;
+            e.so_zc_enabled = (sim_mode > 0);
+            e.poisoned = false;
+            by_fd[fd] = e;
+            *out_need_setsockopt = (sim_mode == 0);
+            return true;
+        }
+        if (it->second.poisoned) {
+            return false;
+        }
+        if (!it->second.so_zc_enabled) {
+            if (sim_mode > 0) {
+                it->second.so_zc_enabled = true;
+            } else {
+                *out_need_setsockopt = true;
+            }
+        }
+        return true;
+    }
+
+    void mark_setsockopt_ok(int fd) {
+        uint64_t dev = 0ULL, ino = 0ULL;
+        if (!stat_fd_identity(fd, &dev, &ino)) return;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = by_fd.find(fd);
+        if (it != by_fd.end() && it->second.dev == dev && it->second.ino == ino) {
+            it->second.so_zc_enabled = true;
+        }
+    }
+
+    uint32_t alloc_next_seq(int fd) {
+        std::lock_guard<std::mutex> lk(mu);
+        return by_fd[fd].next_seq++;
+    }
+
+    void poison_socket(int fd) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = by_fd.find(fd);
+        if (it != by_fd.end()) {
+            it->second.poisoned = true;
+        }
+    }
+};
+
+inline SocketZcSeqRegistry& socket_zc_seq_registry() noexcept {
+    static SocketZcSeqRegistry kReg;
+    return kReg;
+}
+
+struct ZeroCopyCompletionTracker {
+    struct PendingWave {
+        uint32_t mask = 0u;
+        std::vector<uint32_t> unacked_seqs;
+        uint32_t sim4_polls = 0u;
+    };
+
+    int      fd = -1;
+    bool     enabled = false;
+    int      sim_mode = 0;
+    uint32_t sim3_phase = 0u;
+    std::deque<PendingWave> pending;
+    DS41KvStreamV2Stats* stats = nullptr;
+
+    void try_enable(int out_fd, bool want_zc, DS41KvStreamV2Stats* st) {
+        fd = out_fd;
+        stats = st;
+        sim_mode = g_zc_sim_mode_for_test.load(std::memory_order_relaxed);
+        if (!want_zc) return;
+        bool need_sockopt = false;
+        if (!socket_zc_seq_registry().prepare_socket(out_fd, sim_mode, &need_sockopt)) {
+            if (stats) stats->zc_copy_fallbacks++;
+            return;
+        }
+        if (sim_mode > 0) {
+            enabled = true;
+            return;
+        }
+#if defined(__linux__) && defined(SO_ZEROCOPY) && defined(MSG_ZEROCOPY)
+        if (need_sockopt) {
+            int one = 1;
+            if (::setsockopt(out_fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof(one)) != 0) {
+                if (stats) stats->zc_copy_fallbacks++;
+                return;
+            }
+            socket_zc_seq_registry().mark_setsockopt_ok(out_fd);
+        }
+        enabled = true;
+#else
+        (void)need_sockopt;
+        if (stats) {
+            stats->zc_copy_fallbacks++;
+        }
+#endif
+    }
+
+    void record_wave_zc_seqs(uint32_t mask, std::vector<uint32_t>&& wave_seqs) {
+        if (mask == 0u) return;
+        if (!enabled || wave_seqs.empty()) {
+            stream_staging_pool_v2().release_mask(mask);
+            return;
+        }
+        pending.push_back(PendingWave{mask, std::move(wave_seqs)});
+    }
+
+    void apply_completion_range(uint32_t lo, uint32_t hi) noexcept {
+        if (pending.empty()) return;
+        // Exact per-sequence hole-safe erasure (#538 P0-11):
+        // Handles out-of-order notifications (`ID 1` before `ID 0`), holey partial ranges
+        // (`[12, 13]` before `[10, 11]`), and duplicate notifications in O(wave_seqs) with
+        // ZERO sequence rebasing and ZERO `seq_lo > seq_hi` wraparound loops!
+        for (auto& pw : pending) {
+            if (pw.unacked_seqs.empty()) continue;
+            size_t write_idx = 0u;
+            uint32_t newly_acked = 0u;
+            for (size_t ri = 0u; ri < pw.unacked_seqs.size(); ++ri) {
+                const uint32_t s = pw.unacked_seqs[ri];
+                if (zc_seq_in_range(s, lo, hi)) {
+                    newly_acked++;
+                } else {
+                    pw.unacked_seqs[write_idx++] = s;
+                }
+            }
+            pw.unacked_seqs.resize(write_idx);
+            if (newly_acked > 0u && stats) {
+                stats->zc_completions += newly_acked;
+            }
+        }
+        while (!pending.empty() && pending.front().unacked_seqs.empty()) {
+            uint32_t m = pending.front().mask;
+            pending.pop_front();
+            stream_staging_pool_v2().release_mask(m);
+        }
+    }
+
+    int drain_nonblocking() noexcept {
+        if (!enabled || pending.empty()) return 0;
+        if (sim_mode == 1) {
+            // Simulated in-order delayed completion: acknowledge oldest wave
+            const auto& seqs = pending.front().unacked_seqs;
+            if (!seqs.empty()) {
+                apply_completion_range(seqs.front(), seqs.back());
+            } else {
+                apply_completion_range(0u, 0u);
+            }
+            return 0;
+        }
+        if (sim_mode == 2) {
+            // Simulated stalled NIC/TCP queue: never delivers completion before deadline
+            return 0;
+        }
+        if (sim_mode == 3) {
+            // Simulated out-of-order + holey completions (#538 P0-11 repro):
+            // First call acks ONLY the tail half (e.g. ID 1 before ID 0, or [2..3] before [0..1]);
+            // second call acks the remaining low hole [0..1]!
+            const auto& seqs = pending.front().unacked_seqs;
+            if (!seqs.empty()) {
+                if ((sim3_phase++ & 1u) == 0u && seqs.size() >= 2u) {
+                    const size_t mid = seqs.size() / 2u;
+                    apply_completion_range(seqs[mid], seqs.back());
+                } else {
+                    const uint32_t s0 = seqs.front();
+                    apply_completion_range(s0, s0);
+                }
+            }
+            return 0;
+        }
+        if (sim_mode == 4) {
+            // Simulated multi-stripe asynchronous NIC DMA (#546 NEW-2 repro):
+            // First post-send nonblocking drain leaves the wave in flight (holding 8 slots!);
+            // subsequent drain / slab-pressure drain acknowledges completion!
+            auto& front_w = pending.front();
+            if (front_w.sim4_polls++ == 0u) {
+                return 0;
+            }
+            const auto& seqs = front_w.unacked_seqs;
+            if (!seqs.empty()) {
+                apply_completion_range(seqs.front(), seqs.back());
+            } else {
+                apply_completion_range(0u, 0u);
+            }
+            return 0;
+        }
+#if defined(__linux__) && defined(SO_EE_ORIGIN_ZEROCOPY)
+        for (;;) {
+            char cbuf[256];
+            struct msghdr msg{};
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+            ssize_t r = ::recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+                return -errno;
+            }
+            for (struct cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
+                if ((cm->cmsg_level == SOL_IP && cm->cmsg_type == IP_RECVERR) ||
+                    (cm->cmsg_level == SOL_IPV6 && cm->cmsg_type == IPV6_RECVERR)) {
+                    const auto* serr = reinterpret_cast<const struct sock_extended_err*>(CMSG_DATA(cm));
+                    if (serr && serr->ee_origin == SO_EE_ORIGIN_ZEROCOPY) {
+                        apply_completion_range(serr->ee_info, serr->ee_data);
+                    }
+                }
+            }
+            if (pending.empty()) break;
+        }
+#endif
+        return 0;
+    }
+
+    int wait_until_waves_below(
+        size_t max_inflight_waves,
+        std::chrono::steady_clock::time_point deadline) noexcept {
+        while (pending.size() > max_inflight_waves) {
+            (void)drain_nonblocking();
+            if (pending.size() <= max_inflight_waves) return 0;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return -ETIMEDOUT;
+            if (sim_mode == 2 || sim_mode == 3 || sim_mode == 4) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            int wait_ms = (rem_ms <= 0) ? 1 : (rem_ms > 50 ? 50 : static_cast<int>(rem_ms));
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLERR;
+            int pr = ::poll(&pfd, 1, wait_ms);
+            if (pr < 0 && errno != EINTR) return -errno;
+        }
+        return 0;
+    }
+
+    int teardown_safe(std::chrono::steady_clock::time_point deadline) noexcept {
+        int wait_rc = 0;
+        if (!pending.empty()) {
+            wait_rc = wait_until_waves_below(0u, deadline);
+        }
+        if (!pending.empty() && fd >= 0) {
+            socket_zc_seq_registry().poison_socket(fd);
+            if (wait_rc == 0) wait_rc = -ETIMEDOUT;
+        }
+        while (!pending.empty()) {
+            uint32_t m = pending.front().mask;
+            pending.pop_front();
+            uint32_t det = stream_staging_pool_v2().detach_unconfirmed_zerocopy_pages(m);
+            if (stats) stats->zc_detached_slots += det;
+        }
+        return wait_rc;
+    }
+};
+
+// Normal kernel-copy sendmsg for small stack/static framing headers (#538 P0-10):
+// NEVER sets MSG_ZEROCOPY, so stack bytes (`chunk_hdr`, `item_hdrs`, `kCrLf`, `skvb_hdr`)
+// are copied synchronously into kernel skbuff memory before `sendmsg` returns!
+static int sendmsg_copy_deadline(
+    int fd,
+    struct iovec* iov,
+    int iovcnt,
+    bool more_follows,
+    std::chrono::steady_clock::time_point deadline,
+    uint64_t* wire_sent) noexcept {
+    int cur = 0;
+    while (cur < iovcnt) {
+        while (cur < iovcnt && iov[cur].iov_len == 0) {
+            cur++;
+        }
+        if (cur >= iovcnt) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return -ETIMEDOUT;
+        }
+#if defined(MSG_NOSIGNAL)
+        int send_flags = MSG_NOSIGNAL;
+#else
+        int send_flags = 0;
+#endif
+#if defined(__linux__) && defined(MSG_MORE)
+        if (more_follows) {
+            send_flags |= MSG_MORE;
+        }
+#else
+        (void)more_follows;
+#endif
+        struct msghdr msg{};
+        msg.msg_iov = iov + cur;
+        msg.msg_iovlen = static_cast<size_t>(iovcnt - cur);
+        ssize_t n = ::sendmsg(fd, &msg, send_flags);
+        if (n < 0 && errno == ENOTSOCK) {
+            n = ::writev(fd, iov + cur, iovcnt - cur);
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                int wrc = wait_fd_writable_deadline(fd, deadline);
+                if (wrc != 0) return wrc;
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) return -EPIPE;
+        size_t advanced = static_cast<size_t>(n);
+        if (wire_sent) *wire_sent += static_cast<uint64_t>(advanced);
+        while (advanced > 0 && cur < iovcnt) {
+            if (advanced >= iov[cur].iov_len) {
+                advanced -= iov[cur].iov_len;
+                iov[cur].iov_len = 0;
+                cur++;
+            } else {
+                iov[cur].iov_base = static_cast<uint8_t*>(iov[cur].iov_base) + advanced;
+                iov[cur].iov_len -= advanced;
+                advanced = 0;
+            }
+        }
+    }
+    return 0;
+}
+
+// Payload-only MSG_ZEROCOPY sender (#538 P0-10 & P0-11):
+// `payload_ptr` MUST lie strictly inside `GlobalStreamStagingPoolV2` leased slab memory!
+static int sendmsg_zerocopy_slab_payload_deadline(
+    int fd,
+    uint8_t* payload_ptr,
+    size_t payload_len,
+    bool try_zerocopy,
+    int zc_sim_mode,
+    bool more_follows,
+    std::chrono::steady_clock::time_point deadline,
+    uint64_t* wire_sent,
+    std::vector<uint32_t>* out_zc_seqs,
+    uint32_t* out_zc_fallbacks) {
+    (void)zc_sim_mode;
+    (void)out_zc_fallbacks;
+    if (payload_len == 0u) return 0;
+
+    bool use_zc = try_zerocopy;
+    if (use_zc) {
+        std::lock_guard<std::mutex> lk(stream_staging_pool_v2().mu);
+        if (!stream_staging_pool_v2().contains_range_locked(payload_ptr, payload_len)) {
+            // Hard P0-10 safety fence: refuse MSG_ZEROCOPY on any non-slab pointer!
+            use_zc = false;
+            if (out_zc_fallbacks) (*out_zc_fallbacks)++;
+        }
+    }
+
+    size_t pos = 0u;
+    while (pos < payload_len) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return -ETIMEDOUT;
+        }
+        struct iovec iov{payload_ptr + pos, payload_len - pos};
+#if defined(MSG_NOSIGNAL)
+        int send_flags = MSG_NOSIGNAL;
+#else
+        int send_flags = 0;
+#endif
+#if defined(__linux__) && defined(MSG_MORE)
+        if (more_follows) {
+            send_flags |= MSG_MORE;
+        }
+#else
+        (void)more_follows;
+#endif
+#if defined(__linux__) && defined(MSG_ZEROCOPY)
+        if (use_zc && zc_sim_mode == 0) {
+            send_flags |= MSG_ZEROCOPY;
+        }
+#endif
+        struct msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1u;
+        ssize_t n = ::sendmsg(fd, &msg, send_flags);
+        if (n < 0 && errno == ENOTSOCK) {
+            use_zc = false;
+            n = ::write(fd, iov.iov_base, iov.iov_len);
+        }
+#if defined(__linux__) && defined(MSG_ZEROCOPY)
+        if (n < 0 && use_zc && zc_sim_mode == 0 &&
+            (errno == ENOBUFS || errno == EOPNOTSUPP || errno == ENOPROTOOPT || errno == EINVAL)) {
+            use_zc = false;
+            if (out_zc_fallbacks) (*out_zc_fallbacks)++;
+            continue;
+        }
+#endif
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                int wrc = wait_fd_writable_deadline(fd, deadline);
+                if (wrc != 0) return wrc;
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) return -EPIPE;
+        if (use_zc && out_zc_seqs) {
+            out_zc_seqs->push_back(socket_zc_seq_registry().alloc_next_seq(fd));
+        }
+        pos += static_cast<size_t>(n);
+        if (wire_sent) *wire_sent += static_cast<uint64_t>(n);
+    }
+    return 0;
+}
+
+static int emit_skvb_v2_copy_frame_deadline(
+    int fd,
+    const void* buf,
+    size_t len,
+    bool http_chunked,
+    std::chrono::steady_clock::time_point deadline,
+    uint64_t* wire_sent) noexcept {
+    if (len == 0u) return 0;
+    char chunk_hdr[24];
+    static const char kCrLf[2] = {'\r', '\n'};
+    struct iovec iovs[3]{};
+    int cnt = 0;
+    if (http_chunked) {
+        int hdr_len = std::snprintf(chunk_hdr, sizeof(chunk_hdr), "%zx\r\n", len);
+        if (hdr_len <= 0 || static_cast<size_t>(hdr_len) >= sizeof(chunk_hdr)) {
+            return -EINVAL;
+        }
+        iovs[cnt++] = iovec{chunk_hdr, static_cast<size_t>(hdr_len)};
+    }
+    iovs[cnt++] = iovec{const_cast<void*>(buf), len};
+    if (http_chunked) {
+        iovs[cnt++] = iovec{const_cast<char*>(kCrLf), 2u};
+    }
+    return sendmsg_copy_deadline(fd, iovs, cnt, /*more_follows=*/false, deadline, wire_sent);
+}
+
+static int wait_fd_readable_deadline(
+    int fd,
+    std::chrono::steady_clock::time_point deadline) noexcept {
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return -ETIMEDOUT;
+        auto rem_ms_64 = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        int wait_ms = (rem_ms_64 <= 0)
+                          ? 1
+                          : (rem_ms_64 > 60000 ? 60000 : static_cast<int>(rem_ms_64));
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (pr == 0) {
+            if (std::chrono::steady_clock::now() >= deadline) return -ETIMEDOUT;
+            continue;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return -EIO;
+        if ((pfd.revents & (POLLIN | POLLHUP)) != 0) return 0;
+    }
+}
+
+struct ChunkedFdReader {
+    int  fd = -1;
+    bool chunked = false;
+    bool eof_seen = false;
+    size_t chunk_rem = 0u;
+    uint64_t wire_read = 0ULL;
+    uint64_t max_bytes = UINT64_MAX;
+    std::chrono::steady_clock::time_point deadline;
+    uint8_t hdr_buf[128]{};
+    size_t hdr_pos = 0u;
+    size_t hdr_len = 0u;
+
+    int raw_read_some(uint8_t* dst, size_t cap, ssize_t* out_got) noexcept {
+        for (;;) {
+            if (std::chrono::steady_clock::now() >= deadline) return -ETIMEDOUT;
+            if (wire_read >= max_bytes) return -EFBIG;
+            size_t ask = std::min<size_t>(cap, static_cast<size_t>(max_bytes - wire_read));
+            ssize_t n = ::read(fd, dst, ask);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    int wrc = wait_fd_readable_deadline(fd, deadline);
+                    if (wrc != 0) return wrc;
+                    continue;
+                }
+                return -errno;
+            }
+            wire_read += static_cast<uint64_t>(n);
+            *out_got = n;
+            return 0;
+        }
+    }
+
+    int read_byte_buffered(uint8_t* out_b) noexcept {
+        if (hdr_pos < hdr_len) {
+            *out_b = hdr_buf[hdr_pos++];
+            return 0;
+        }
+        hdr_pos = 0u;
+        hdr_len = 0u;
+        ssize_t got = 0;
+        int rc = raw_read_some(hdr_buf, sizeof(hdr_buf), &got);
+        if (rc != 0) return rc;
+        if (got <= 0) return -EPIPE;
+        hdr_len = static_cast<size_t>(got);
+        *out_b = hdr_buf[hdr_pos++];
+        return 0;
+    }
+
+    int open_next_chunk() noexcept {
+        char line[64];
+        size_t lpos = 0u;
+        for (;;) {
+            uint8_t b = 0;
+            int rc = read_byte_buffered(&b);
+            if (rc != 0) return rc;
+            if (b == '\n') break;
+            if (b != '\r') {
+                if (lpos + 1u >= sizeof(line)) return -EBADMSG;
+                line[lpos++] = static_cast<char>(b);
+            }
+        }
+        line[lpos] = '\0';
+        char* semi = std::strchr(line, ';');
+        if (semi) *semi = '\0';
+        char* endp = nullptr;
+        unsigned long sz = std::strtoul(line, &endp, 16);
+        if (endp == line) return -EBADMSG;
+        chunk_rem = static_cast<size_t>(sz);
+        if (chunk_rem == 0u) {
+            // Consume trailing CRLF after 0-chunk
+            uint8_t c1 = 0, c2 = 0;
+            (void)read_byte_buffered(&c1);
+            if (c1 == '\r') (void)read_byte_buffered(&c2);
+            eof_seen = true;
+        }
+        return 0;
+    }
+
+    int read_exact(uint8_t* dst, size_t len) noexcept {
+        size_t pos = 0u;
+        while (pos < len) {
+            if (!chunked) {
+                if (hdr_pos < hdr_len) {
+                    size_t avail = std::min<size_t>(len - pos, hdr_len - hdr_pos);
+                    std::memcpy(dst + pos, hdr_buf + hdr_pos, avail);
+                    hdr_pos += avail;
+                    pos += avail;
+                    continue;
+                }
+                ssize_t got = 0;
+                int rc = raw_read_some(dst + pos, len - pos, &got);
+                if (rc != 0) return rc;
+                if (got <= 0) return -EPIPE;
+                pos += static_cast<size_t>(got);
+            } else {
+                if (eof_seen) return -EPIPE;
+                if (chunk_rem == 0u) {
+                    int rc = open_next_chunk();
+                    if (rc != 0) return rc;
+                    if (eof_seen) return -EPIPE;
+                }
+                size_t want = std::min<size_t>(len - pos, chunk_rem);
+                if (hdr_pos < hdr_len) {
+                    size_t avail = std::min<size_t>(want, hdr_len - hdr_pos);
+                    std::memcpy(dst + pos, hdr_buf + hdr_pos, avail);
+                    hdr_pos += avail;
+                    pos += avail;
+                    chunk_rem -= avail;
+                } else {
+                    ssize_t got = 0;
+                    int rc = raw_read_some(dst + pos, want, &got);
+                    if (rc != 0) return rc;
+                    if (got <= 0) return -EPIPE;
+                    pos += static_cast<size_t>(got);
+                    chunk_rem -= static_cast<size_t>(got);
+                }
+                if (chunk_rem == 0u) {
+                    uint8_t cr = 0, lf = 0;
+                    int r1 = read_byte_buffered(&cr);
+                    if (r1 != 0) return r1;
+                    if (cr == '\r') {
+                        int r2 = read_byte_buffered(&lf);
+                        if (r2 != 0 || lf != '\n') return (r2 != 0) ? r2 : -EBADMSG;
+                    } else if (cr != '\n') {
+                        return -EBADMSG;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+};
+
+}  // namespace
+
+extern "C" {
+
+uint32_t ds41_kv_stream_v2_busy_mask(void) {
+    return stream_staging_pool_v2().current_busy_mask();
+}
+
+uint32_t ds41_kv_stream_v2_quarantined_mask(void) {
+    return stream_staging_pool_v2().current_quarantined_mask();
+}
+
+void ds41_kv_stream_v2_set_zerocopy_sim_for_test(int mode) {
+    g_zc_sim_mode_for_test.store(mode, std::memory_order_relaxed);
+}
+
+void ds41_kv_stream_v2_set_fail_remap_mask_for_test(uint32_t mask) {
+    g_zc_fail_remap_mask_for_test.store(mask, std::memory_order_relaxed);
+}
+
+void ds41_kv_stream_v2_reset_quarantine_for_test(void) {
+    g_zc_fail_remap_mask_for_test.store(0u, std::memory_order_relaxed);
+    stream_staging_pool_v2().reset_quarantine_for_test();
+}
+
+int ds41_kv_ro_index_stream_skvb_v2_to_fd(
+    DS41KvRoIndex* ro,
+    int out_fd,
+    const uint8_t* keys_flat,
+    uint32_t count,
+    uint32_t max_response_bytes,
+    uint32_t timeout_ms,
+    uint32_t flags,
+    DS41KvStreamV2Stats* out_stats) {
+    // CRITICAL SINGLE-OWNER FD INVARIANT (#521 KV2):
+    // `out_fd` is borrowed for writes/errqueue polling ONLY and is NEVER closed
+    // on any success or error path.
+    DS41KvStreamV2Stats st{};
+    const bool chunked    = (flags & DS41_SKVB_V2_FLAG_HTTP_CHUNKED) != 0u;
+    const bool use_crc32c = (flags & DS41_SKVB_V2_FLAG_CRC32C) != 0u;
+    const bool want_zc    = (flags & DS41_SKVB_V2_FLAG_ZEROCOPY) != 0u;
+    const bool want_qos   = (flags & DS41_SKVB_V2_FLAG_NVME_QOS) != 0u;
+    st.crc32c_wire_active = use_crc32c ? 1u : 0u;
+    if (out_stats) *out_stats = st;
+
+    if (!ro || out_fd < 0 || (count > 0u && !keys_flat)) {
+        return -EINVAL;
+    }
+    if (count > kMaxStreamBatchKeys) {
+        return -E2BIG;
+    }
+    if (max_response_bytes < kSkvbHeaderBytes) {
+        return -ENOSPC;
+    }
+
+#if defined(SO_NOSIGPIPE)
+    {
+        int one = 1;
+        (void)::setsockopt(out_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+
+    const uint32_t eff_timeout_ms = (timeout_ms == 0u) ? 10000u : timeout_ms;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(eff_timeout_ms);
+
+    std::shared_ptr<RoIdxSnapshot> s;
+    ScopedPrivateFd ring_dup;
+    int direct = 0;
+    std::string qos_path;
+    {
+        std::lock_guard<std::mutex> lk(ro->mu);
+        ro->ensure_ring_open_locked();
+        s = ro->snap;
+        direct = ro->direct_active;
+        if (ro->ring_fd >= 0) {
+            ring_dup.fd = ::dup(ro->ring_fd);
+        }
+        if (want_qos && !ro->ring_path.empty()) {
+            const char* env_qp = std::getenv("SPARK_V080_NVME_QOS_PATH");
+            qos_path = (env_qp && env_qp[0]) ? std::string(env_qp) : (ro->ring_path + ".qos");
+        }
+    }
+
+    DS41NvmeQosHandle* qos_h = nullptr;
+    if (!qos_path.empty()) {
+        qos_h = ds41_nvme_qos_open(qos_path.c_str(), DS41_NVME_QOS_TIER1_PEER_STREAM, 2000u);
+    }
+    struct ScopedQosClose {
+        DS41NvmeQosHandle* h = nullptr;
+        ~ScopedQosClose() {
+            if (h) ds41_nvme_qos_close(h);
+        }
+    } qos_guard{qos_h};
+
+    UringRwBackend read_uring;
+    bool uring_ok = (ring_dup.fd >= 0 && read_uring.init(kStreamV2UringQd) == 0 &&
+                     UringRwBackend::kKind != 3);
+    struct ScopedUringClose {
+        UringRwBackend& ur;
+        ~ScopedUringClose() { ur.close(); }
+    } uring_guard{read_uring};
+
+    ZeroCopyCompletionTracker zc;
+    zc.try_enable(out_fd, want_zc, &st);
+
+    st.requested_keys = count;
+    const uint32_t max_items_by_hdr = static_cast<uint32_t>(
+        (max_response_bytes - kSkvbHeaderBytes) / kSkvbItemHdrBytes);
+    const uint32_t emit_count = std::min<uint32_t>(count, max_items_by_hdr);
+    st.emitted_keys = emit_count;
+    if (emit_count < count) {
+        st.truncated_by_budget = 1u;
+        st.missing_blocks += (count - emit_count);
+    }
+
+    // Emit 8-byte SKVB header (small stack buffer -> always non-zerocopy)
+    uint8_t skvb_hdr[kSkvbHeaderBytes];
+    std::memcpy(skvb_hdr, "SKVB", 4u);
+    store_u32_le(skvb_hdr + 4u, emit_count);
+    {
+        int rc = emit_skvb_v2_copy_frame_deadline(
+            out_fd, skvb_hdr, kSkvbHeaderBytes, chunked, deadline, &st.wire_bytes_sent);
+        if (rc != 0) {
+            zc.teardown_safe(deadline);
+            if (out_stats) *out_stats = st;
+            return rc;
+        }
+    }
+
+    uint64_t used_budget = kSkvbHeaderBytes;
+    uint32_t idx = 0u;
+    while (idx < emit_count) {
+        // Opportunistically harvest any already-arrived ZC completions, then bound
+        // concurrent in-flight zero-copy waves on this stream to <= 1 (ping-pong).
+        (void)zc.drain_nonblocking();
+        int zc_wrc = zc.wait_until_waves_below(1u, deadline);
+        if (zc_wrc != 0) {
+            zc.teardown_safe(deadline);
+            if (out_stats) *out_stats = st;
+            return zc_wrc;
+        }
+
+        struct WaveCand {
+            const uint8_t* key32 = nullptr;
+            const PersistedIdxRecord* rec = nullptr;
+            uint32_t chunks_needed = 0u;
+            uint8_t* slot_ptr = nullptr;
+            uint32_t slot_mask = 0u;
+            bool     read_ok = false;
+        };
+
+        std::vector<WaveCand> wave;
+        wave.reserve(kStreamV2WaveBlocks);
+        uint32_t max_chunks_needed = 1u;
+        uint32_t hit_cands = 0u;
+
+        while (idx + wave.size() < emit_count && wave.size() < kStreamV2WaveBlocks) {
+            const uint32_t cur_i = idx + static_cast<uint32_t>(wave.size());
+            const uint8_t* key32 = keys_flat + static_cast<size_t>(cur_i) * DS41_KV_KEY_BYTES;
+            const uint64_t reserved_tail =
+                static_cast<uint64_t>(emit_count - 1u - cur_i) * kSkvbItemHdrBytes;
+            const PersistedIdxRecord* rec =
+                (s && s->num_entries > 0u && ring_dup.fd >= 0) ? s->find_key(key32) : nullptr;
+
+            WaveCand wc{};
+            wc.key32 = key32;
+            if (rec != nullptr &&
+                rec->payload_bytes > 0u &&
+                rec->aligned_bytes >= rec->payload_bytes &&
+                rec->aligned_bytes <= kStreamV2SlabBytes &&
+                (rec->offset % s->block_align) == 0u &&
+                (rec->aligned_bytes % s->block_align) == 0u &&
+                rec->offset + rec->aligned_bytes <= s->capacity_bytes) {
+                const uint64_t needed_budget =
+                    kSkvbItemHdrBytes + static_cast<uint64_t>(rec->payload_bytes);
+                if (used_budget + needed_budget + reserved_tail <= max_response_bytes) {
+                    uint32_t ch = static_cast<uint32_t>(
+                        (rec->aligned_bytes + kStreamV2ChunkBytes - 1u) / kStreamV2ChunkBytes);
+                    // Group uniform-chunk blocks in the same wave; split oversized SWA blocks solo
+                    if (!wave.empty() && ch > 1u) {
+                        break;
+                    }
+                    wc.rec = rec;
+                    wc.chunks_needed = ch;
+                    max_chunks_needed = std::max<uint32_t>(max_chunks_needed, ch);
+                    used_budget += needed_budget;
+                    hit_cands++;
+                    wave.push_back(wc);
+                    if (ch > 1u) break;
+                    continue;
+                } else {
+                    st.truncated_by_budget = 1u;
+                }
+            }
+            used_budget += kSkvbItemHdrBytes;
+            wave.push_back(wc);
+        }
+
+        uint32_t wave_mask = 0u;
+        if (hit_cands > 0u) {
+            uint8_t* ptrs[kStreamV2WaveBlocks]{};
+            uint32_t masks[kStreamV2WaveBlocks]{};
+            uint32_t got_slots = 0u;
+            int arc = 0;
+            if (!zc.pending.empty()) {
+                // CRITICAL NEW-2 INVARIANT (#546): NEVER block on `GlobalStreamStagingPoolV2::cv`
+                // while holding un-drained zero-copy slots in `zc.pending`! Under 3-stripe x 8-slot
+                // slab saturation (`24/24` slots busy), probe non-blockingly first and drain our own
+                // outstanding ZC wave (`wait_until_waves_below(0u)`) BEFORE blocking on `cv`!
+                arc = stream_staging_pool_v2().acquire_slots(
+                    max_chunks_needed,
+                    hit_cands,
+                    deadline,
+                    ptrs,
+                    masks,
+                    &got_slots,
+                    &wave_mask,
+                    /*nonblocking_only=*/true);
+                if (arc == -EAGAIN) {
+                    int drain_rc = zc.wait_until_waves_below(0u, deadline);
+                    if (drain_rc != 0) {
+                        zc.teardown_safe(deadline);
+                        if (out_stats) *out_stats = st;
+                        return drain_rc;
+                    }
+                    arc = stream_staging_pool_v2().acquire_slots(
+                        max_chunks_needed,
+                        hit_cands,
+                        deadline,
+                        ptrs,
+                        masks,
+                        &got_slots,
+                        &wave_mask,
+                        /*nonblocking_only=*/false);
+                }
+            } else {
+                arc = stream_staging_pool_v2().acquire_slots(
+                    max_chunks_needed,
+                    hit_cands,
+                    deadline,
+                    ptrs,
+                    masks,
+                    &got_slots,
+                    &wave_mask,
+                    /*nonblocking_only=*/false);
+            }
+            if (arc != 0) {
+                zc.teardown_safe(deadline);
+                if (out_stats) *out_stats = st;
+                return arc;
+            }
+            // If fewer slots were immediately free than hit_cands, trim wave cleanly to fit!
+            if (got_slots < hit_cands) {
+                uint32_t assigned = 0u;
+                size_t trim_len = 0u;
+                uint64_t refund_budget = 0ULL;
+                for (size_t wi = 0; wi < wave.size(); ++wi) {
+                    if (wave[wi].rec != nullptr) {
+                        if (assigned < got_slots) {
+                            wave[wi].slot_ptr = ptrs[assigned];
+                            wave[wi].slot_mask = masks[assigned];
+                            assigned++;
+                            trim_len = wi + 1u;
+                        } else {
+                            // Refund budget for deferred tail items
+                            for (size_t rj = wi; rj < wave.size(); ++rj) {
+                                refund_budget += (wave[rj].rec != nullptr)
+                                                     ? (kSkvbItemHdrBytes + wave[rj].rec->payload_bytes)
+                                                     : kSkvbItemHdrBytes;
+                            }
+                            wave.resize(trim_len);
+                            break;
+                        }
+                    } else {
+                        trim_len = wi + 1u;
+                    }
+                }
+                used_budget -= refund_budget;
+                hit_cands = got_slots;
+            } else {
+                uint32_t assigned = 0u;
+                for (auto& wc : wave) {
+                    if (wc.rec != nullptr) {
+                        wc.slot_ptr = ptrs[assigned];
+                        wc.slot_mask = masks[assigned];
+                        assigned++;
+                    }
+                }
+            }
+
+            // Submit batched `io_uring` QD8 read wave (with automatic synchronous `pread` fallback!)
+            std::vector<RwOpState> read_ops;
+            read_ops.reserve(hit_cands);
+            for (const auto& wc : wave) {
+                if (wc.rec != nullptr && wc.slot_ptr != nullptr) {
+                    read_ops.push_back(
+                        RwOpState{wc.rec->offset, wc.slot_ptr, wc.rec->aligned_bytes, 0u});
+                }
+            }
+            int qos_stream_rc = 1;
+            if (!qos_path.empty()) {
+                if (qos_h == nullptr) {
+                    qos_stream_rc = -ENOLCK;
+                } else {
+                    const uint32_t req_ops = static_cast<uint32_t>(read_ops.size());
+                    qos_stream_rc = ds41_nvme_qos_enter(qos_h, req_ops);
+                    uint32_t waited_us = 0u;
+                    while (qos_stream_rc == -EBUSY &&
+                           waited_us < 5000u &&
+                           std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                        waited_us += 200u;
+                        qos_stream_rc = ds41_nvme_qos_enter(qos_h, req_ops);
+                    }
+                }
+            }
+            // #566 #9 Fix: Only submit NVMe read I/O when QoS is disabled OR admission succeeded (`> 0`);
+            // on persistent `-EBUSY`/`-ENOLCK`, leave `wc.read_ok = false` so framing emits clean 41B misses!
+            if (qos_path.empty() || qos_stream_rc > 0) {
+                bool did_uring = false;
+                int rrc = -ENOSYS;
+                if (uring_ok && read_ops.size() > 1u) {
+                    uint64_t rb = 0;
+                    rrc = read_uring.run_ops(
+                        ring_dup.fd, read_ops, kStreamV2UringQd, /*is_write=*/false, &rb);
+                    if (rrc == 0) {
+                        did_uring = true;
+                        st.uring_waves++;
+                    } else {
+                        if (read_uring.aborted_inflight()) {
+                            read_uring.close();
+                            uring_ok = false;
+                        }
+                    }
+                }
+                if (!did_uring) {
+                    st.sync_pread_fallbacks++;
+                    rrc = 0;
+                    for (auto& wc : wave) {
+                        if (wc.rec != nullptr && wc.slot_ptr != nullptr) {
+                            int prc = pread_exact_eintr(
+                                ring_dup.fd, wc.slot_ptr, wc.rec->aligned_bytes, wc.rec->offset);
+                            wc.read_ok = (prc == 0);
+                        }
+                    }
+                } else {
+                    for (auto& wc : wave) {
+                        if (wc.rec != nullptr && wc.slot_ptr != nullptr) {
+                            wc.read_ok = true;
+                        }
+                    }
+                }
+                if (!qos_path.empty() && qos_stream_rc > 0) {
+                    ds41_nvme_qos_exit(qos_h, static_cast<uint32_t>(read_ops.size()));
+                }
+            }
+
+#if defined(__linux__)
+            if (!direct) {
+                for (const auto& wc : wave) {
+                    if (wc.rec != nullptr && wc.read_ok) {
+                        (void)::posix_fadvise(
+                            ring_dup.fd,
+                            static_cast<off_t>(wc.rec->offset),
+                            static_cast<off_t>(wc.rec->aligned_bytes),
+                            POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+#else
+            (void)direct;
+#endif
+        }
+
+        // Verify hardware `__crc32cd` Castagnoli CRC32C BEFORE publishing any item in this wave.
+        // CRITICAL P0-10 INVARIANT: Stack-backed framing (`chunk_hdr`, `item_hdrs`, `kCrLf`) is
+        // ALWAYS sent via normal kernel-copy `sendmsg_copy_deadline` (NEVER `MSG_ZEROCOPY`),
+        // while `MSG_ZEROCOPY` is used STRICTLY for leased `GlobalStreamStagingPoolV2` payload
+        // pages (`wc.slot_ptr`), retained until `SO_EE_ORIGIN_ZEROCOPY` acknowledges every seq!
+        uint8_t item_hdrs[kStreamV2WaveBlocks][kSkvbItemHdrBytes]{};
+        uint8_t* item_payload_ptrs[kStreamV2WaveBlocks]{};
+        uint32_t item_payload_lens[kStreamV2WaveBlocks]{};
+        size_t total_wave_bytes = 0u;
+        bool wave_has_payload = false;
+
+        for (size_t wi = 0; wi < wave.size(); ++wi) {
+            auto& wc = wave[wi];
+            uint8_t* hdr = item_hdrs[wi];
+            std::memset(hdr, 0, kSkvbItemHdrBytes);
+            std::memcpy(hdr, wc.key32, DS41_KV_KEY_BYTES);
+            total_wave_bytes += kSkvbItemHdrBytes;
+
+            if (wc.rec != nullptr && wc.read_ok &&
+                crc32c_compute(wc.slot_ptr, wc.rec->payload_bytes) == wc.rec->crc32c) {
+                const uint32_t wire_crc = use_crc32c
+                                              ? wc.rec->crc32c
+                                              : ieee_crc32_compute(wc.slot_ptr, wc.rec->payload_bytes);
+                hdr[32] = 1u;
+                store_u32_le(hdr + 33u, wire_crc);
+                store_u32_le(hdr + 37u, wc.rec->payload_bytes);
+                item_payload_ptrs[wi] = wc.slot_ptr;
+                item_payload_lens[wi] = wc.rec->payload_bytes;
+                total_wave_bytes += wc.rec->payload_bytes;
+                wave_has_payload = true;
+                st.found_blocks++;
+                st.payload_bytes_sent += wc.rec->payload_bytes;
+            } else {
+                if (wc.rec != nullptr) {
+                    if (wc.read_ok) st.crc_failures++;
+                    // Refund the unused payload budget when downgraded to a 41B miss record
+                    used_budget -= wc.rec->payload_bytes;
+                }
+                st.missing_blocks++;
+            }
+        }
+
+        std::vector<uint32_t> wave_zc_seqs;
+        int wrc = 0;
+        if (!zc.enabled || !wave_has_payload) {
+            // Non-zerocopy wave: coalesce entire wave (chunk_hdr + item_hdrs + payloads + CRLF)
+            // into one normal kernel-copy sendmsg!
+            std::vector<struct iovec> copy_iovs;
+            copy_iovs.reserve(wave.size() * 2u + 2u);
+            char chunk_hdr[24];
+            static const char kCrLf[2] = {'\r', '\n'};
+            if (chunked) {
+                int hdr_len = std::snprintf(chunk_hdr, sizeof(chunk_hdr), "%zx\r\n", total_wave_bytes);
+                if (hdr_len <= 0 || static_cast<size_t>(hdr_len) >= sizeof(chunk_hdr)) {
+                    wrc = -EINVAL;
+                } else {
+                    copy_iovs.push_back(iovec{chunk_hdr, static_cast<size_t>(hdr_len)});
+                }
+            }
+            if (wrc == 0) {
+                for (size_t wi = 0; wi < wave.size(); ++wi) {
+                    copy_iovs.push_back(iovec{item_hdrs[wi], kSkvbItemHdrBytes});
+                    if (item_payload_lens[wi] > 0u) {
+                        copy_iovs.push_back(iovec{item_payload_ptrs[wi], item_payload_lens[wi]});
+                    }
+                }
+                if (chunked) {
+                    copy_iovs.push_back(iovec{const_cast<char*>(kCrLf), 2u});
+                }
+                wrc = sendmsg_copy_deadline(
+                    out_fd,
+                    copy_iovs.data(),
+                    static_cast<int>(copy_iovs.size()),
+                    /*more_follows=*/false,
+                    deadline,
+                    &st.wire_bytes_sent);
+            }
+        } else {
+            // Zero-copy wave (#538 P0-10):
+            // 1. Copy-send chunk header + coalesced 41B item headers (MSG_MORE, NO MSG_ZEROCOPY)
+            // 2. MSG_ZEROCOPY send ONLY leased `GlobalStreamStagingPoolV2` payload buffers
+            // 3. Copy-send any trailing miss headers + "\r\n" chunk delimiter (NO MSG_ZEROCOPY)
+            wave_zc_seqs.reserve(wave.size());
+            char chunk_hdr[24];
+            int chunk_hdr_len = 0;
+            if (chunked) {
+                chunk_hdr_len = std::snprintf(chunk_hdr, sizeof(chunk_hdr), "%zx\r\n", total_wave_bytes);
+                if (chunk_hdr_len <= 0 || static_cast<size_t>(chunk_hdr_len) >= sizeof(chunk_hdr)) {
+                    wrc = -EINVAL;
+                }
+            }
+            std::vector<struct iovec> pending_hdr_iovs;
+            pending_hdr_iovs.reserve(kStreamV2WaveBlocks + 2u);
+            if (wrc == 0 && chunked) {
+                pending_hdr_iovs.push_back(iovec{chunk_hdr, static_cast<size_t>(chunk_hdr_len)});
+            }
+
+            for (size_t wi = 0; wi < wave.size() && wrc == 0; ++wi) {
+                pending_hdr_iovs.push_back(iovec{item_hdrs[wi], kSkvbItemHdrBytes});
+                if (item_payload_lens[wi] > 0u) {
+                    wrc = sendmsg_copy_deadline(
+                        out_fd,
+                        pending_hdr_iovs.data(),
+                        static_cast<int>(pending_hdr_iovs.size()),
+                        /*more_follows=*/true,
+                        deadline,
+                        &st.wire_bytes_sent);
+                    pending_hdr_iovs.clear();
+                    if (wrc != 0) break;
+
+                    const bool has_more_in_wave = chunked || (wi + 1u < wave.size());
+                    wrc = sendmsg_zerocopy_slab_payload_deadline(
+                        out_fd,
+                        item_payload_ptrs[wi],
+                        item_payload_lens[wi],
+                        /*try_zerocopy=*/true,
+                        zc.sim_mode,
+                        /*more_follows=*/has_more_in_wave,
+                        deadline,
+                        &st.wire_bytes_sent,
+                        &wave_zc_seqs,
+                        &st.zc_copy_fallbacks);
+                }
+            }
+            static const char kCrLf[2] = {'\r', '\n'};
+            if (wrc == 0 && chunked) {
+                pending_hdr_iovs.push_back(iovec{const_cast<char*>(kCrLf), 2u});
+            }
+            if (wrc == 0 && !pending_hdr_iovs.empty()) {
+                wrc = sendmsg_copy_deadline(
+                    out_fd,
+                    pending_hdr_iovs.data(),
+                    static_cast<int>(pending_hdr_iovs.size()),
+                    /*more_follows=*/false,
+                    deadline,
+                    &st.wire_bytes_sent);
+            }
+        }
+
+        st.zc_sends += static_cast<uint32_t>(wave_zc_seqs.size());
+        if (wave_mask != 0u) {
+            zc.record_wave_zc_seqs(wave_mask, std::move(wave_zc_seqs));
+        }
+        if (wrc != 0) {
+            zc.teardown_safe(deadline);
+            if (out_stats) *out_stats = st;
+            return wrc;
+        }
+        (void)zc.drain_nonblocking();
+        idx += static_cast<uint32_t>(wave.size());
+    }
+
+    if (chunked) {
+        static const char kEndChunk[5] = {'0', '\r', '\n', '\r', '\n'};
+        struct iovec end_iov{const_cast<char*>(kEndChunk), sizeof(kEndChunk)};
+        int wrc = sendmsg_copy_deadline(
+            out_fd, &end_iov, 1, /*more_follows=*/false, deadline, &st.wire_bytes_sent);
+        if (wrc != 0) {
+            zc.teardown_safe(deadline);
+            if (out_stats) *out_stats = st;
+            return wrc;
+        }
+    }
+
+    int td_rc = zc.teardown_safe(deadline);
+    if (out_stats) *out_stats = st;
+    return td_rc;
+}
+
+int ds41_kv_recv_skvb_from_fd(
+    int sock_fd,
+    DS41KvRecvItem* items,
+    uint32_t max_items,
+    uint32_t use_crc32c,
+    uint32_t http_chunked,
+    uint32_t max_response_bytes,
+    uint32_t timeout_ms,
+    uint32_t* out_emitted_items,
+    uint32_t* out_crc_errors) {
+    // Borrows `sock_fd` for reads ONLY; NEVER closes `sock_fd`!
+    if (out_emitted_items) *out_emitted_items = 0u;
+    if (out_crc_errors) *out_crc_errors = 0u;
+    if (sock_fd < 0 || (max_items > 0u && !items) || max_response_bytes < kSkvbHeaderBytes) {
+        return -EINVAL;
+    }
+
+    const uint32_t eff_timeout_ms = (timeout_ms == 0u) ? 10000u : timeout_ms;
+    ChunkedFdReader rdr{};
+    rdr.fd = sock_fd;
+    rdr.chunked = (http_chunked != 0u);
+    rdr.max_bytes = max_response_bytes;
+    rdr.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_timeout_ms);
+
+    uint8_t hdr[kSkvbHeaderBytes];
+    int rc = rdr.read_exact(hdr, sizeof(hdr));
+    if (rc != 0) return rc;
+    if (std::memcmp(hdr, "SKVB", 4u) != 0) return -EBADMSG;
+    uint32_t count = static_cast<uint32_t>(hdr[4]) |
+                     (static_cast<uint32_t>(hdr[5]) << 8) |
+                     (static_cast<uint32_t>(hdr[6]) << 16) |
+                     (static_cast<uint32_t>(hdr[7]) << 24);
+    if (count > kMaxStreamBatchKeys || count > max_items) {
+        return -E2BIG;
+    }
+    if (out_emitted_items) *out_emitted_items = count;
+
+    uint32_t crc_errs = 0u;
+    uint8_t drain_buf[16384];
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t ihdr[kSkvbItemHdrBytes];
+        rc = rdr.read_exact(ihdr, sizeof(ihdr));
+        if (rc != 0) return rc;
+        const uint8_t found = ihdr[32];
+        const uint32_t exp_crc = static_cast<uint32_t>(ihdr[33]) |
+                                 (static_cast<uint32_t>(ihdr[34]) << 8) |
+                                 (static_cast<uint32_t>(ihdr[35]) << 16) |
+                                 (static_cast<uint32_t>(ihdr[36]) << 24);
+        const uint32_t plen = static_cast<uint32_t>(ihdr[37]) |
+                              (static_cast<uint32_t>(ihdr[38]) << 8) |
+                              (static_cast<uint32_t>(ihdr[39]) << 16) |
+                              (static_cast<uint32_t>(ihdr[40]) << 24);
+
+        // Match item slot by exact 32-byte key (falling back to index i if key table wasn't prefilled)
+        DS41KvRecvItem* target = nullptr;
+        if (std::memcmp(items[i].key, ihdr, DS41_KV_KEY_BYTES) == 0) {
+            target = &items[i];
+        } else {
+            for (uint32_t j = 0; j < max_items; ++j) {
+                if (std::memcmp(items[j].key, ihdr, DS41_KV_KEY_BYTES) == 0) {
+                    target = &items[j];
+                    break;
+                }
+            }
+        }
+
+        if (!found || plen == 0u) {
+            if (plen > 0u) {
+                size_t rem = plen;
+                while (rem > 0u) {
+                    size_t step = std::min<size_t>(rem, sizeof(drain_buf));
+                    rc = rdr.read_exact(drain_buf, step);
+                    if (rc != 0) return rc;
+                    rem -= step;
+                }
+            }
+            if (target) {
+                target->found = 0u;
+                target->verified = 0u;
+                target->actual_len = 0u;
+            }
+            continue;
+        }
+
+        if (!target || target->dst_ptr == 0ULL || plen > target->dst_cap) {
+            size_t rem = plen;
+            while (rem > 0u) {
+                size_t step = std::min<size_t>(rem, sizeof(drain_buf));
+                rc = rdr.read_exact(drain_buf, step);
+                if (rc != 0) return rc;
+                rem -= step;
+            }
+            if (target) {
+                target->found = 1u;
+                target->verified = 0u;
+                target->crc_error = 1u;
+            }
+            crc_errs++;
+            continue;
+        }
+
+        auto* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(target->dst_ptr));
+        rc = rdr.read_exact(dst, plen);
+        if (rc != 0) return rc;
+
+        // Unconditional CRC verification BEFORE marking verified=1 (P0-6 + #521 KV2 __crc32cd)!
+        const uint32_t got_crc = (use_crc32c != 0u)
+                                     ? crc32c_compute(dst, plen)
+                                     : ieee_crc32_compute(dst, plen);
+        target->found = 1u;
+        target->actual_len = plen;
+        if (got_crc == exp_crc) {
+            target->verified = 1u;
+            target->crc_error = 0u;
+        } else {
+            std::memset(dst, 0, plen);
+            target->verified = 0u;
+            target->crc_error = 1u;
+            crc_errs++;
+        }
+    }
+
+    // Drain final 0-length chunk trailer if HTTP chunked so keep-alive socket stays clean!
+    if (rdr.chunked && !rdr.eof_seen) {
+        rc = rdr.open_next_chunk();
+        if (rc != 0) return rc;
+    }
+
+    if (out_crc_errors) *out_crc_errors = crc_errs;
     return 0;
 }
 

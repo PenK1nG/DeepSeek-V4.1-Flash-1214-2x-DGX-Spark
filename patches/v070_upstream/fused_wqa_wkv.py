@@ -80,6 +80,99 @@ def _v070_wqa_mesh_enabled() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _v071_eager_diag_enabled() -> bool:
+    raw = os.environ.get("SPARK_V071_EAGER_DIAG", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+@dataclass
+class V071EagerDiagStats:
+    """Zero-sync host-side eager attention/indexer diagnostic counters."""
+
+    eager_calls: int = 0
+    captured_calls: int = 0
+    decode_mode_calls: int = 0
+    extend_mode_calls: int = 0
+    inline_mqa_calls: int = 0
+    tiled_extend_calls: int = 0
+    tp_index_split_calls: int = 0
+    unsplit_index_calls: int = 0
+    sp_full_index_calls: int = 0
+    last_record: dict[str, object] | None = None
+
+
+_V071_EAGER_DIAG_STATS = V071EagerDiagStats()
+
+
+def get_v071_eager_diag_stats() -> V071EagerDiagStats:
+    return _V071_EAGER_DIAG_STATS
+
+
+def reset_v071_eager_diag_stats() -> None:
+    global _V071_EAGER_DIAG_STATS
+    _V071_EAGER_DIAG_STATS = V071EagerDiagStats()
+
+
+def _record_v071_eager_diag(
+    attn_self,
+    *,
+    entry: str,
+    mode: str,
+    rows: int,
+    decode_rows: int,
+    swa,
+    metadata,
+    index_query,
+    sp_full: bool,
+) -> None:
+    capturing = bool(torch.cuda.is_current_stream_capturing())
+    stats = _V071_EAGER_DIAG_STATS
+    if capturing:
+        stats.captured_calls += 1
+    else:
+        stats.eager_calls += 1
+    if mode == "decode":
+        stats.decode_mode_calls += 1
+    else:
+        stats.extend_mode_calls += 1
+    if entry == "forward_mqa":
+        stats.inline_mqa_calls += 1
+    else:
+        stats.tiled_extend_calls += 1
+
+    split_active = False
+    max_seq_len = 0
+    if getattr(attn_self, "indexer", None) is not None and index_query is not None:
+        if len(index_query) >= 2:
+            split_active = index_query[-2] is not None
+        if sp_full:
+            stats.sp_full_index_calls += 1
+        elif split_active:
+            stats.tp_index_split_calls += 1
+        else:
+            stats.unsplit_index_calls += 1
+        try:
+            k_prefix = attn_self.indexer.k_cache.prefix
+            if isinstance(metadata, dict) and k_prefix in metadata:
+                im = attn_self._query_metadata(metadata[k_prefix])
+                max_seq_len = int(getattr(im, "max_seq_len", 0) or 0)
+        except Exception:
+            max_seq_len = 0
+
+    stats.last_record = {
+        "layer_id": int(getattr(attn_self, "layer_id", -1)),
+        "entry": entry,
+        "mode": mode,
+        "rows": int(rows),
+        "decode_rows": int(decode_rows),
+        "capturing": capturing,
+        "swa_is_decode": bool(getattr(swa, "is_decode", False)),
+        "split_active": split_active,
+        "sp_full": bool(sp_full),
+        "max_seq_len": max_seq_len,
+    }
+
+
 @dataclass(frozen=True)
 class _NegotiatedWqaMeshPlan:
     """TP-wide pre-capture negotiated plan for ``SPARK_V070_WQA_MESH=1``."""
@@ -4019,203 +4112,47 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 aux, q, positions, swa, metadata, rows, decode_rows, pad_mask
             )
 
-        if self.indexer is not None:
-            index_mode = "decode" if mode == "decode" else "prefill"
-            *query, split, reference = index_query
-            im = self._query_metadata(metadata[self.indexer.k_cache.prefix])
-            im_lengths = (
-                self._masked_cache_lengths(im.cache_lengths, pad_mask, rows)
-                if pad_mask is not None
-                else im.cache_lengths
+        if _v071_eager_diag_enabled():
+            _record_v071_eager_diag(
+                self,
+                entry="forward_mqa",
+                mode=mode,
+                rows=rows,
+                decode_rows=decode_rows,
+                swa=swa,
+                metadata=metadata,
+                index_query=index_query,
+                sp_full=sp_full,
             )
-            score_width = None
-            if (
-                mode == "extend"
-                and self.layer_id <= self.candidate_source_layer
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                score_width = min(
-                    self._index_width * self._index_page,
-                    max(1, cdiv(im.max_seq_len, self.compress_ratio or 1)),
+
+        if self.indexer is not None:
+            if sp_full:
+                gathered_selected, wait_selected, pending_aux = self._run_indexer(
+                    mode,
+                    rows,
+                    decode_rows,
+                    device,
+                    metadata,
+                    index_query,
+                    pad_mask,
+                    pending_aux,
+                    issue_pending_aux,
+                    sp_full=True,
+                    local_start=local_start,
+                    local_real=local_real,
                 )
-            chunk_rows = self.DECODE_CHUNK if mode == "decode" else self.INDEX_CHUNK
-            index_pages = self._index_pages
-            if (
-                mode == "extend"
-                and score_width is not None
-                and score_width <= 16384
-                and self._short_index_shape is not None
-            ):
-                index_mode = "prefill_short"
-                chunk_rows = self._short_index_shape[0]
-                index_pages = self._short_index_pages
-            rest = (index_mode, chunk_rows, index_pages, score_width)
-            decode = ("decode", self.DECODE_CHUNK, self._index_pages, None)
-
-            def select(query, first, selected):
-                # Decode requests' rows (global rows below decode_rows) take the
-                # decode index mode, as in a step of decode requests alone.
-                count = query[0].shape[0]
-                cut = min(max(decode_rows - first, 0), count)
-                if cut:
-                    keep = (
-                        cut == count
-                        or rest[2] is not decode[2]
-                        or first + count <= decode[2].shape[0]
-                    )
-                    select_rows(
-                        [t[:cut] for t in query],
-                        first,
-                        selected[:cut],
-                        decode,
-                        keep=keep,
-                    )
-                if cut < count:
-                    select_rows(
-                        [t[cut:] for t in query],
-                        first + cut,
-                        selected[cut:],
-                        rest,
-                    )
-
-            def select_rows(query, first, selected, params, keep=True):
-                # Query rows start at global row `first`; metadata and
-                # candidates are indexed by global row, `selected` by query row.
-                index_mode, chunk_rows, index_pages, score_width = params
-                index_width = index_pages.shape[1]
-                iq_data, iq_scale, iw = query
-                index_rows = iq_data.shape[0]
-                buf = (
-                    index_pages[first:]
-                    if first and first + index_rows <= index_pages.shape[0]
-                    else index_pages
-                )
-                for offset in range(0, index_rows, chunk_rows):
-                    end = min(offset + chunk_rows, index_rows)
-                    count = end - offset
-                    row, row_end = first + offset, first + end
-                    from spark_ds41.tilelang import (
-                        metadata as tl_metadata,
-                    )
-
-                    page_table = None
-                    cacheable = (
-                        index_rows <= chunk_rows
-                        and first + index_rows <= index_pages.shape[0]
-                        and reference is None
-                    )
-                    if cacheable:
-                        key = (id(im), row, count, index_width, self._index_page)
-                        shared = get_forward_context().__dict__.setdefault(
-                            "_ds41_index_pages", {}
-                        )
-                        entry = shared.get(key)
-                        if entry is not None and entry[0] is im:
-                            page_table = entry[1]
-                    if page_table is None:
-                        tl_metadata.pages(
-                            im.req_id_per_token,
-                            im_lengths,
-                            im.block_table,
-                            buf,
-                            row,
-                            count,
-                            min(im.block_table.shape[1], index_width),
-                            page=self._index_page,
-                        )
-                        page_table = buf[:count]
-                        if cacheable and keep:
-                            shared[key] = (im, page_table)
-                    candidate_args = {}
-                    if self.layer_id == self.candidate_source_layer:
-                        candidate_args = dict(
-                            candidate_output=self._candidates[row:row_end],
-                            candidate_output_lengths=self._candidate_lens[row:row_end],
-                        )
-                    elif self.layer_id > self.candidate_source_layer:
-                        source = self._context[
-                            _source(self.prefix, self.candidate_source_layer)
-                        ]
-                        candidate_args = dict(
-                            candidate_indices=source._candidates[row:row_end],
-                            candidate_lengths=source._candidate_lens[row:row_end],
-                        )
-                    issue_pending_aux()
-                    self._index_chunk(
-                        index_mode,
-                        count,
-                        q_mxfp4=iq_data[offset:end],
-                        q_scales=iq_scale[offset:end],
-                        query_weights=iw[offset:end],
-                        page_table=page_table,
-                        cache_lengths=im_lengths[row:row_end],
-                        score_width=score_width,
-                        output_indices=selected[offset:end],
-                        **candidate_args,
-                    )
-
-            if split is None:
-                select(query, 0, self.topk_indices_buffer)
-                issue_pending_aux()
-                if pending_aux is not None:
-                    torch.cuda.current_stream(device).wait_stream(pending_aux)
-                    pending_aux = None
-            elif sp_full:
-                # Encoder SP full-head steps keep top-k strictly rank-local:
-                # downstream encoder layers sharing this index source read only
-                # their own [local_start, local_start + local_real) rows.
-                select(
-                    query,
-                    local_start,
-                    self.topk_indices_buffer[local_start : local_start + local_real],
-                )
-                issue_pending_aux()
             else:
-                real = split.real_rows
-                local = slice(split.start, split.start + real)
-                selected = torch.empty(
-                    (split.local_rows, 512), dtype=torch.int32, device=device
+                gathered_selected, wait_selected, pending_aux = self._run_indexer(
+                    mode,
+                    rows,
+                    decode_rows,
+                    device,
+                    metadata,
+                    index_query,
+                    pad_mask,
+                    pending_aux,
+                    issue_pending_aux,
                 )
-                owns_candidates = self.layer_id == self.candidate_source_layer
-                expected = repeat = expected_candidates = None
-                if reference is not None:
-                    # Sentinels make unwritten rows visible to the comparison.
-                    self.topk_indices_buffer[:rows].fill_(-2)
-                    if owns_candidates:
-                        self._candidates[:rows].fill_(-2)
-                        self._candidate_lens[:rows].fill_(-2)
-                    select(reference, 0, self.topk_indices_buffer)
-                    expected = self.topk_indices_buffer[local].clone()
-                    if owns_candidates:
-                        expected_candidates = (
-                            self._candidates[local].clone(),
-                            self._candidate_lens[local].clone(),
-                        )
-                    # A second full-row run measures the top-k's own spread.
-                    repeat = torch.full(
-                        (rows, 512), -2, dtype=torch.int32, device=device
-                    )
-                    select(reference, 0, repeat)
-                    repeat = repeat[local]
-                    selected.fill_(-2)
-                    if owns_candidates:
-                        self._candidates[local].fill_(-2)
-                        self._candidate_lens[local].fill_(-2)
-                select(query, split.start, selected)
-                issue_pending_aux()
-                if reference is not None:
-                    self._check_index_split(
-                        split, selected, expected, repeat, expected_candidates
-                    )
-                    self.topk_indices_buffer[:rows].copy_(split.gather(selected))
-                elif hasattr(split, "gather_many_async") and getattr(
-                    split, "can_gather_async", lambda *_: False
-                )(device):
-                    (gathered_selected,), wait_selected = split.gather_many_async(
-                        selected
-                    )
-                else:
-                    self.topk_indices_buffer[:rows].copy_(split.gather(selected))
 
         if pending_aux is not None:
             issue_pending_aux()
@@ -4491,6 +4428,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         pad_mask,
         pending_aux,
         issue_pending_aux,
+        *,
+        sp_full: bool = False,
+        local_start: int = 0,
+        local_real: int = 0,
     ):
         gathered_selected = None
         wait_selected = None
@@ -4634,6 +4575,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             if pending_aux is not None:
                 torch.cuda.current_stream(device).wait_stream(pending_aux)
                 pending_aux = None
+        elif sp_full:
+            # Encoder SP full-head steps keep top-k strictly rank-local:
+            # downstream encoder layers sharing this index source read only
+            # their own [local_start, local_start + local_real) rows.
+            select(
+                query,
+                local_start,
+                self.topk_indices_buffer[local_start : local_start + local_real],
+            )
+            issue_pending_aux()
         else:
             real = split.real_rows
             local = slice(split.start, split.start + real)
@@ -4898,6 +4849,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if decode_rows:
             self._check_attention_rows("decode", decode_rows)
         pad_mask = self._decode_is_padding(swa, rows)
+        if _v071_eager_diag_enabled():
+            _record_v071_eager_diag(
+                self,
+                entry="tiled_extend",
+                mode="extend",
+                rows=rows,
+                decode_rows=decode_rows,
+                swa=swa,
+                metadata=metadata,
+                index_query=index_query,
+                sp_full=False,
+            )
         gathered_selected = None
         wait_selected = None
         if self.indexer is not None:

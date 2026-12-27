@@ -2220,16 +2220,52 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
             self.running
         )
 
-        # Construct the scheduler output.
-        new_reqs_data = [
-            NewRequestData.from_request(
+        # Construct the scheduler output and serialize authoritative authenticated tenant
+        # identity explicitly (#553/#558 P0-7: NEVER read/write unverified sampling_params.extra_args,
+        # reject conflicting tenant aliases, and detect transport failure on slotted mocks!).
+        new_reqs_data = []
+        _spark_auth_tenants_by_req_id: dict[str, str] = {}
+        _spark_nrd_missing_tenant_attr_rids: list[str] = []
+        for req in scheduled_new_reqs:
+            _nrd = NewRequestData.from_request(
                 req,
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
             )
-            for req in scheduled_new_reqs
-        ]
+            _distinct_tids: list[str] = []
+            for _t_attr in (
+                "authenticated_tenant_id",
+                "auth_tenant_id",
+                "spark_tenant_id",
+                "tenant_id",
+            ):
+                _tv = getattr(req, _t_attr, None)
+                if _tv is not None and str(_tv).strip():
+                    _s_tv = str(_tv)
+                    if _s_tv not in _distinct_tids:
+                        _distinct_tids.append(_s_tv)
+            _rid_str = str(req.request_id)
+            if len(_distinct_tids) > 1:
+                _serialized_tid = "__SPARK_TENANT_CONFLICT__"
+            elif len(_distinct_tids) == 1:
+                _serialized_tid = _distinct_tids[0]
+            else:
+                _serialized_tid = ""
+            _spark_auth_tenants_by_req_id[_rid_str] = _serialized_tid
+            if _serialized_tid:
+                _nrd_ok = False
+                try:
+                    setattr(_nrd, "authenticated_tenant_id", _serialized_tid)
+                    _nrd_ok = (
+                        getattr(_nrd, "authenticated_tenant_id", None)
+                        == _serialized_tid
+                    )
+                except Exception:
+                    _nrd_ok = False
+                if not _nrd_ok:
+                    _spark_nrd_missing_tenant_attr_rids.append(_rid_str)
+            new_reqs_data.append(_nrd)
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
@@ -2345,6 +2381,35 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
             prefill_layer_segment=_spark_prefill_layer_segment,
             prefill_segment_final=_spark_prefill_segment_final,
         )
+        if _spark_auth_tenants_by_req_id:
+            _so_ok = False
+            try:
+                setattr(
+                    scheduler_output,
+                    "spark_authenticated_tenants",
+                    _spark_auth_tenants_by_req_id,
+                )
+                _so_ok = (
+                    getattr(scheduler_output, "spark_authenticated_tenants", None)
+                    == _spark_auth_tenants_by_req_id
+                )
+            except Exception:
+                _so_ok = False
+            if not _so_ok and _spark_nrd_missing_tenant_attr_rids:
+                try:
+                    from spark_ds41_trellismx.cross_session_copy_hook import (
+                        record_tenant_transport_failure as _rec_tf,
+                    )
+
+                    for _f_rid in _spark_nrd_missing_tenant_attr_rids:
+                        _rec_tf(_f_rid)
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    "Fail-closed: unable to serialize authoritative authenticated tenant "
+                    f"identity across slotted NewRequestData and SchedulerOutput for requests "
+                    f"{_spark_nrd_missing_tenant_attr_rids!r}"
+                )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store

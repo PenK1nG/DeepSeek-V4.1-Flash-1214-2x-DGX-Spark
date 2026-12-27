@@ -834,6 +834,7 @@ class TestV062BinaryRecallSlotGenAndHooks(unittest.TestCase):
             ngram_size=8,
             min_continuation=6,
             lag_steps=0,
+            single_tenant=True,
         )
         bank = csh.CrossSessionCopyBank(cfg)
 
@@ -1791,7 +1792,9 @@ class TestV062Round3AstraAndLabRegressions(unittest.TestCase):
             else mock.MagicMock()
         )
         with ctx:
-            cfg = csh.CrossSessionCopyConfig(enabled=True, min_continuation=6)
+            cfg = csh.CrossSessionCopyConfig(
+                enabled=True, min_continuation=6, single_tenant=True
+            )
             bank0 = csh.CrossSessionCopyBank(cfg)
             bank1 = csh.CrossSessionCopyBank(cfg)
             known_prompt = list(range(300, 332))

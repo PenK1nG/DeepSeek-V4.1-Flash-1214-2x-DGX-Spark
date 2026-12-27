@@ -1808,9 +1808,24 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
                 num_drafts_iter, dtype=np.int32, count=num_reqs
             )
             if self.adaptive_verification is not None:
-                num_toks = self.adaptive_verification.get_num_tokens(
-                    num_tokens_per_req, draft_tokens
+                _ewma_fn = getattr(
+                    self.adaptive_verification, "_v080_spec_ewma_enabled", None
                 )
+                if callable(_ewma_fn) and _ewma_fn():
+                    next_verify_step = (
+                        int(getattr(self, "_spec_model_step_seq", 0)) + 1
+                    )
+                    self._pending_spec_verify_step = next_verify_step
+                    num_toks = self.adaptive_verification.get_num_tokens(
+                        num_tokens_per_req,
+                        draft_tokens,
+                        verification_step=next_verify_step,
+                    )
+                else:
+                    num_toks = self.adaptive_verification.get_num_tokens(
+                        num_tokens_per_req,
+                        draft_tokens,
+                    )
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
@@ -3402,12 +3417,69 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
                 draft_tokens = draft_tokens[:, :num_spec_tokens]
             confidences = self.speculator.draft_token_confidence_probs
             planned_confidences = None
+            dspark_draft_tokens = draft_tokens
+            _ewma_prov_fn = (
+                getattr(
+                    self.adaptive_verification, "_v080_spec_ewma_enabled", None
+                )
+                if self.adaptive_verification is not None
+                else None
+            )
+            _ewma_prov_active = bool(
+                callable(_ewma_prov_fn) and _ewma_prov_fn()
+            )
+            proposal_sources: Any = (
+                (1 if num_spec_tokens > 0 else None)
+                if _ewma_prov_active
+                else None
+            )
             if self.copy_drafter is not None and num_spec_tokens > 0:
                 draft_tokens, confidences, planned_confidences = (
                     self.copy_drafter.propose(
                         input_batch.idx_mapping, draft_tokens, confidences
                     )
                 )
+                if _ewma_prov_active:
+                    copy_int_state = getattr(self.copy_drafter, "int_state", None)
+                    if isinstance(copy_int_state, torch.Tensor):
+                        is_copy_mask: Any = (
+                            copy_int_state[input_batch.idx_mapping, 1] > 0
+                        )
+                    elif getattr(self.copy_drafter, "last_is_copy_mask", None) is not None:
+                        is_copy_mask = self.copy_drafter.last_is_copy_mask
+                    else:
+                        d_cols = int(dspark_draft_tokens.shape[1])
+                        if int(draft_tokens.shape[1]) > d_cols:
+                            has_tail = (draft_tokens[:, d_cols:] >= 0).any(dim=-1)
+                        else:
+                            has_tail = torch.zeros(
+                                int(draft_tokens.shape[0]),
+                                dtype=torch.bool,
+                                device=draft_tokens.device,
+                            )
+                        changed_head = (
+                            (draft_tokens[:, :d_cols] != dspark_draft_tokens).any(dim=-1)
+                            if d_cols > 0
+                            else has_tail
+                        )
+                        is_copy_mask = has_tail | changed_head
+                    xs_copy_mask = getattr(
+                        self.copy_drafter, "_ds41_last_xs_copy_mask", None
+                    )
+                    if xs_copy_mask is not None:
+                        is_copy_mask = is_copy_mask | xs_copy_mask
+                    if isinstance(is_copy_mask, torch.Tensor):
+                        proposal_sources = torch.where(
+                            is_copy_mask,
+                            torch.full_like(
+                                input_batch.idx_mapping, 2, dtype=torch.int32
+                            ),
+                            torch.ones_like(
+                                input_batch.idx_mapping, dtype=torch.int32
+                            ),
+                        )
+                    else:
+                        proposal_sources = [2 if bool(x) else 1 for x in is_copy_mask]
             num_draft_cols = draft_tokens.shape[1]
             if not getattr(self, "_use_spark_tilelang", False) and (
                 num_spec_tokens < num_draft_cols
@@ -3438,21 +3510,66 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
                 self.req_states.draft_tokens[
                     input_batch.idx_mapping, :num_draft_cols
                 ] = draft_tokens
-            if self.adaptive_verification is not None and num_spec_tokens > 0:
-                if self.pp_handler is not None:
-                    pp_conf_slice, pp_is_cal = (
-                        self.adaptive_verification.prepare_pp_confidences(
-                            confidences, input_batch, planned=planned_confidences
+            if self.adaptive_verification is not None:
+                if _ewma_prov_active:
+                    cur_spec_step = int(
+                        getattr(self, "_pending_spec_verify_step", 0)
+                        or (int(getattr(self, "_spec_model_step_seq", 0)) + 1)
+                    )
+                    self._spec_model_step_seq = cur_spec_step
+                    self._pending_spec_verify_step = 0
+                    if num_spec_tokens > 0:
+                        if self.pp_handler is not None:
+                            pp_conf_slice, pp_is_cal = (
+                                self.adaptive_verification.prepare_pp_confidences(
+                                    confidences,
+                                    input_batch,
+                                    planned=planned_confidences,
+                                    proposal_sources=proposal_sources,
+                                    proposal_step=cur_spec_step,
+                                )
+                            )
+                        elif planned_confidences is not None:
+                            self.adaptive_verification.record_confidences(
+                                confidences,
+                                input_batch,
+                                planned=planned_confidences,
+                                proposal_sources=proposal_sources,
+                                proposal_step=cur_spec_step,
+                            )
+                        else:
+                            self.adaptive_verification.record_confidences(
+                                confidences,
+                                input_batch,
+                                proposal_sources=proposal_sources,
+                                proposal_step=cur_spec_step,
+                            )
+                    elif hasattr(
+                        self.adaptive_verification, "note_step_without_proposal"
+                    ):
+                        self.adaptive_verification.note_step_without_proposal(
+                            input_batch.idx_mapping_np, step_id=cur_spec_step
                         )
-                    )
-                elif planned_confidences is not None:
-                    self.adaptive_verification.record_confidences(
-                        confidences, input_batch, planned=planned_confidences
-                    )
-                else:
-                    self.adaptive_verification.record_confidences(
-                        confidences, input_batch
-                    )
+                elif num_spec_tokens > 0:
+                    if self.pp_handler is not None:
+                        pp_conf_slice, pp_is_cal = (
+                            self.adaptive_verification.prepare_pp_confidences(
+                                confidences,
+                                input_batch,
+                                planned=planned_confidences,
+                            )
+                        )
+                    elif planned_confidences is not None:
+                        self.adaptive_verification.record_confidences(
+                            confidences,
+                            input_batch,
+                            planned=planned_confidences,
+                        )
+                    else:
+                        self.adaptive_verification.record_confidences(
+                            confidences,
+                            input_batch,
+                        )
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

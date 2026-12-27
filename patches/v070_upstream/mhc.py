@@ -144,6 +144,80 @@ def _l2_once_enabled() -> bool:
     )
 
 
+def _v080_mhc_persist_enabled() -> bool:
+    """Opt-in v0.8.0 K1 48-CTA cooperative persistent single-stream prefill mHC (`default=0`)."""
+    return os.environ.get("SPARK_V080_MHC_PERSIST", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _v080_mhc_decode_enabled() -> bool:
+    """Opt-in v0.8.0 K1 experimental M<=60 cooperative single-stream decode mHC (`default=0`)."""
+    return os.environ.get("SPARK_V080_MHC_DECODE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+_V080_MHC_RING_SLOTS = 4
+_V080_MHC_SINKHORN_CTAS = 8
+_V080_MHC_DECODE_MAX_ROWS = 60
+
+
+def compute_v080_mhc_ring_geometry(
+    hidden: int = 5120,
+    block_m: int = BLOCK_M,
+    ring_slots: int = _V080_MHC_RING_SLOTS,
+    block_h: int = BLOCK_H,
+) -> dict[str, int]:
+    """Compute exact byte layout of the 4-slot 16-row (P, S, Q) persisting-L2 mHC ring.
+
+    At DeepSeek-V4.1 `hidden=5120` (`splits=40`, `MIXES=24`, `block_m=16`, `ring_slots=4`):
+      - `P_slot`: `16 * 40 * 24 * 4 = 61,440 B` (`60.0 KiB`)
+      - `S_slot`: `16 * 40 * 4      =  2,560 B` (` 2.5 KiB`)
+      - `Q_slot`: `16 * 40 * 4      =  2,560 B` (` 2.5 KiB`)
+      - `slot_bytes`                = `66,560 B` (`65.0 KiB`)
+      - `ring_bytes` (`4` slots)    = `266,240 B` (`260.0 KiB` exact!)
+    """
+    if hidden <= 0 or hidden % block_h != 0:
+        raise ValueError(f"hidden={hidden} must be a positive multiple of {block_h}")
+    if block_m <= 0 or ring_slots < 2:
+        raise ValueError(f"invalid ring geometry block_m={block_m} ring_slots={ring_slots}")
+    splits = hidden // block_h
+    p_slot_bytes = block_m * splits * MIXES * 4
+    s_slot_bytes = block_m * splits * 4
+    q_slot_bytes = block_m * splits * 4
+    slot_bytes = p_slot_bytes + s_slot_bytes + q_slot_bytes
+    p_total_bytes = ring_slots * p_slot_bytes
+    s_total_bytes = ring_slots * s_slot_bytes
+    q_total_bytes = ring_slots * q_slot_bytes
+    ring_bytes = p_total_bytes + s_total_bytes + q_total_bytes
+    return {
+        "hidden": hidden,
+        "splits": splits,
+        "mixes": MIXES,
+        "block_m": block_m,
+        "ring_slots": ring_slots,
+        "p_slot_bytes": p_slot_bytes,
+        "s_slot_bytes": s_slot_bytes,
+        "q_slot_bytes": q_slot_bytes,
+        "slot_bytes": slot_bytes,
+        "p_offset": 0,
+        "s_offset": p_total_bytes,
+        "q_offset": p_total_bytes + s_total_bytes,
+        "p_total_bytes": p_total_bytes,
+        "s_total_bytes": s_total_bytes,
+        "q_total_bytes": q_total_bytes,
+        "ring_bytes": ring_bytes,
+        "total_ctas": splits + _V080_MHC_SINKHORN_CTAS,
+    }
+
+
 def _get_cudart():
     global _CUDART, _CUDART_TRIED
     if not _CUDART_TRIED:
@@ -263,6 +337,143 @@ __device__ __forceinline__ unsigned char vllm_cast_block_mxfp8_16(
       (unsigned int)p4 | ((unsigned int)p5 << 16),
       (unsigned int)p6 | ((unsigned int)p7 << 16));
   return (unsigned char)ue8m0_byte;
+}
+#endif
+"""
+
+
+_V080_COOP_PROOF_MAGIC = 0xC009A57A
+
+_V080_MHC_COOP_HEADER = r"""
+#ifndef DSV41_MHC_V080_COOP_H_
+#define DSV41_MHC_V080_COOP_H_
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+#define DSV41_MHC_COOP_PROOF_MAGIC 0xC009A57AULL
+__device__ unsigned long long g_dsv41_mhc_coop_launch_proof = 0ULL;
+
+static inline cudaError_t dsv41_mhc_cudaLaunchKernel_coop(
+    const void* func,
+    dim3 gridDim,
+    dim3 blockDim,
+    void** args,
+    size_t sharedMem,
+    cudaStream_t stream) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    return cudaErrorInvalidDevice;
+  }
+  int coop = 0, sms = 0, bpsm = 0;
+  bool ok = (
+      cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess &&
+      coop > 0 &&
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+      sms > 0 &&
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &bpsm, func, (int)(blockDim.x * blockDim.y * blockDim.z), sharedMem) == cudaSuccess &&
+      bpsm > 0);
+  long long needed = (long long)gridDim.x * (long long)gridDim.y * (long long)gridDim.z;
+  long long cap = ok ? ((long long)bpsm * (long long)sms) : 0LL;
+  if (!ok || needed > cap) {
+    // Fail closed without launching any CTAs; delegate through cudaLaunchCooperativeKernel
+    // with an impossible grid if !ok so libcudart also sets thread-local cudaGetLastError().
+    return cudaLaunchCooperativeKernel(
+        func, (!ok ? dim3(0x7fffffffU, 1, 1) : gridDim), blockDim, args, sharedMem, stream);
+  }
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+      cap_status == cudaStreamCaptureStatusNone) {
+    unsigned long long c_cap = (unsigned long long)(cap > 65535LL ? 65535LL : cap);
+    unsigned long long c_need = (unsigned long long)(needed > 65535LL ? 65535LL : needed);
+    unsigned long long proof =
+        (DSV41_MHC_COOP_PROOF_MAGIC << 32) | (c_cap << 16) | c_need;
+    cudaError_t sym_err = cudaMemcpyToSymbolAsync(
+        g_dsv41_mhc_coop_launch_proof,
+        &proof,
+        sizeof(unsigned long long),
+        0,
+        cudaMemcpyHostToDevice,
+        stream);
+    if (sym_err != cudaSuccess) {
+      return sym_err;
+    }
+  }
+  return cudaLaunchCooperativeKernel(func, gridDim, blockDim, args, sharedMem, stream);
+}
+
+#define cudaLaunchKernel dsv41_mhc_cudaLaunchKernel_coop
+
+static __device__ __forceinline__ int tl_mhc_probe_coop_grid(
+    void* out_slot_ptr, int probe_only) {
+  unsigned long long grid_ctas =
+      (unsigned long long)gridDim.x *
+      (unsigned long long)gridDim.y *
+      (unsigned long long)gridDim.z;
+  unsigned long long clamped_ctas = (grid_ctas > 65535ULL) ? 65535ULL : grid_ctas;
+  unsigned long long proof = g_dsv41_mhc_coop_launch_proof;
+  bool launcher_verified =
+      ((proof >> 32) == DSV41_MHC_COOP_PROOF_MAGIC) &&
+      (((proof >> 16) & 0xFFFFULL) >= clamped_ctas) &&
+      ((proof & 0xFFFFULL) == clamped_ctas);
+  if (probe_only != 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      *reinterpret_cast<int64_t*>(out_slot_ptr) =
+          launcher_verified ? (int64_t)proof : 0LL;
+    }
+    return 0;
+  }
+  // P0-3: Prohibit silent no-op production launches AND forbid bypassed non-coop execution!
+  if (!launcher_verified) {
+    asm volatile("trap;");
+    return 0;
+  }
+  return 1;
+}
+
+static __device__ __forceinline__ void tl_mhc_coop_grid_barrier_u64(
+    void* ctrl_ptr, int expected_ctas) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned long long* ctrl = reinterpret_cast<unsigned long long*>(ctrl_ptr);
+    unsigned long long exp_u = (unsigned long long)expected_ctas;
+    unsigned long long gen = 0ULL;
+    // P0-2: Device-scope acquire-release arrival establishes a complete publication chain:
+    // every CTA releases prior global writes into ctrl[0]'s modification order, and the
+    // final arriving CTA acquires all preceding CTAs' writes BEFORE publishing next_epoch.
+    asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
+                 : "=l"(gen) : "l"(&ctrl[0]) : "memory");
+    unsigned long long next_epoch = (gen / exp_u) + 1ULL;
+    if ((gen % exp_u) + 1ULL == exp_u) {
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
+      asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                   :: "l"(&ctrl[1]), "l"(next_epoch) : "memory");
+    } else {
+      unsigned long long v = 0ULL;
+      do {
+        asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+                     : "=l"(v) : "l"(&ctrl[1]) : "memory");
+      } while ((long long)(v - next_epoch) < 0LL);
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
+  }
+  __syncthreads();
+}
+
+static __device__ __forceinline__ void tl_mhc_publish_slot_gen(
+    void* slot_gen_ptr, int64_t gen_val) {
+  if (threadIdx.x == 0) {
+    asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                 :: "l"(slot_gen_ptr), "l"((unsigned long long)gen_val) : "memory");
+  }
+}
+
+static __device__ __forceinline__ int tl_mhc_verify_slot_gen(
+    const void* slot_gen_ptr, int64_t expected_gen) {
+  unsigned long long v = 0ULL;
+  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+               : "=l"(v) : "l"(slot_gen_ptr) : "memory");
+  return (v == (unsigned long long)expected_gen) ? 1 : 0;
 }
 #endif
 """
@@ -484,6 +695,1393 @@ def _l2_chunk_buffers(
     S = slab[o_s : o_s + mc * splits * 4].view(torch.float32).view(mc, splits)
     Q = slab[o_q : o_q + mc * splits * 4].view(torch.float32).view(mc, splits)
     return slab, total, P, S, C, Q
+
+
+_V080_MHC_RING_SLABS: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
+_V080_MHC_COOP_CTRL: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_V080_MHC_PERSIST_READY: dict[tuple[int, int], bool] = {}
+_V080_MHC_DECODE_READY: dict[tuple[int, int, bool], bool] = {}
+
+
+def _v080_mhc_ring_buffers(
+    device: torch.device, hidden: int
+) -> tuple[torch.Tensor, int, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the 260 KiB (`266,240 B` @ `hidden=5120`) 4-slot x 16-row `(P_ring, S_ring, Q_ring)` slab."""
+    dev = _normalize_device(device)
+    dev_idx = dev.index or 0
+    geom = compute_v080_mhc_ring_geometry(hidden)
+    ring_bytes = geom["ring_bytes"]
+    splits = geom["splits"]
+    slots = geom["ring_slots"]
+    bm = geom["block_m"]
+    key = (dev_idx, hidden)
+    entry = _V080_MHC_RING_SLABS.get(key)
+    if entry is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "mHC v0.8.0 260 KiB ring slab must be pre-allocated before CUDA graph capture"
+            )
+        slab = torch.empty((ring_bytes,), dtype=torch.uint8, device=dev)
+        _V080_MHC_RING_SLABS[key] = (slab, ring_bytes)
+    else:
+        slab, ring_bytes = entry
+    o_s = geom["s_offset"]
+    o_q = geom["q_offset"]
+    P_ring = slab[0:o_s].view(torch.float32).view(slots, bm, splits, MIXES)
+    S_ring = slab[o_s:o_q].view(torch.float32).view(slots, bm, splits)
+    Q_ring = slab[o_q:ring_bytes].view(torch.float32).view(slots, bm, splits)
+    return slab, ring_bytes, P_ring, S_ring, Q_ring
+
+
+def _v080_mhc_coop_ctrl(
+    device: torch.device, splits: int = 40
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(Ctrl [8] int64, SlotGen [4, splits] int64)` cooperative control & generation tags."""
+    dev = _normalize_device(device)
+    dev_idx = dev.index or 0
+    pair = _V080_MHC_COOP_CTRL.get(dev_idx)
+    if pair is None or pair[1].shape[1] < splits:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "mHC v0.8.0 cooperative control buffer must be pre-allocated before capture"
+            )
+        cap_splits = max(40, int(splits))
+        ctrl = torch.zeros((8,), dtype=torch.int64, device=dev)
+        slot_gen = torch.zeros(
+            (_V080_MHC_RING_SLOTS, cap_splits), dtype=torch.int64, device=dev
+        )
+        pair = (ctrl, slot_gen)
+        _V080_MHC_COOP_CTRL[dev_idx] = pair
+    return pair[0], pair[1][:, :splits]
+
+
+@T.macro
+def _v080_sinkhorn_ring_consume(
+    P_ring,
+    S_ring,
+    SlotGen,
+    scale,
+    base,
+    post_out,
+    comb_out,
+    pre_out,
+    slot_c,
+    expected_gen,
+    m_off,
+    tile_c,
+    m_count,
+    M_full,
+    sk,
+    tx,
+    splits: int,
+    rms_group_size: int,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_repeat: int,
+    post_mult: float,
+):
+    """Consume 16-row `(P_ring[slot_c], S_ring[slot_c])` across 8 Sinkhorn CTAs (warps 0..1 -> 2 rows/CTA)."""
+    warp = tx >> 5
+    lane = tx & 31
+    gen_ok_s = T.alloc_shared((1,), T.int32)
+    if tx == 0:
+        gen_ok_s[0] = T.call_extern(
+            "int32",
+            "tl_mhc_verify_slot_gen",
+            T.address_of(SlotGen[slot_c, 0]),
+            expected_gen,
+        )
+    T.sync_threads()
+    r_local = sk * 2 + warp
+    local_tok_c = tile_c * BLOCK_M + r_local
+    global_tok_c = m_off + local_tok_c
+    if (
+        (gen_ok_s[0] != 0)
+        & (warp < 2)
+        & (local_tok_c < m_count)
+        & (global_tok_c < M_full)
+    ):
+        s_val = T.alloc_local((1,), T.float32)
+        b_val = T.alloc_local((1,), T.float32)
+        rms_l = T.alloc_local((1,), T.float32)
+        p_acc = T.alloc_local((1,), T.float32)
+        cm_l = T.alloc_local((1,), T.float32)
+        rmax_l = T.alloc_local((1,), T.float32)
+        rsum_l = T.alloc_local((1,), T.float32)
+        csum_l = T.alloc_local((1,), T.float32)
+        s_buf = T.alloc_local((splits,), T.float32)
+        p_buf = T.alloc_local((splits,), T.float32)
+
+        s_val[0] = 0.0
+        b_val[0] = 0.0
+        if lane < 24:
+            mix_idx = T.if_then_else(lane < 16, lane + 2 * MULT, lane - 16)
+            scale_idx = T.if_then_else(lane < 16, 2, (lane - 16) // MULT)
+            s_val[0] = scale[scale_idx]
+            b_val[0] = base[mix_idx]
+
+        rms_l[0] = 0.0
+        p_acc[0] = 0.0
+        cm_l[0] = 0.0
+        for i_split in T.unroll(splits):
+            s_buf[i_split] = S_ring[slot_c, r_local, i_split]
+            if lane < 24:
+                mix_idx = T.if_then_else(lane < 16, lane + 2 * MULT, lane - 16)
+                p_buf[i_split] = P_ring[slot_c, r_local, i_split, mix_idx]
+        for i_split in T.unroll(splits):
+            rms_l[0] += s_buf[i_split]
+            if lane < 24:
+                p_acc[0] += p_buf[i_split]
+        rms_l[0] = T.rsqrt(rms_l[0] / rms_group_size + rms_eps)
+
+        if lane < 16:
+            cm_l[0] = p_acc[0] * rms_l[0] * s_val[0] + b_val[0]
+        elif lane < 20:
+            pre_out[global_tok_c, lane - 16] = (
+                T.sigmoid(p_acc[0] * rms_l[0] * s_val[0] + b_val[0]) + hc_eps
+            )
+        elif lane < 24:
+            post_out[global_tok_c, lane - 20] = (
+                T.sigmoid(p_acc[0] * rms_l[0] * s_val[0] + b_val[0]) * post_mult
+            )
+
+        rmax_l[0] = cm_l[0]
+        rmax_l[0] = T.max(rmax_l[0], T.shfl_xor(rmax_l[0], 2))
+        rmax_l[0] = T.max(rmax_l[0], T.shfl_xor(rmax_l[0], 1))
+        cm_l[0] = T.exp(cm_l[0] - rmax_l[0])
+        rsum_l[0] = cm_l[0]
+        rsum_l[0] += T.shfl_xor(rsum_l[0], 2)
+        rsum_l[0] += T.shfl_xor(rsum_l[0], 1)
+        cm_l[0] = cm_l[0] / rsum_l[0] + hc_eps
+        csum_l[0] = cm_l[0]
+        csum_l[0] += T.shfl_xor(csum_l[0], 8)
+        csum_l[0] += T.shfl_xor(csum_l[0], 4)
+        cm_l[0] = cm_l[0] / (csum_l[0] + hc_eps)
+        for _ in T.unroll(sinkhorn_repeat - 1):
+            rsum_l[0] = cm_l[0]
+            rsum_l[0] += T.shfl_xor(rsum_l[0], 2)
+            rsum_l[0] += T.shfl_xor(rsum_l[0], 1)
+            cm_l[0] = cm_l[0] / (rsum_l[0] + hc_eps)
+            csum_l[0] = cm_l[0]
+            csum_l[0] += T.shfl_xor(csum_l[0], 8)
+            csum_l[0] += T.shfl_xor(csum_l[0], 4)
+            cm_l[0] = cm_l[0] / (csum_l[0] + hc_eps)
+        if lane < 16:
+            comb_out[global_tok_c, lane // MULT, lane % MULT] = cm_l[0]
+
+
+@tilelang.jit(pass_configs=_PREFILL_CHUNK_PASS_CONFIGS)
+def mhc_persistent_coop_v080(
+    hidden_size: int,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_repeat: int,
+    world: int = 1,
+    bands: int = 1,
+    mode: str = "post_pre",
+    write_bf16: bool = True,
+    post_mult: float = 2.0,
+    block_M: int = BLOCK_M,
+    block_H: int = BLOCK_H,
+):
+    """v0.8.0 K1 (`SPARK_V080_MHC_PERSIST=1`): 48-CTA occupancy-proven cooperative persistent
+    single-stream prefill mHC (`40` Split+InlineNorm+MXFP8 producers + `8` Sinkhorn consumers)
+    over a 260 KiB (`266,240 B`) 4-slot generation-tagged persisting-L2 `(P, S, Q)` ring.
+
+    Elides global `C` writes/reads completely in registers, proves read-before-write completion
+    before writing `R_out` (safe in-place `R_out == R` aliasing), and runs with ONE uniform
+    48-CTA cooperative grid barrier per 16-row tile (`0-ULP` bit-exact).
+    """
+    assert hidden_size % block_H == 0 and block_M == BLOCK_M
+    assert mode in ("post_pre", "pre", "broadcast")
+    assert 1 <= world <= MAX_RANK_ORDER_WORLD
+    splits = hidden_size // block_H
+    assert bands >= 1 and splits % bands == 0
+    total_ctas = splits + _V080_MHC_SINKHORN_CTAS
+    band_splits = splits // bands
+    band_H = hidden_size // bands
+    K = hidden_size if mode == "broadcast" else MULT * hidden_size
+    rms_group_size = K
+    N = 32
+    LANES = 8
+    COLS = block_H // LANES
+    assert COLS == 16
+    threads = block_M * LANES
+    H = hidden_size
+    sf_width = 4 * scale_words(hidden_size)
+    g_iters = (splits + LANES - 1) // LANES
+    M_full, Mq = T.dynamic("M_full, Mq")
+    x_shape = (bands, world, M_full, band_H) if bands > 1 else (world, M_full, H)
+    combined_header = _MHC_FUSED_NORM_HEADER + "\n" + _V080_MHC_COOP_HEADER
+
+    @T.macro
+    def load_split_3(Fn, k0, F_shared, F_mid, F_low):
+        for i, j in T.Parallel(MIXES, block_H):
+            f = Fn[i, k0 + j]
+            high = T.reinterpret(T.reinterpret(f, T.uint32) & 0xFFFFE000, T.float32)
+            rest = f - high
+            middle = T.reinterpret(
+                T.reinterpret(rest, T.uint32) & 0xFFFFE000, T.float32
+            )
+            F_shared[i, j] = high
+            F_mid[i, j] = middle
+            F_low[i, j] = rest - middle
+
+    @T.prim_func
+    def mhc_persistent_coop(
+        X: T.Tensor(x_shape, T.bfloat16),
+        R: T.Tensor((M_full, MULT * H), T.bfloat16),
+        mix_post: T.Tensor((M_full, MULT), T.float32),
+        mix_comb: T.Tensor((M_full, MULT, MULT), T.float32),
+        pre_in: T.Tensor((M_full, MULT), T.float32),
+        Fn: T.Tensor((MIXES, K), T.float32),
+        scale: T.Tensor((3,), T.float32),
+        base: T.Tensor((MIXES,), T.float32),
+        weight: T.Tensor((H,), T.bfloat16),
+        R_out: T.Tensor((M_full, MULT * H), T.bfloat16),
+        P_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits, MIXES), T.float32),
+        S_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits), T.float32),
+        Q_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits), T.float32),
+        post_out: T.Tensor((M_full, MULT), T.float32),
+        comb_out: T.Tensor((M_full, MULT, MULT), T.float32),
+        pre_out: T.Tensor((M_full, MULT), T.float32),
+        y: T.Tensor((M_full, H), T.bfloat16),
+        yq: T.Tensor((Mq, H), T.float8_e4m3fn),
+        ysf: T.Tensor((Mq, sf_width), T.uint8),
+        Ctrl: T.Tensor((8,), T.int64),
+        SlotGen: T.Tensor((_V080_MHC_RING_SLOTS, splits), T.int64),
+        m_off: T.int32,
+        m_count: T.int32,
+        probe_only: T.int32,
+    ):
+        with T.Kernel(total_ctas, threads=threads) as cta_id:
+            T.import_source(combined_header)
+            T.annotate_min_blocks_per_sm(1)
+            pdl.chain()
+            tx = T.get_thread_binding()
+            row = tx // LANES
+            lane = tx % LANES
+            c0 = lane * COLS
+
+            coop_ok = T.alloc_var(
+                T.int32,
+                init=T.call_extern(
+                    "int32",
+                    "tl_mhc_probe_coop_grid",
+                    T.address_of(Ctrl[2]),
+                    probe_only,
+                ),
+            )
+            if coop_ok != 0:
+                A_shared = T.alloc_shared((block_M, block_H), T.float32)
+                F_shared = T.alloc_shared((N, block_H), T.float32)
+                F_mid = T.alloc_shared((N, block_H), T.float32)
+                F_low = T.alloc_shared((N, block_H), T.float32)
+                q_sh = T.alloc_shared((block_M, splits), T.float32)
+                rms_sh = T.alloc_shared((block_M,), T.float32)
+                C_local = T.alloc_fragment((block_M, N), T.float32)
+
+                xv = T.alloc_local((COLS,), T.bfloat16)
+                rv = T.alloc_local((MULT * COLS,), T.bfloat16)
+                nv = T.alloc_local((COLS,), T.bfloat16)
+                wv = T.alloc_local((COLS,), T.bfloat16)
+                av = T.alloc_local((COLS,), T.float32)
+                sq = T.alloc_local((COLS,), T.float32)
+                col = T.alloc_local((COLS,), T.float32)
+                coef = T.alloc_local((2 * MULT + MULT * MULT,), T.float32)
+                red = T.alloc_local((1,), T.float32)
+                xq = T.alloc_local((COLS,), T.float8_e4m3fn)
+
+                base_gen = T.alloc_var(T.int64, init=Ctrl[3])
+                num_tiles = T.alloc_var(T.int32, init=T.ceildiv(m_count, block_M))
+
+                if cta_id < splits:
+                    h0_init = cta_id * block_H
+                    for v in T.vectorized(COLS):
+                        wv[v] = weight[h0_init + c0 + v]
+                    for i, j in T.Parallel(N - MIXES, block_H):
+                        F_shared[MIXES + i, j] = 0.0
+                        F_mid[MIXES + i, j] = 0.0
+                        F_low[MIXES + i, j] = 0.0
+                    if mode == "broadcast":
+                        load_split_3(Fn, h0_init, F_shared, F_mid, F_low)
+                        T.sync_threads()
+
+                for step in T.serial(num_tiles + 1):
+                    slot_p = step & 3
+                    local_tok = step * block_M + row
+                    global_tok = m_off + local_tok
+                    valid_tok = (local_tok < m_count) & (global_tok < M_full)
+                    src = T.min(global_tok, M_full - 1)
+
+                    if cta_id < splits:
+                        if step < num_tiles:
+                            h0 = cta_id * block_H
+                            T.clear(C_local)
+                            for k in T.unroll(MULT):
+                                coef[k] = pre_in[src, k]
+                            if mode == "post_pre":
+                                for k in T.unroll(MULT):
+                                    coef[MULT + k] = mix_post[src, k]
+                                for k in T.unroll(MULT * MULT):
+                                    coef[2 * MULT + k] = mix_comb[
+                                        src, k // MULT, k % MULT
+                                    ]
+                            if mode != "broadcast":
+                                if valid_tok:
+                                    for m in T.unroll(MULT):
+                                        for v in T.vectorized(COLS):
+                                            rv[m * COLS + v] = R[
+                                                global_tok, m * H + h0 + c0 + v
+                                            ]
+                                else:
+                                    for m in T.unroll(MULT):
+                                        for v in T.unroll(COLS):
+                                            rv[m * COLS + v] = T.bfloat16(0.0)
+                                # Prove every reader in the CTA completed loading R before R_out writes!
+                                T.sync_threads()
+                            if mode != "pre":
+                                if world == 1:
+                                    for v in T.vectorized(COLS):
+                                        xv[v] = X[0, src, h0 + c0 + v]
+                                elif bands > 1:
+                                    band = cta_id // band_splits
+                                    bh0 = (cta_id % band_splits) * block_H
+                                    for r_w in T.unroll(world):
+                                        for v in T.vectorized(COLS):
+                                            xv[v] = X[band, r_w, src, bh0 + c0 + v]
+                                        for v in T.unroll(COLS):
+                                            if r_w == 0:
+                                                av[v] = T.Cast(T.float32, xv[v])
+                                            else:
+                                                av[v] = av[v] + T.Cast(
+                                                    T.float32, xv[v]
+                                                )
+                                    for v in T.unroll(COLS):
+                                        xv[v] = T.Cast(T.bfloat16, av[v])
+                                else:
+                                    for r_w in T.unroll(world):
+                                        for v in T.vectorized(COLS):
+                                            xv[v] = X[r_w, src, h0 + c0 + v]
+                                        for v in T.unroll(COLS):
+                                            if r_w == 0:
+                                                av[v] = T.Cast(T.float32, xv[v])
+                                            else:
+                                                av[v] = av[v] + T.Cast(
+                                                    T.float32, xv[v]
+                                                )
+                                    for v in T.unroll(COLS):
+                                        xv[v] = T.Cast(T.bfloat16, av[v])
+
+                            for v in T.unroll(COLS):
+                                sq[v] = 0.0
+                                col[v] = 0.0
+
+                            if mode == "broadcast":
+                                for v in T.unroll(COLS):
+                                    av[v] = T.Cast(T.float32, xv[v])
+                                    sq[v] = av[v] * av[v]
+                                for v4 in T.unroll(COLS // 4):
+                                    for j in T.vectorized(4):
+                                        A_shared[row, c0 + v4 * 4 + j] = av[
+                                            v4 * 4 + j
+                                        ]
+                                for n in T.unroll(MULT):
+                                    if valid_tok:
+                                        for v in T.vectorized(COLS):
+                                            R_out[
+                                                global_tok, n * H + h0 + c0 + v
+                                            ] = xv[v]
+                                    for v in T.unroll(COLS):
+                                        col[v] += coef[n] * av[v]
+                                T.sync_threads()
+                                T.gemm(A_shared, F_shared, C_local, transpose_B=True)
+                                T.gemm(A_shared, F_mid, C_local, transpose_B=True)
+                                T.gemm(A_shared, F_low, C_local, transpose_B=True)
+                                T.sync_threads()
+                            else:
+                                for n in T.unroll(MULT):
+                                    load_split_3(
+                                        Fn, n * H + h0, F_shared, F_mid, F_low
+                                    )
+                                    if mode == "post_pre":
+                                        for v in T.unroll(COLS):
+                                            av[v] = coef[2 * MULT + n] * T.Cast(
+                                                T.float32, rv[v]
+                                            )
+                                            av[v] = T.fma(
+                                                coef[MULT + n],
+                                                T.Cast(T.float32, xv[v]),
+                                                av[v],
+                                            )
+                                            for m in T.unroll(1, MULT):
+                                                av[v] = T.fma(
+                                                    coef[
+                                                        2 * MULT + m * MULT + n
+                                                    ],
+                                                    T.Cast(
+                                                        T.float32,
+                                                        rv[m * COLS + v],
+                                                    ),
+                                                    av[v],
+                                                )
+                                            nv[v] = T.Cast(T.bfloat16, av[v])
+                                        if valid_tok:
+                                            for v in T.vectorized(COLS):
+                                                R_out[
+                                                    global_tok, n * H + h0 + c0 + v
+                                                ] = nv[v]
+                                    else:
+                                        for v in T.unroll(COLS):
+                                            nv[v] = rv[n * COLS + v]
+                                    for v in T.unroll(COLS):
+                                        av[v] = T.Cast(T.float32, nv[v])
+                                        sq[v] += av[v] * av[v]
+                                        col[v] += coef[n] * av[v]
+                                    for v4 in T.unroll(COLS // 4):
+                                        for j in T.vectorized(4):
+                                            A_shared[row, c0 + v4 * 4 + j] = av[
+                                                v4 * 4 + j
+                                            ]
+                                    T.sync_threads()
+                                    T.gemm(
+                                        A_shared, F_shared, C_local, transpose_B=True
+                                    )
+                                    T.gemm(
+                                        A_shared, F_mid, C_local, transpose_B=True
+                                    )
+                                    T.gemm(
+                                        A_shared, F_low, C_local, transpose_B=True
+                                    )
+                                    T.sync_threads()
+
+                            # Collapse C stays in register nv[0..15] (0 global C writes/reads!)
+                            for v in T.unroll(COLS):
+                                nv[v] = T.Cast(T.bfloat16, col[v])
+                            red[0] = 0.0
+                            for v in T.unroll(COLS):
+                                red[0] += T.Cast(T.float32, nv[v]) * T.Cast(
+                                    T.float32, nv[v]
+                                )
+                            red[0] += T.shfl_xor(red[0], 4)
+                            red[0] += T.shfl_xor(red[0], 2)
+                            red[0] += T.shfl_xor(red[0], 1)
+                            if lane == 0 and valid_tok:
+                                Q_ring[slot_p, row, cta_id] = red[0]
+                            red[0] = 0.0
+                            for v in T.unroll(COLS):
+                                red[0] += sq[v]
+                            red[0] += T.shfl_xor(red[0], 4)
+                            red[0] += T.shfl_xor(red[0], 2)
+                            red[0] += T.shfl_xor(red[0], 1)
+                            if lane == 0 and valid_tok:
+                                S_ring[slot_p, row, cta_id] = red[0]
+                            for i_m, j_m in T.Parallel(block_M, MIXES):
+                                if (step * block_M + i_m < m_count) & (
+                                    m_off + step * block_M + i_m < M_full
+                                ):
+                                    P_ring[slot_p, i_m, cta_id, j_m] = C_local[
+                                        i_m, j_m
+                                    ]
+                            T.sync_threads()
+                            T.call_extern(
+                                "handle",
+                                "tl_mhc_publish_slot_gen",
+                                T.address_of(SlotGen[slot_p, cta_id]),
+                                base_gen + T.cast(step + 1, T.int64),
+                            )
+                    else:
+                        if step > 0:
+                            tile_c = step - 1
+                            slot_c = tile_c & 3
+                            _v080_sinkhorn_ring_consume(
+                                P_ring,
+                                S_ring,
+                                SlotGen,
+                                scale,
+                                base,
+                                post_out,
+                                comb_out,
+                                pre_out,
+                                slot_c,
+                                base_gen + T.cast(step, T.int64),
+                                m_off,
+                                tile_c,
+                                m_count,
+                                M_full,
+                                cta_id - splits,
+                                tx,
+                                splits,
+                                rms_group_size,
+                                rms_eps,
+                                hc_eps,
+                                sinkhorn_repeat,
+                                post_mult,
+                            )
+
+                    # Uniform 48-CTA cooperative grid barrier once per 16-row tile
+                    if step < num_tiles:
+                        T.call_extern(
+                            "handle",
+                            "tl_mhc_coop_grid_barrier_u64",
+                            T.address_of(Ctrl[0]),
+                            T.int32(total_ctas),
+                        )
+
+                    if cta_id < splits:
+                        if step < num_tiles:
+                            h0_post = cta_id * block_H
+                            for g in T.unroll(g_iters):
+                                s_i = g * LANES + lane
+                                if valid_tok and s_i < splits:
+                                    q_sh[row, s_i] = Q_ring[slot_p, row, s_i]
+                            T.sync_threads()
+                            if lane == 0:
+                                if valid_tok:
+                                    t_sum = T.alloc_var(T.float32, init=0.0)
+                                    for s_i in T.unroll(splits):
+                                        t_sum += q_sh[row, s_i]
+                                    rms_sh[row] = T.rsqrt(t_sum / H + rms_eps)
+                                else:
+                                    rms_sh[row] = 0.0
+                            T.sync_threads()
+                            inv_r = rms_sh[row]
+                            for v in T.unroll(COLS):
+                                nv[v] = T.Cast(
+                                    T.bfloat16,
+                                    T.Cast(T.float32, nv[v])
+                                    * inv_r
+                                    * T.Cast(T.float32, wv[v]),
+                                )
+                            if write_bf16:
+                                if valid_tok:
+                                    for v in T.vectorized(COLS):
+                                        y[global_tok, h0_post + c0 + v] = nv[v]
+                            ue8m0 = T.alloc_var(
+                                T.uint8,
+                                init=T.call_extern(
+                                    T.uint8,
+                                    "vllm_cast_block_mxfp8_16",
+                                    T.address_of(nv[0]),
+                                    T.address_of(xq[0]),
+                                ),
+                            )
+                            if valid_tok:
+                                for v in T.vectorized(COLS):
+                                    yq[global_tok, h0_post + c0 + v] = xq[v]
+                                if (lane & 1) == 0:
+                                    ysf[
+                                        global_tok, (h0_post + c0) // 32
+                                    ] = ue8m0
+
+                if (cta_id == splits) & (tx == 0) & (num_tiles > 0):
+                    Ctrl[3] = base_gen + T.cast(num_tiles, T.int64)
+
+    return mhc_persistent_coop
+
+
+@tilelang.jit(pass_configs=_PREFILL_CHUNK_PASS_CONFIGS)
+def mhc_decode_coop_v080(
+    hidden_size: int,
+    mode: str,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_repeat: int,
+    write_bf16: bool = False,
+    post_mult: float = 2.0,
+    block_M: int = BLOCK_M,
+    block_H: int = BLOCK_H,
+):
+    """v0.8.0 K1 (`SPARK_V080_MHC_DECODE=1`): dedicated M<=60 (1..4 tiles) single-stream
+    48-CTA cooperative decode mHC (`cp.async` Fn staging, 260 KiB 4-slot ring, register `C`
+    elision, co-resident 8-CTA Sinkhorn, FULL CUDA Graph safe, `0-ULP` exact)."""
+    assert hidden_size % block_H == 0 and mode in ("post_pre", "pre")
+    splits = hidden_size // block_H
+    total_ctas = splits + _V080_MHC_SINKHORN_CTAS
+    K = MULT * hidden_size
+    N = 32
+    LANES = 8
+    COLS = block_H // LANES
+    assert COLS == 16
+    threads = block_M * LANES
+    H = hidden_size
+    sf_width = 4 * scale_words(hidden_size)
+    g_iters = (splits + LANES - 1) // LANES
+    chunks_per_row = block_H // 4
+    total_fn_chunks = MIXES * chunks_per_row
+    fn_chunks_per_thread = total_fn_chunks // threads
+    combined_header = (
+        _MHC_CP_ASYNC_EF_HEADER
+        + "\n"
+        + _MHC_FUSED_NORM_HEADER
+        + "\n"
+        + _V080_MHC_COOP_HEADER
+    )
+    M, Mq = T.dynamic("M, Mq")
+
+    @T.macro
+    def issue_fn_async(Fn, Fn_stage, k0, stage_idx, tx):
+        for c in T.unroll(fn_chunks_per_thread):
+            ch = c * threads + tx
+            i = ch // chunks_per_row
+            j4 = (ch % chunks_per_row) * 4
+            T.call_extern(
+                "handle",
+                "tl::dsv41_mhc_cp16_ef",
+                T.address_of(Fn_stage[stage_idx, i, j4]),
+                T.address_of(Fn[i, k0 + j4]),
+            )
+        T.ptx_commit_group()
+
+    @T.macro
+    def split_fn_stage(Fn_stage, stage_idx, F_shared, F_mid, F_low, tx):
+        for c in T.unroll(fn_chunks_per_thread):
+            ch = c * threads + tx
+            i = ch // chunks_per_row
+            j4 = (ch % chunks_per_row) * 4
+            for v in T.unroll(4):
+                f = Fn_stage[stage_idx, i, j4 + v]
+                high = T.reinterpret(
+                    T.reinterpret(f, T.uint32) & 0xFFFFE000, T.float32
+                )
+                rest = f - high
+                middle = T.reinterpret(
+                    T.reinterpret(rest, T.uint32) & 0xFFFFE000, T.float32
+                )
+                F_shared[i, j4 + v] = high
+                F_mid[i, j4 + v] = middle
+                F_low[i, j4 + v] = rest - middle
+
+    @T.prim_func
+    def mhc_decode_coop(
+        X: T.Tensor((1, M, H), T.bfloat16),
+        R: T.Tensor((M, K), T.bfloat16),
+        mix_post: T.Tensor((M, MULT), T.float32),
+        mix_comb: T.Tensor((M, MULT, MULT), T.float32),
+        pre_in: T.Tensor((M, MULT), T.float32),
+        Fn: T.Tensor((MIXES, K), T.float32),
+        scale: T.Tensor((3,), T.float32),
+        base: T.Tensor((MIXES,), T.float32),
+        weight: T.Tensor((H,), T.bfloat16),
+        R_out: T.Tensor((M, K), T.bfloat16),
+        P_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits, MIXES), T.float32),
+        S_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits), T.float32),
+        Q_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits), T.float32),
+        post_out: T.Tensor((M, MULT), T.float32),
+        comb_out: T.Tensor((M, MULT, MULT), T.float32),
+        pre_out: T.Tensor((M, MULT), T.float32),
+        y: T.Tensor((M, H), T.bfloat16),
+        yq: T.Tensor((Mq, H), T.float8_e4m3fn),
+        ysf: T.Tensor((Mq, sf_width), T.uint8),
+        Ctrl: T.Tensor((8,), T.int64),
+        SlotGen: T.Tensor((_V080_MHC_RING_SLOTS, splits), T.int64),
+        probe_only: T.int32,
+    ):
+        with T.Kernel(total_ctas, threads=threads) as cta_id:
+            T.import_source(combined_header)
+            T.annotate_min_blocks_per_sm(1)
+            pdl.chain()
+            tx = T.get_thread_binding()
+            row = tx // LANES
+            lane = tx % LANES
+            c0 = lane * COLS
+
+            coop_ok = T.alloc_var(
+                T.int32,
+                init=T.call_extern(
+                    "int32",
+                    "tl_mhc_probe_coop_grid",
+                    T.address_of(Ctrl[2]),
+                    probe_only,
+                ),
+            )
+            if coop_ok != 0:
+                A_shared = T.alloc_shared((block_M, block_H), T.float32)
+                F_shared = T.alloc_shared((N, block_H), T.float32)
+                F_mid = T.alloc_shared((N, block_H), T.float32)
+                F_low = T.alloc_shared((N, block_H), T.float32)
+                Fn_stage = T.alloc_shared((2, MIXES, block_H), T.float32)
+                q_sh = T.alloc_shared((block_M, splits), T.float32)
+                rms_sh = T.alloc_shared((block_M,), T.float32)
+                C_local = T.alloc_fragment((block_M, N), T.float32)
+
+                xv = T.alloc_local((COLS,), T.bfloat16)
+                rv = T.alloc_local((MULT * COLS,), T.bfloat16)
+                nv = T.alloc_local((COLS,), T.bfloat16)
+                wv = T.alloc_local((COLS,), T.bfloat16)
+                av = T.alloc_local((COLS,), T.float32)
+                sq = T.alloc_local((COLS,), T.float32)
+                col = T.alloc_local((COLS,), T.float32)
+                coef = T.alloc_local((2 * MULT + MULT * MULT,), T.float32)
+                red = T.alloc_local((1,), T.float32)
+                xq = T.alloc_local((COLS,), T.float8_e4m3fn)
+
+                base_gen = T.alloc_var(T.int64, init=Ctrl[3])
+                num_tiles = T.alloc_var(T.int32, init=T.ceildiv(M, block_M))
+
+                if cta_id < splits:
+                    h0_init = cta_id * block_H
+                    for v in T.vectorized(COLS):
+                        wv[v] = weight[h0_init + c0 + v]
+                    for i, j in T.Parallel(N - MIXES, block_H):
+                        F_shared[MIXES + i, j] = 0.0
+                        F_mid[MIXES + i, j] = 0.0
+                        F_low[MIXES + i, j] = 0.0
+
+                for step in T.serial(num_tiles + 1):
+                    slot_p = step & 3
+                    tok = step * block_M + row
+                    valid_tok = tok < M
+                    src = T.min(tok, M - 1)
+
+                    if cta_id < splits:
+                        if step < num_tiles:
+                            h0 = cta_id * block_H
+                            issue_fn_async(Fn, Fn_stage, h0, 0, tx)
+                            T.clear(C_local)
+                            for k in T.unroll(MULT):
+                                coef[k] = pre_in[src, k]
+                            if mode == "post_pre":
+                                for k in T.unroll(MULT):
+                                    coef[MULT + k] = mix_post[src, k]
+                                for k in T.unroll(MULT * MULT):
+                                    coef[2 * MULT + k] = mix_comb[
+                                        src, k // MULT, k % MULT
+                                    ]
+                            if valid_tok:
+                                for m in T.unroll(MULT):
+                                    for v in T.vectorized(COLS):
+                                        rv[m * COLS + v] = R[
+                                            tok, m * H + h0 + c0 + v
+                                        ]
+                            else:
+                                for m in T.unroll(MULT):
+                                    for v in T.unroll(COLS):
+                                        rv[m * COLS + v] = T.bfloat16(0.0)
+                            T.sync_threads()
+                            if mode == "post_pre":
+                                for v in T.vectorized(COLS):
+                                    xv[v] = X[0, src, h0 + c0 + v]
+                            for v in T.unroll(COLS):
+                                sq[v] = 0.0
+                                col[v] = 0.0
+
+                            for n in T.unroll(MULT):
+                                if n + 1 < MULT:
+                                    issue_fn_async(
+                                        Fn,
+                                        Fn_stage,
+                                        (n + 1) * H + h0,
+                                        (n + 1) & 1,
+                                        tx,
+                                    )
+                                    T.ptx_wait_group(1)
+                                else:
+                                    T.ptx_wait_group(0)
+                                split_fn_stage(
+                                    Fn_stage, n & 1, F_shared, F_mid, F_low, tx
+                                )
+                                if mode == "post_pre":
+                                    for v in T.unroll(COLS):
+                                        av[v] = coef[2 * MULT + n] * T.Cast(
+                                            T.float32, rv[v]
+                                        )
+                                        av[v] = T.fma(
+                                            coef[MULT + n],
+                                            T.Cast(T.float32, xv[v]),
+                                            av[v],
+                                        )
+                                        for m in T.unroll(1, MULT):
+                                            av[v] = T.fma(
+                                                coef[2 * MULT + m * MULT + n],
+                                                T.Cast(
+                                                    T.float32, rv[m * COLS + v]
+                                                ),
+                                                av[v],
+                                            )
+                                        nv[v] = T.Cast(T.bfloat16, av[v])
+                                    if valid_tok:
+                                        for v in T.vectorized(COLS):
+                                            R_out[
+                                                tok, n * H + h0 + c0 + v
+                                            ] = nv[v]
+                                else:
+                                    for v in T.unroll(COLS):
+                                        nv[v] = rv[n * COLS + v]
+                                for v in T.unroll(COLS):
+                                    av[v] = T.Cast(T.float32, nv[v])
+                                    sq[v] += av[v] * av[v]
+                                    col[v] += coef[n] * av[v]
+                                for v4 in T.unroll(COLS // 4):
+                                    for j in T.vectorized(4):
+                                        A_shared[row, c0 + v4 * 4 + j] = av[
+                                            v4 * 4 + j
+                                        ]
+                                T.sync_threads()
+                                T.gemm(
+                                    A_shared, F_shared, C_local, transpose_B=True
+                                )
+                                T.gemm(
+                                    A_shared, F_mid, C_local, transpose_B=True
+                                )
+                                T.gemm(
+                                    A_shared, F_low, C_local, transpose_B=True
+                                )
+                                T.sync_threads()
+
+                            for v in T.unroll(COLS):
+                                nv[v] = T.Cast(T.bfloat16, col[v])
+                            red[0] = 0.0
+                            for v in T.unroll(COLS):
+                                red[0] += T.Cast(T.float32, nv[v]) * T.Cast(
+                                    T.float32, nv[v]
+                                )
+                            red[0] += T.shfl_xor(red[0], 4)
+                            red[0] += T.shfl_xor(red[0], 2)
+                            red[0] += T.shfl_xor(red[0], 1)
+                            if lane == 0 and valid_tok:
+                                Q_ring[slot_p, row, cta_id] = red[0]
+                            red[0] = 0.0
+                            for v in T.unroll(COLS):
+                                red[0] += sq[v]
+                            red[0] += T.shfl_xor(red[0], 4)
+                            red[0] += T.shfl_xor(red[0], 2)
+                            red[0] += T.shfl_xor(red[0], 1)
+                            if lane == 0 and valid_tok:
+                                S_ring[slot_p, row, cta_id] = red[0]
+                            for i_m, j_m in T.Parallel(block_M, MIXES):
+                                if step * block_M + i_m < M:
+                                    P_ring[slot_p, i_m, cta_id, j_m] = C_local[
+                                        i_m, j_m
+                                    ]
+                            T.sync_threads()
+                            T.call_extern(
+                                "handle",
+                                "tl_mhc_publish_slot_gen",
+                                T.address_of(SlotGen[slot_p, cta_id]),
+                                base_gen + T.cast(step + 1, T.int64),
+                            )
+                    else:
+                        if step > 0:
+                            tile_c = step - 1
+                            slot_c = tile_c & 3
+                            _v080_sinkhorn_ring_consume(
+                                P_ring,
+                                S_ring,
+                                SlotGen,
+                                scale,
+                                base,
+                                post_out,
+                                comb_out,
+                                pre_out,
+                                slot_c,
+                                base_gen + T.cast(step, T.int64),
+                                0,
+                                tile_c,
+                                M,
+                                M,
+                                cta_id - splits,
+                                tx,
+                                splits,
+                                K,
+                                rms_eps,
+                                hc_eps,
+                                sinkhorn_repeat,
+                                post_mult,
+                            )
+
+                    if step < num_tiles:
+                        T.call_extern(
+                            "handle",
+                            "tl_mhc_coop_grid_barrier_u64",
+                            T.address_of(Ctrl[0]),
+                            T.int32(total_ctas),
+                        )
+
+                    if cta_id < splits:
+                        if step < num_tiles:
+                            h0_post = cta_id * block_H
+                            for g in T.unroll(g_iters):
+                                s_i = g * LANES + lane
+                                if valid_tok and s_i < splits:
+                                    q_sh[row, s_i] = Q_ring[slot_p, row, s_i]
+                            T.sync_threads()
+                            if lane == 0:
+                                if valid_tok:
+                                    t_sum = T.alloc_var(T.float32, init=0.0)
+                                    for s_i in T.unroll(splits):
+                                        t_sum += q_sh[row, s_i]
+                                    rms_sh[row] = T.rsqrt(t_sum / H + rms_eps)
+                                else:
+                                    rms_sh[row] = 0.0
+                            T.sync_threads()
+                            inv_r = rms_sh[row]
+                            for v in T.unroll(COLS):
+                                nv[v] = T.Cast(
+                                    T.bfloat16,
+                                    T.Cast(T.float32, nv[v])
+                                    * inv_r
+                                    * T.Cast(T.float32, wv[v]),
+                                )
+                            if write_bf16:
+                                if valid_tok:
+                                    for v in T.vectorized(COLS):
+                                        y[tok, h0_post + c0 + v] = nv[v]
+                            ue8m0 = T.alloc_var(
+                                T.uint8,
+                                init=T.call_extern(
+                                    T.uint8,
+                                    "vllm_cast_block_mxfp8_16",
+                                    T.address_of(nv[0]),
+                                    T.address_of(xq[0]),
+                                ),
+                            )
+                            if valid_tok:
+                                for v in T.vectorized(COLS):
+                                    yq[tok, h0_post + c0 + v] = xq[v]
+                                if (lane & 1) == 0:
+                                    ysf[tok, (h0_post + c0) // 32] = ue8m0
+
+                if (cta_id == splits) & (tx == 0) & (num_tiles > 0):
+                    Ctrl[3] = base_gen + T.cast(num_tiles, T.int64)
+
+    return mhc_decode_coop
+
+
+@tilelang.jit(pass_configs=_PREFILL_CHUNK_PASS_CONFIGS)
+def mhc_decode_roce_coop_v080(
+    hidden_size: int,
+    direct_roce_spec: DirectRoceSpec,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_repeat: int,
+    write_bf16: bool = False,
+    skip_wait: bool = False,
+    post_mult: float = 2.0,
+    block_M: int = BLOCK_M,
+    block_H: int = BLOCK_H,
+):
+    """v0.8.0 K1 (`SPARK_V080_MHC_DECODE=1`): dedicated M<=60 (1..4 tiles) single-stream
+    48-CTA cooperative DirectMesh RoCE decode mHC (`0-ULP` exact, FULL CUDA Graph safe)."""
+    assert hidden_size % block_H == 0
+    assert 2 <= direct_roce_spec.world <= MAX_RANK_ORDER_WORLD
+    splits = hidden_size // block_H
+    total_ctas = splits + _V080_MHC_SINKHORN_CTAS
+    K = MULT * hidden_size
+    N = 32
+    LANES = 8
+    COLS = block_H // LANES
+    assert COLS == 16
+    threads = block_M * LANES
+    H = hidden_size
+    sf_width = 4 * scale_words(hidden_size)
+    g_iters = (splits + LANES - 1) // LANES
+    chunks_per_row = block_H // 4
+    total_fn_chunks = MIXES * chunks_per_row
+    fn_chunks_per_thread = total_fn_chunks // threads
+    roce_header = render_direct_source(direct_roce_spec)
+    combined_header = (
+        _MHC_CP_ASYNC_EF_HEADER
+        + "\n"
+        + _MHC_FUSED_NORM_HEADER
+        + "\n"
+        + roce_header
+        + "\n"
+        + _V080_MHC_COOP_HEADER
+    )
+    M, Mq, n_counters = T.dynamic("M, Mq, n_counters")
+
+    @T.macro
+    def issue_fn_async(Fn, Fn_stage, k0, stage_idx, tx):
+        for c in T.unroll(fn_chunks_per_thread):
+            ch = c * threads + tx
+            i = ch // chunks_per_row
+            j4 = (ch % chunks_per_row) * 4
+            T.call_extern(
+                "handle",
+                "tl::dsv41_mhc_cp16_ef",
+                T.address_of(Fn_stage[stage_idx, i, j4]),
+                T.address_of(Fn[i, k0 + j4]),
+            )
+        T.ptx_commit_group()
+
+    @T.macro
+    def split_fn_stage(Fn_stage, stage_idx, F_shared, F_mid, F_low, tx):
+        for c in T.unroll(fn_chunks_per_thread):
+            ch = c * threads + tx
+            i = ch // chunks_per_row
+            j4 = (ch % chunks_per_row) * 4
+            for v in T.unroll(4):
+                f = Fn_stage[stage_idx, i, j4 + v]
+                high = T.reinterpret(
+                    T.reinterpret(f, T.uint32) & 0xFFFFE000, T.float32
+                )
+                rest = f - high
+                middle = T.reinterpret(
+                    T.reinterpret(rest, T.uint32) & 0xFFFFE000, T.float32
+                )
+                F_shared[i, j4 + v] = high
+                F_mid[i, j4 + v] = middle
+                F_low[i, j4 + v] = rest - middle
+
+    @T.prim_func
+    def mhc_decode_roce_coop(
+        R: T.Tensor((M, K), T.bfloat16),
+        mix_post: T.Tensor((M, MULT), T.float32),
+        mix_comb: T.Tensor((M, MULT, MULT), T.float32),
+        pre_in: T.Tensor((M, MULT), T.float32),
+        Fn: T.Tensor((MIXES, K), T.float32),
+        scale: T.Tensor((3,), T.float32),
+        base: T.Tensor((MIXES,), T.float32),
+        weight: T.Tensor((H,), T.bfloat16),
+        R_out: T.Tensor((M, K), T.bfloat16),
+        P_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits, MIXES), T.float32),
+        S_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits), T.float32),
+        Q_ring: T.Tensor((_V080_MHC_RING_SLOTS, block_M, splits), T.float32),
+        post_out: T.Tensor((M, MULT), T.float32),
+        comb_out: T.Tensor((M, MULT, MULT), T.float32),
+        pre_out: T.Tensor((M, MULT), T.float32),
+        y: T.Tensor((M, H), T.bfloat16),
+        yq: T.Tensor((Mq, H), T.float8_e4m3fn),
+        ysf: T.Tensor((Mq, sf_width), T.uint8),
+        Ctrl: T.Tensor((8,), T.int64),
+        SlotGen: T.Tensor((_V080_MHC_RING_SLOTS, splits), T.int64),
+        counters: T.Tensor((n_counters,), T.int32),
+        region_base: T.int64,
+        recv_off: T.int32,
+        flag_off: T.int32,
+        send_off: T.int32,
+        ctrl_off: T.int32,
+        slot_bytes: T.int32,
+        tail_index: T.int32,
+        rung_index: T.int32,
+        arrival_index: T.int32,
+        poller_index: T.int32,
+        probe_only: T.int32,
+    ):
+        with T.Kernel(total_ctas, threads=threads) as cta_id:
+            T.import_source(combined_header)
+            T.annotate_min_blocks_per_sm(1)
+            pdl.wait()
+            tx = T.get_thread_binding()
+            row = tx // LANES
+            lane = tx % LANES
+            c0 = lane * COLS
+
+            coop_ok = T.alloc_var(
+                T.int32,
+                init=T.call_extern(
+                    "int32",
+                    "tl_mhc_probe_coop_grid",
+                    T.address_of(Ctrl[2]),
+                    probe_only,
+                ),
+            )
+            if coop_ok != 0:
+                A_shared = T.alloc_shared((block_M, block_H), T.float32)
+                F_shared = T.alloc_shared((N, block_H), T.float32)
+                F_mid = T.alloc_shared((N, block_H), T.float32)
+                F_low = T.alloc_shared((N, block_H), T.float32)
+                Fn_stage = T.alloc_shared((2, MIXES, block_H), T.float32)
+                q_sh = T.alloc_shared((block_M, splits), T.float32)
+                rms_sh = T.alloc_shared((block_M,), T.float32)
+                s_leader = T.alloc_shared((1,), T.uint32)
+                C_local = T.alloc_fragment((block_M, N), T.float32)
+
+                xv = T.alloc_local((COLS,), T.bfloat16)
+                rv = T.alloc_local((MULT * COLS,), T.bfloat16)
+                nv = T.alloc_local((COLS,), T.bfloat16)
+                wv = T.alloc_local((COLS,), T.bfloat16)
+                av = T.alloc_local((COLS,), T.float32)
+                sq = T.alloc_local((COLS,), T.float32)
+                col = T.alloc_local((COLS,), T.float32)
+                coef = T.alloc_local((2 * MULT + MULT * MULT,), T.float32)
+                red = T.alloc_local((1,), T.float32)
+                xq = T.alloc_local((COLS,), T.float8_e4m3fn)
+
+                base_gen = T.alloc_var(T.int64, init=Ctrl[3])
+                num_tiles = T.alloc_var(T.int32, init=T.ceildiv(M, block_M))
+                seq = roce_read_seq(counters)
+
+                if cta_id < splits:
+                    h0_init = cta_id * block_H
+                    for v in T.vectorized(COLS):
+                        wv[v] = weight[h0_init + c0 + v]
+                    for i, j in T.Parallel(N - MIXES, block_H):
+                        F_shared[MIXES + i, j] = 0.0
+                        F_mid[MIXES + i, j] = 0.0
+                        F_low[MIXES + i, j] = 0.0
+                    if not skip_wait:
+                        T.call_extern(
+                            "roce_wait_peers_anygrid",
+                            tx,
+                            T.address_of(s_leader[0]),
+                            T.address_of(counters[poller_index]),
+                            T.cast(splits, T.uint32),
+                            T.call_extern(
+                                "roce_ptr",
+                                region_base + T.cast(flag_off, T.int64),
+                                dtype="handle",
+                            ),
+                            seq,
+                            T.call_extern(
+                                "roce_ptr",
+                                region_base + T.cast(ctrl_off, T.int64),
+                                dtype="handle",
+                            ),
+                            T.address_of(counters[rung_index]),
+                            T.address_of(counters[arrival_index]),
+                            T.cast(M * H * 2, T.uint32),
+                            dtype="handle",
+                        )
+                        T.sync_threads()
+
+                for step in T.serial(num_tiles + 1):
+                    slot_p = step & 3
+                    tok = step * block_M + row
+                    valid_tok = tok < M
+                    src = T.min(tok, M - 1)
+
+                    if cta_id < splits:
+                        if step < num_tiles:
+                            h0 = cta_id * block_H
+                            issue_fn_async(Fn, Fn_stage, h0, 0, tx)
+                            T.clear(C_local)
+                            for k in T.unroll(MULT):
+                                coef[k] = pre_in[src, k]
+                            for k in T.unroll(MULT):
+                                coef[MULT + k] = mix_post[src, k]
+                            for k in T.unroll(MULT * MULT):
+                                coef[2 * MULT + k] = mix_comb[
+                                    src, k // MULT, k % MULT
+                                ]
+                            if valid_tok:
+                                for m in T.unroll(MULT):
+                                    for v in T.vectorized(COLS):
+                                        rv[m * COLS + v] = R[
+                                            tok, m * H + h0 + c0 + v
+                                        ]
+                            else:
+                                for m in T.unroll(MULT):
+                                    for v in T.unroll(COLS):
+                                        rv[m * COLS + v] = T.bfloat16(0.0)
+                            T.sync_threads()
+
+                            T.call_extern(
+                                "roce_reduce_pair_bf16_shfl8",
+                                T.call_extern(
+                                    "roce_ptr",
+                                    region_base + T.cast(send_off, T.int64),
+                                    dtype="handle",
+                                ),
+                                T.call_extern(
+                                    "roce_ptr",
+                                    region_base + T.cast(recv_off, T.int64),
+                                    dtype="handle",
+                                ),
+                                T.cast(slot_bytes, T.int64),
+                                seq,
+                                T.address_of(xv[0]),
+                                (T.cast(src, T.int64) * H + T.cast(h0, T.int64))
+                                * 2,
+                                lane,
+                                T.if_then_else(valid_tok, 1, 0),
+                                dtype="handle",
+                            )
+
+                            for v in T.unroll(COLS):
+                                sq[v] = 0.0
+                                col[v] = 0.0
+
+                            for n in T.unroll(MULT):
+                                if n + 1 < MULT:
+                                    issue_fn_async(
+                                        Fn,
+                                        Fn_stage,
+                                        (n + 1) * H + h0,
+                                        (n + 1) & 1,
+                                        tx,
+                                    )
+                                    T.ptx_wait_group(1)
+                                else:
+                                    T.ptx_wait_group(0)
+                                split_fn_stage(
+                                    Fn_stage, n & 1, F_shared, F_mid, F_low, tx
+                                )
+                                for v in T.unroll(COLS):
+                                    av[v] = coef[2 * MULT + n] * T.Cast(
+                                        T.float32, rv[v]
+                                    )
+                                    av[v] = T.fma(
+                                        coef[MULT + n],
+                                        T.Cast(T.float32, xv[v]),
+                                        av[v],
+                                    )
+                                    for m in T.unroll(1, MULT):
+                                        av[v] = T.fma(
+                                            coef[2 * MULT + m * MULT + n],
+                                            T.Cast(
+                                                T.float32, rv[m * COLS + v]
+                                            ),
+                                            av[v],
+                                        )
+                                    nv[v] = T.Cast(T.bfloat16, av[v])
+                                if valid_tok:
+                                    for v in T.vectorized(COLS):
+                                        R_out[tok, n * H + h0 + c0 + v] = nv[v]
+                                for v in T.unroll(COLS):
+                                    av[v] = T.Cast(T.float32, nv[v])
+                                    sq[v] += av[v] * av[v]
+                                    col[v] += coef[n] * av[v]
+                                for v4 in T.unroll(COLS // 4):
+                                    for j in T.vectorized(4):
+                                        A_shared[row, c0 + v4 * 4 + j] = av[
+                                            v4 * 4 + j
+                                        ]
+                                T.sync_threads()
+                                if (
+                                    (step == num_tiles - 1)
+                                    & (n == 0)
+                                    & (tx == 0)
+                                ):
+                                    T.call_extern(
+                                        "roce_tail_anygrid",
+                                        T.address_of(counters[tail_index]),
+                                        T.cast(splits, T.uint32),
+                                        T.address_of(counters[0]),
+                                        seq,
+                                        dtype=T.uint32,
+                                    )
+                                T.gemm(
+                                    A_shared, F_shared, C_local, transpose_B=True
+                                )
+                                T.gemm(
+                                    A_shared, F_mid, C_local, transpose_B=True
+                                )
+                                T.gemm(
+                                    A_shared, F_low, C_local, transpose_B=True
+                                )
+                                T.sync_threads()
+
+                            for v in T.unroll(COLS):
+                                nv[v] = T.Cast(T.bfloat16, col[v])
+                            red[0] = 0.0
+                            for v in T.unroll(COLS):
+                                red[0] += T.Cast(T.float32, nv[v]) * T.Cast(
+                                    T.float32, nv[v]
+                                )
+                            red[0] += T.shfl_xor(red[0], 4)
+                            red[0] += T.shfl_xor(red[0], 2)
+                            red[0] += T.shfl_xor(red[0], 1)
+                            if lane == 0 and valid_tok:
+                                Q_ring[slot_p, row, cta_id] = red[0]
+                            red[0] = 0.0
+                            for v in T.unroll(COLS):
+                                red[0] += sq[v]
+                            red[0] += T.shfl_xor(red[0], 4)
+                            red[0] += T.shfl_xor(red[0], 2)
+                            red[0] += T.shfl_xor(red[0], 1)
+                            if lane == 0 and valid_tok:
+                                S_ring[slot_p, row, cta_id] = red[0]
+                            for i_m, j_m in T.Parallel(block_M, MIXES):
+                                if step * block_M + i_m < M:
+                                    P_ring[slot_p, i_m, cta_id, j_m] = C_local[
+                                        i_m, j_m
+                                    ]
+                            T.sync_threads()
+                            T.call_extern(
+                                "handle",
+                                "tl_mhc_publish_slot_gen",
+                                T.address_of(SlotGen[slot_p, cta_id]),
+                                base_gen + T.cast(step + 1, T.int64),
+                            )
+                    else:
+                        if step > 0:
+                            tile_c = step - 1
+                            slot_c = tile_c & 3
+                            _v080_sinkhorn_ring_consume(
+                                P_ring,
+                                S_ring,
+                                SlotGen,
+                                scale,
+                                base,
+                                post_out,
+                                comb_out,
+                                pre_out,
+                                slot_c,
+                                base_gen + T.cast(step, T.int64),
+                                0,
+                                tile_c,
+                                M,
+                                M,
+                                cta_id - splits,
+                                tx,
+                                splits,
+                                K,
+                                rms_eps,
+                                hc_eps,
+                                sinkhorn_repeat,
+                                post_mult,
+                            )
+
+                    if step < num_tiles:
+                        T.call_extern(
+                            "handle",
+                            "tl_mhc_coop_grid_barrier_u64",
+                            T.address_of(Ctrl[0]),
+                            T.int32(total_ctas),
+                        )
+                        if step == 0:
+                            pdl.trigger()
+
+                    if cta_id < splits:
+                        if step < num_tiles:
+                            h0_post = cta_id * block_H
+                            for g in T.unroll(g_iters):
+                                s_i = g * LANES + lane
+                                if valid_tok and s_i < splits:
+                                    q_sh[row, s_i] = Q_ring[slot_p, row, s_i]
+                            T.sync_threads()
+                            if lane == 0:
+                                if valid_tok:
+                                    t_sum = T.alloc_var(T.float32, init=0.0)
+                                    for s_i in T.unroll(splits):
+                                        t_sum += q_sh[row, s_i]
+                                    rms_sh[row] = T.rsqrt(t_sum / H + rms_eps)
+                                else:
+                                    rms_sh[row] = 0.0
+                            T.sync_threads()
+                            inv_r = rms_sh[row]
+                            for v in T.unroll(COLS):
+                                nv[v] = T.Cast(
+                                    T.bfloat16,
+                                    T.Cast(T.float32, nv[v])
+                                    * inv_r
+                                    * T.Cast(T.float32, wv[v]),
+                                )
+                            if write_bf16:
+                                if valid_tok:
+                                    for v in T.vectorized(COLS):
+                                        y[tok, h0_post + c0 + v] = nv[v]
+                            ue8m0 = T.alloc_var(
+                                T.uint8,
+                                init=T.call_extern(
+                                    T.uint8,
+                                    "vllm_cast_block_mxfp8_16",
+                                    T.address_of(nv[0]),
+                                    T.address_of(xq[0]),
+                                ),
+                            )
+                            if valid_tok:
+                                for v in T.vectorized(COLS):
+                                    yq[tok, h0_post + c0 + v] = xq[v]
+                                if (lane & 1) == 0:
+                                    ysf[tok, (h0_post + c0) // 32] = ue8m0
+
+                if (cta_id == splits) & (tx == 0) & (num_tiles > 0):
+                    Ctrl[3] = base_gen + T.cast(num_tiles, T.int64)
+
+    return mhc_decode_roce_coop
 
 
 @tilelang.jit(pass_configs=_PREFILL_PROJECT_CHUNK_PASS_CONFIGS)
@@ -3867,6 +5465,655 @@ def _finalize_prefill_call(
     )
 
 
+def _mhc_persist_coop_call(
+    hidden: int,
+    rms_eps: float,
+    hc_eps: float,
+    iterations: int,
+    world: int = 1,
+    bands: int = 1,
+    mode: str = "post_pre",
+    write_bf16: bool = True,
+) -> prepare.TileLangCall:
+    kw: dict = {"world": world, "write_bf16": write_bf16}
+    if bands > 1:
+        kw["bands"] = bands
+    if mode != "post_pre":
+        kw["mode"] = mode
+    return prepare.call(
+        mhc_persistent_coop_v080,
+        hidden,
+        rms_eps,
+        hc_eps,
+        iterations,
+        **kw,
+    )
+
+
+@cache
+def _mhc_persist_coop(
+    hidden: int,
+    rms_eps: float,
+    hc_eps: float,
+    iterations: int,
+    world: int = 1,
+    bands: int = 1,
+    mode: str = "post_pre",
+    write_bf16: bool = True,
+):
+    return _make(
+        _mhc_persist_coop_call(
+            hidden, rms_eps, hc_eps, iterations, world, bands, mode, write_bf16
+        )
+    )
+
+
+def _mhc_decode_coop_call(
+    hidden: int,
+    mode: str,
+    rms_eps: float,
+    hc_eps: float,
+    iterations: int,
+    write_bf16: bool = False,
+) -> prepare.TileLangCall:
+    return prepare.call(
+        mhc_decode_coop_v080,
+        hidden,
+        mode,
+        rms_eps,
+        hc_eps,
+        iterations,
+        write_bf16=write_bf16,
+    )
+
+
+@cache
+def _mhc_decode_coop(
+    hidden: int,
+    mode: str,
+    rms_eps: float,
+    hc_eps: float,
+    iterations: int,
+    write_bf16: bool = False,
+):
+    return _make(
+        _mhc_decode_coop_call(hidden, mode, rms_eps, hc_eps, iterations, write_bf16)
+    )
+
+
+def _mhc_decode_roce_coop_call(
+    hidden: int,
+    direct_roce_spec: DirectRoceSpec,
+    rms_eps: float,
+    hc_eps: float,
+    iterations: int,
+    write_bf16: bool = False,
+    skip_wait: bool = False,
+) -> prepare.TileLangCall:
+    return prepare.call(
+        mhc_decode_roce_coop_v080,
+        hidden,
+        direct_roce_spec,
+        rms_eps,
+        hc_eps,
+        iterations,
+        write_bf16=write_bf16,
+        skip_wait=skip_wait,
+    )
+
+
+@cache
+def _mhc_decode_roce_coop(
+    hidden: int,
+    direct_roce_spec: DirectRoceSpec,
+    rms_eps: float,
+    hc_eps: float,
+    iterations: int,
+    write_bf16: bool = False,
+    skip_wait: bool = False,
+):
+    return _make(
+        _mhc_decode_roce_coop_call(
+            hidden,
+            direct_roce_spec,
+            rms_eps,
+            hc_eps,
+            iterations,
+            write_bf16,
+            skip_wait,
+        )
+    )
+
+
+def _v080_roce_spec_key(roce_spec: object | None) -> tuple:
+    """Deterministic hashable geometry key covering all fields of DirectRoceSpec."""
+    if roce_spec is None:
+        return ()
+    d = getattr(roce_spec, "__dict__", None)
+    if isinstance(d, dict) and d:
+        items = []
+        for k, v in sorted(d.items()):
+            if k.startswith("_"):
+                continue
+            try:
+                hash(v)
+                items.append((k, v))
+            except TypeError:
+                items.append((k, repr(v)))
+        return tuple(items)
+    try:
+        hash(roce_spec)
+        return (roce_spec,)
+    except TypeError:
+        return (id(roce_spec),)
+
+
+def _v080_tp_world_size_active() -> int:
+    try:
+        from vllm.distributed import model_parallel_is_initialized
+
+        if model_parallel_is_initialized():
+            return int(get_tensor_model_parallel_world_size() or 1)
+    except Exception:
+        pass
+    return 1
+
+
+def _negotiate_v080_mhc_tp_unanimity(local_flags: list[int]) -> list[bool]:
+    """Ensure every TP rank reaches identical cooperative-kernel readiness decisions."""
+    if not local_flags:
+        return []
+    world = _v080_tp_world_size_active()
+    if world <= 1:
+        return [bool(x) for x in local_flags]
+    try:
+        from vllm.distributed import get_tp_group
+
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            tp_group = get_tp_group()
+            grp_world = int(getattr(tp_group, "world_size", world) or world)
+            if grp_world <= 1:
+                return [bool(x) for x in local_flags]
+            cpu_grp = getattr(tp_group, "cpu_group", None) or getattr(
+                tp_group, "device_group", None
+            )
+            gathered: list[list[int]] = [None] * grp_world  # type: ignore[list-item]
+            torch.distributed.all_gather_object(
+                gathered, [int(bool(x)) for x in local_flags], group=cpu_grp
+            )
+            return [
+                all(
+                    isinstance(rv, list) and len(rv) == len(local_flags) and int(rv[i]) == 1
+                    for rv in gathered
+                )
+                for i in range(len(local_flags))
+            ]
+    except Exception:
+        logger.warning(
+            "TP unanimity negotiation failed for v0.8.0 cooperative mHC; failing closed",
+            exc_info=True,
+        )
+    return [False] * len(local_flags)
+
+
+def _verify_v080_mhc_coop_proof_tag(tag: int, needed_ctas: int) -> bool:
+    """Require positive 64-bit launcher-level cooperative execution evidence
+    `(0xC009A57A << 32) | (cap << 16) | needed_ctas` (rejecting gridDim-only stamps)."""
+    u = int(tag) & 0xFFFFFFFFFFFFFFFF
+    magic = (u >> 32) & 0xFFFFFFFF
+    cap = (u >> 16) & 0xFFFF
+    launched = u & 0xFFFF
+    exp = min(int(needed_ctas), 65535)
+    return magic == _V080_COOP_PROOF_MAGIC and cap >= exp and launched == exp
+
+
+def _probe_v080_mhc_persist_ready(
+    device: torch.device,
+    hidden: int,
+    rms_eps: float,
+    hc_eps: float,
+    iterations: int,
+    world: int = 1,
+    bands: int = 1,
+    mode: str = "post_pre",
+    write_bf16: bool = True,
+    *,
+    allow_lazy_probe: bool = False,
+) -> bool:
+    """Prove 48-CTA (`splits + 8`) occupancy & `cudaLaunchCooperativeKernel` residency
+    for the EXACT compiled `(hidden, rms_eps, hc_eps, iterations, world, bands, mode, write_bf16)`
+    specialization (P0-3: never authorize an unprobed specialization)."""
+    dev = _normalize_device(device)
+    dev_idx = dev.index or 0
+    key = (
+        dev_idx,
+        int(hidden),
+        float(rms_eps),
+        float(hc_eps),
+        int(iterations),
+        int(world),
+        int(bands),
+        str(mode),
+        bool(write_bf16),
+    )
+    cached = _V080_MHC_PERSIST_READY.get(key)
+    if cached is not None:
+        return cached
+    if (
+        hidden % BLOCK_H != 0
+        or bands < 1
+        or (hidden // BLOCK_H) % bands != 0
+        or not torch.cuda.is_available()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    # On multi-rank TP (>1), runtime dispatch MUST only use specializations that were
+    # pre-probed and unanimously negotiated across all TP ranks during bind().
+    if not allow_lazy_probe and _v080_tp_world_size_active() > 1:
+        return False
+    splits = hidden // BLOCK_H
+    needed_ctas = splits + _V080_MHC_SINKHORN_CTAS
+    if _device_sm_count(dev) < needed_ctas:
+        _V080_MHC_PERSIST_READY[key] = False
+        return False
+    try:
+        _, _, P_ring, S_ring, Q_ring = _v080_mhc_ring_buffers(dev, hidden)
+        ctrl, slot_gen = _v080_mhc_coop_ctrl(dev, splits)
+        ctrl[2].zero_()
+        sf_w = 4 * scale_words(hidden)
+        x_shape = (
+            (int(bands), int(world), 1, hidden // int(bands))
+            if int(bands) > 1
+            else (int(world), 1, hidden)
+        )
+        fn_cols = hidden if str(mode) == "broadcast" else MULT * hidden
+        x_d = torch.zeros(x_shape, dtype=torch.bfloat16, device=dev)
+        r_d = torch.zeros((1, MULT * hidden), dtype=torch.bfloat16, device=dev)
+        mp_d = torch.zeros((1, MULT), dtype=torch.float32, device=dev)
+        mc_d = torch.zeros((1, MULT, MULT), dtype=torch.float32, device=dev)
+        fn_d = torch.zeros((MIXES, fn_cols), dtype=torch.float32, device=dev)
+        sc_d = torch.ones((3,), dtype=torch.float32, device=dev)
+        bs_d = torch.zeros((MIXES,), dtype=torch.float32, device=dev)
+        w_d = torch.ones((hidden,), dtype=torch.bfloat16, device=dev)
+        y_d = torch.zeros((1, hidden), dtype=torch.bfloat16, device=dev)
+        yq_d = torch.zeros((1, hidden), dtype=torch.float8_e4m3fn, device=dev)
+        ysf_d = torch.zeros((1, sf_w), dtype=torch.uint8, device=dev)
+        kern = _mhc_persist_coop(
+            hidden,
+            rms_eps,
+            hc_eps,
+            iterations,
+            int(world),
+            int(bands),
+            str(mode),
+            bool(write_bf16),
+        )
+        kern(
+            x_d,
+            r_d,
+            mp_d,
+            mc_d,
+            mp_d,
+            fn_d,
+            sc_d,
+            bs_d,
+            w_d,
+            r_d,
+            P_ring,
+            S_ring,
+            Q_ring,
+            mp_d,
+            mc_d,
+            mp_d,
+            y_d,
+            yq_d,
+            ysf_d,
+            ctrl,
+            slot_gen,
+            0,
+            1,
+            1,
+        )
+        tag = int(ctrl[2].item())
+        ok = _verify_v080_mhc_coop_proof_tag(tag, needed_ctas)
+    except Exception:
+        ok = False
+    _V080_MHC_PERSIST_READY[key] = ok
+    return ok
+
+
+def _probe_v080_mhc_decode_ready(
+    device: torch.device,
+    hidden: int,
+    rms_eps: float,
+    hc_eps: float,
+    iterations: int,
+    roce_spec: DirectRoceSpec | None = None,
+    *,
+    mode: str = "post_pre",
+    write_bf16: bool = True,
+    skip_wait: bool | None = None,
+    allow_lazy_probe: bool = False,
+) -> bool:
+    """Prove 48-CTA occupancy & cooperative residency for the EXACT compiled M<=60 decode mHC
+    specialization (including mode, write_bf16, numerical params, and full DirectRoceSpec geometry)."""
+    dev = _normalize_device(device)
+    dev_idx = dev.index or 0
+    eff_mode = "post_pre" if roce_spec is not None else str(mode)
+    eff_skip_wait = (
+        bool(getattr(roce_spec, "ring4", False))
+        if (roce_spec is not None and skip_wait is None)
+        else bool(skip_wait or False)
+    )
+    key = (
+        dev_idx,
+        int(hidden),
+        eff_mode,
+        float(rms_eps),
+        float(hc_eps),
+        int(iterations),
+        bool(write_bf16),
+        _v080_roce_spec_key(roce_spec),
+        eff_skip_wait,
+    )
+    cached = _V080_MHC_DECODE_READY.get(key)
+    if cached is not None:
+        return cached
+    if (
+        hidden % BLOCK_H != 0
+        or not torch.cuda.is_available()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    if not allow_lazy_probe and _v080_tp_world_size_active() > 1:
+        return False
+    splits = hidden // BLOCK_H
+    needed_ctas = splits + _V080_MHC_SINKHORN_CTAS
+    if _device_sm_count(dev) < needed_ctas:
+        _V080_MHC_DECODE_READY[key] = False
+        return False
+    try:
+        _, _, P_ring, S_ring, Q_ring = _v080_mhc_ring_buffers(dev, hidden)
+        ctrl, slot_gen = _v080_mhc_coop_ctrl(dev, splits)
+        ctrl[2].zero_()
+        sf_w = 4 * scale_words(hidden)
+        r_d = torch.zeros((1, MULT * hidden), dtype=torch.bfloat16, device=dev)
+        mp_d = torch.zeros((1, MULT), dtype=torch.float32, device=dev)
+        mc_d = torch.zeros((1, MULT, MULT), dtype=torch.float32, device=dev)
+        fn_d = torch.zeros((MIXES, MULT * hidden), dtype=torch.float32, device=dev)
+        sc_d = torch.ones((3,), dtype=torch.float32, device=dev)
+        bs_d = torch.zeros((MIXES,), dtype=torch.float32, device=dev)
+        w_d = torch.ones((hidden,), dtype=torch.bfloat16, device=dev)
+        y_d = torch.zeros((1, hidden), dtype=torch.bfloat16, device=dev)
+        yq_d = torch.zeros((1, hidden), dtype=torch.float8_e4m3fn, device=dev)
+        ysf_d = torch.zeros((1, sf_w), dtype=torch.uint8, device=dev)
+        if roce_spec is not None:
+            cnt_d = torch.zeros((16,), dtype=torch.int32, device=dev)
+            kern_r = _mhc_decode_roce_coop(
+                hidden,
+                roce_spec,
+                rms_eps,
+                hc_eps,
+                iterations,
+                bool(write_bf16),
+                eff_skip_wait,
+            )
+            kern_r(
+                r_d,
+                mp_d,
+                mc_d,
+                mp_d,
+                fn_d,
+                sc_d,
+                bs_d,
+                w_d,
+                r_d,
+                P_ring,
+                S_ring,
+                Q_ring,
+                mp_d,
+                mc_d,
+                mp_d,
+                y_d,
+                yq_d,
+                ysf_d,
+                ctrl,
+                slot_gen,
+                cnt_d,
+                0,
+                0,
+                0,
+                0,
+                0,
+                hidden * 2,
+                1,
+                2,
+                3,
+                4,
+                1,
+            )
+        else:
+            x_d = torch.zeros((1, 1, hidden), dtype=torch.bfloat16, device=dev)
+            kern_d = _mhc_decode_coop(
+                hidden,
+                eff_mode,
+                rms_eps,
+                hc_eps,
+                iterations,
+                bool(write_bf16),
+            )
+            kern_d(
+                x_d,
+                r_d,
+                mp_d,
+                mc_d,
+                mp_d,
+                fn_d,
+                sc_d,
+                bs_d,
+                w_d,
+                r_d,
+                P_ring,
+                S_ring,
+                Q_ring,
+                mp_d,
+                mc_d,
+                mp_d,
+                y_d,
+                yq_d,
+                ysf_d,
+                ctrl,
+                slot_gen,
+                1,
+            )
+        tag = int(ctrl[2].item())
+        ok = _verify_v080_mhc_coop_proof_tag(tag, needed_ctas)
+    except Exception:
+        ok = False
+    _V080_MHC_DECODE_READY[key] = ok
+    return ok
+
+
+def _bind_and_negotiate_v080_mhc_persist_specs(
+    device: torch.device,
+    hidden: int,
+    mix: tuple[float, float, int],
+    entries: list[tuple[str, int]] | tuple[tuple[str, int], ...],
+) -> dict[tuple, bool]:
+    """Deterministically compile/probe all persistent mHC specs inside per-spec
+    `try/except` guards and ALWAYS execute `_negotiate_v080_mhc_tp_unanimity` once —
+    covering cached hits, `<48` SM unsupported devices, and single-rank compile failures."""
+    dev_idx_p = _normalize_device(device).index or 0
+    sm_ok_p = False
+    try:
+        sm_ok_p = (
+            hidden // BLOCK_H + _V080_MHC_SINKHORN_CTAS
+        ) <= _device_sm_count(device)
+        if sm_ok_p:
+            _v080_mhc_ring_buffers(device, hidden)
+            _v080_mhc_coop_ctrl(device, hidden // BLOCK_H)
+    except Exception:
+        sm_ok_p = False
+
+    band_count_p = (
+        10
+        if hidden % (10 * 256) == 0
+        else (5 if hidden % (5 * 256) == 0 else 4)
+    )
+    persist_probe_specs: list[tuple[int, int, str, bool]] = []
+    for mode, world in entries:
+        if mode in ("post_pre", "pre", "broadcast"):
+            for wb in (True, False):
+                persist_probe_specs.append((world, 1, mode, wb))
+        if (
+            mode == "post_pre"
+            and world >= 2
+            and (hidden // BLOCK_H) % band_count_p == 0
+        ):
+            for wb in (True, False):
+                persist_probe_specs.append((world, band_count_p, "post_pre", wb))
+
+    local_persist_vec: list[int] = []
+    for w_p, b_p, m_p, wb_p in persist_probe_specs:
+        ok_p = False
+        if sm_ok_p:
+            try:
+                _mhc_persist_coop(hidden, *mix, w_p, b_p, m_p, wb_p)
+                ok_p = _probe_v080_mhc_persist_ready(
+                    device,
+                    hidden,
+                    *mix,
+                    w_p,
+                    b_p,
+                    m_p,
+                    wb_p,
+                    allow_lazy_probe=True,
+                )
+            except Exception:
+                ok_p = False
+        local_persist_vec.append(1 if ok_p else 0)
+
+    unanimous_persist = _negotiate_v080_mhc_tp_unanimity(local_persist_vec)
+    results: dict[tuple, bool] = {}
+    for (w_p, b_p, m_p, wb_p), u_ok in zip(persist_probe_specs, unanimous_persist):
+        p_key = (
+            dev_idx_p,
+            int(hidden),
+            float(mix[0]),
+            float(mix[1]),
+            int(mix[2]),
+            int(w_p),
+            int(b_p),
+            str(m_p),
+            bool(wb_p),
+        )
+        _V080_MHC_PERSIST_READY[p_key] = bool(u_ok)
+        results[p_key] = bool(u_ok)
+    return results
+
+
+def _bind_and_negotiate_v080_mhc_decode_specs(
+    device: torch.device,
+    hidden: int,
+    mix: tuple[float, float, int],
+    roce_spec: DirectRoceSpec | None,
+) -> dict[tuple, bool]:
+    """Deterministically compile/probe all decode mHC specs inside per-spec
+    `try/except` guards and ALWAYS execute `_negotiate_v080_mhc_tp_unanimity` once."""
+    dev_idx_d = _normalize_device(device).index or 0
+    sm_ok_d = False
+    try:
+        sm_ok_d = (
+            hidden // BLOCK_H + _V080_MHC_SINKHORN_CTAS
+        ) <= _device_sm_count(device)
+        if sm_ok_d:
+            _v080_mhc_ring_buffers(device, hidden)
+            _v080_mhc_coop_ctrl(device, hidden // BLOCK_H)
+    except Exception:
+        sm_ok_d = False
+
+    decode_local_specs = [
+        (m_d, wb_d) for m_d in ("post_pre", "pre") for wb_d in (True, False)
+    ]
+    local_decode_vec: list[int] = []
+    for m_d, wb_d in decode_local_specs:
+        ok_d = False
+        if sm_ok_d:
+            try:
+                _mhc_decode_coop(hidden, m_d, *mix, wb_d)
+                ok_d = _probe_v080_mhc_decode_ready(
+                    device,
+                    hidden,
+                    *mix,
+                    None,
+                    mode=m_d,
+                    write_bf16=wb_d,
+                    skip_wait=False,
+                    allow_lazy_probe=True,
+                )
+            except Exception:
+                ok_d = False
+        local_decode_vec.append(1 if ok_d else 0)
+
+    for wb_r in (True, False):
+        ok_r = False
+        if sm_ok_d and roce_spec is not None:
+            try:
+                _mhc_decode_roce_coop(
+                    hidden, roce_spec, *mix, wb_r, roce_spec.ring4
+                )
+                ok_r = _probe_v080_mhc_decode_ready(
+                    device,
+                    hidden,
+                    *mix,
+                    roce_spec,
+                    mode="post_pre",
+                    write_bf16=wb_r,
+                    skip_wait=bool(roce_spec.ring4),
+                    allow_lazy_probe=True,
+                )
+            except Exception:
+                ok_r = False
+        local_decode_vec.append(1 if ok_r else 0)
+
+    unanimous_decode = _negotiate_v080_mhc_tp_unanimity(local_decode_vec)
+    results: dict[tuple, bool] = {}
+    for idx_d, (m_d, wb_d) in enumerate(decode_local_specs):
+        d_key = (
+            dev_idx_d,
+            int(hidden),
+            str(m_d),
+            float(mix[0]),
+            float(mix[1]),
+            int(mix[2]),
+            bool(wb_d),
+            (),
+            False,
+        )
+        val_d = bool(unanimous_decode[idx_d])
+        _V080_MHC_DECODE_READY[d_key] = val_d
+        results[d_key] = val_d
+    if roce_spec is not None:
+        r_geom_key = _v080_roce_spec_key(roce_spec)
+        r_skip = bool(roce_spec.ring4)
+        for idx_r, wb_r in enumerate((True, False)):
+            r_key = (
+                dev_idx_d,
+                int(hidden),
+                "post_pre",
+                float(mix[0]),
+                float(mix[1]),
+                int(mix[2]),
+                bool(wb_r),
+                r_geom_key,
+                r_skip,
+            )
+            val_r = bool(unanimous_decode[len(decode_local_specs) + idx_r])
+            _V080_MHC_DECODE_READY[r_key] = val_r
+            results[r_key] = val_r
+    return results
+
+
 @cache
 def _project_chunk(hidden: int, world: int, bands: int = 1, mode: str = "post_pre"):
     return _make(_project_chunk_call(hidden, world, bands, mode))
@@ -4104,14 +6351,157 @@ def _mhc_pre(
     ):
         x_in = x if x.ndim in (3, 4) else x.unsqueeze(0)
         r_out_2d = updated.view(tokens, streams)
-        proj_c = _project_chunk(hidden, world, bands, mode)
-        fin_c = _finalize_prefill(
-            hidden, k, rms_eps, hc_eps, iterations, bool(write_bf16)
-        )
         dev = residual.device
         dev_idx = _normalize_device(dev).index or 0
         use_l2 = tokens >= _L2_CHUNK_ROWS and _ensure_l2_persist_limit(dev_idx)
         stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+        if (
+            _v080_mhc_persist_enabled()
+            and hidden % BLOCK_H == 0
+            and _probe_v080_mhc_persist_ready(
+                dev,
+                hidden,
+                rms_eps,
+                hc_eps,
+                iterations,
+                world,
+                bands,
+                mode,
+                bool(write_bf16),
+            )
+        ):
+            ring_slab, ring_bytes, P_ring, S_ring, Q_ring = _v080_mhc_ring_buffers(
+                dev, hidden
+            )
+            ctrl_p, slot_gen_p = _v080_mhc_coop_ctrl(dev, splits)
+            persist_kern = _mhc_persist_coop(
+                hidden,
+                rms_eps,
+                hc_eps,
+                iterations,
+                world,
+                bands,
+                mode,
+                bool(write_bf16),
+            )
+            tail_done = False
+            start_off = 0
+            l2_enabled = False
+            try:
+                if (
+                    bands > 1
+                    and finish_tail is not None
+                    and 0 < ready_bands < bands
+                    and tokens > _L2_CHUNK_ROWS
+                ):
+                    proj_c = _project_chunk(hidden, world, bands, mode)
+                    fin_c = _finalize_prefill(
+                        hidden, k, rms_eps, hc_eps, iterations, bool(write_bf16)
+                    )
+                    ov_rows = min(4 * _L2_CHUNK_ROWS, tokens)
+                    _, _, P_ov, S_ov, C_ov, Q_ov = _l2_chunk_buffers(
+                        dev, hidden, ov_rows, chunks=4
+                    )
+                    proj_c(
+                        x_in,
+                        source,
+                        mix_post,
+                        mix_comb,
+                        pre,
+                        fn,
+                        r_out_2d,
+                        P_ov,
+                        S_ov,
+                        C_ov,
+                        Q_ov,
+                        0,
+                        0,
+                        int(ready_bands),
+                    )
+                    finish_tail()
+                    tail_done = True
+                    proj_c(
+                        x_in,
+                        source,
+                        mix_post,
+                        mix_comb,
+                        pre,
+                        fn,
+                        r_out_2d,
+                        P_ov,
+                        S_ov,
+                        C_ov,
+                        Q_ov,
+                        0,
+                        int(ready_bands),
+                        int(bands - ready_bands),
+                    )
+                    fin_c(
+                        P_ov,
+                        S_ov,
+                        C_ov,
+                        Q_ov,
+                        scale,
+                        base,
+                        norm,
+                        post[:ov_rows],
+                        comb[:ov_rows],
+                        pre_out[:ov_rows],
+                        y[:ov_rows],
+                        y_q[:ov_rows],
+                        y_sf[:ov_rows],
+                    )
+                    start_off = ov_rows
+                if not tail_done and finish_tail is not None:
+                    finish_tail()
+                    tail_done = True
+                if start_off < tokens:
+                    if use_l2:
+                        _set_l2_persist_window(
+                            stream_ptr, ring_slab.data_ptr(), ring_bytes, True
+                        )
+                        l2_enabled = True
+                    persist_kern(
+                        x_in,
+                        source,
+                        mix_post,
+                        mix_comb,
+                        pre,
+                        fn,
+                        scale,
+                        base,
+                        norm,
+                        r_out_2d,
+                        P_ring,
+                        S_ring,
+                        Q_ring,
+                        post,
+                        comb,
+                        pre_out,
+                        y,
+                        y_q,
+                        y_sf,
+                        ctrl_p,
+                        slot_gen_p,
+                        int(start_off),
+                        int(tokens - start_off),
+                        0,
+                    )
+            finally:
+                if l2_enabled:
+                    _set_l2_persist_window(stream_ptr, 0, 0, False)
+                if (
+                    use_l2
+                    and _L2_PERSIST_SCOPE_DEPTH.get(dev_idx, 0) == 0
+                    and not _l2_once_enabled()
+                ):
+                    _restore_l2_persist_limit(dev_idx)
+            return
+
+        proj_c = _project_chunk(hidden, world, bands, mode)
+        fin_c = _finalize_prefill(
+            hidden, k, rms_eps, hc_eps, iterations, bool(write_bf16)
+        )
         tail_done = False
         start_off = 0
         l2_enabled = False
@@ -4300,6 +6690,151 @@ def _mhc_pre(
                     if rt is not None:
                         rt.cudaCtxResetPersistingL2Cache()
         return
+    if (
+        _v080_mhc_decode_enabled()
+        and residual.is_cuda
+        and 1 <= tokens <= _V080_MHC_DECODE_MAX_ROWS
+        and not with_aux
+        and not with_addend
+        and hidden % BLOCK_H == 0
+    ):
+        if roce_pending is not None:
+            h = roce_pending.handle
+            spec = direct_spec_from_handle(h)
+            if _probe_v080_mhc_decode_ready(
+                residual.device,
+                hidden,
+                rms_eps,
+                hc_eps,
+                iterations,
+                spec,
+                mode="post_pre",
+                write_bf16=bool(write_bf16),
+                skip_wait=bool(spec.ring4),
+            ):
+                ring_slab, _, P_ring, S_ring, Q_ring = _v080_mhc_ring_buffers(
+                    residual.device, hidden
+                )
+                ctrl_d, slot_gen_d = _v080_mhc_coop_ctrl(residual.device, splits)
+                retain_cuda_graph_capture_resource(
+                    (ring_slab, ctrl_d, slot_gen_d)
+                )
+                r_out_2d = updated.view(tokens, streams)
+                if spec.ring4:
+                    _roce_wait_only(spec)(
+                        h.counters,
+                        int(h.region_base),
+                        int(tokens * hidden * 2),
+                        int(h.flag_off),
+                        int(h.ctrl_off),
+                        int(h.rung_idx),
+                        int(h.arrival_idx),
+                        int(h.poller_idx),
+                    )
+                kd_roce = _mhc_decode_roce_coop(
+                    hidden,
+                    spec,
+                    rms_eps,
+                    hc_eps,
+                    iterations,
+                    bool(write_bf16),
+                    spec.ring4,
+                )
+                kd_roce(
+                    source,
+                    mix_post,
+                    mix_comb,
+                    pre,
+                    fn,
+                    scale,
+                    base,
+                    norm,
+                    r_out_2d,
+                    P_ring,
+                    S_ring,
+                    Q_ring,
+                    post,
+                    comb,
+                    pre_out,
+                    y,
+                    y_q,
+                    y_sf,
+                    ctrl_d,
+                    slot_gen_d,
+                    h.counters,
+                    int(h.region_base),
+                    int(h.recv_off),
+                    int(h.flag_off),
+                    int(h.send_off),
+                    int(h.ctrl_off),
+                    int(h.slot_bytes),
+                    int(h.tail_idx),
+                    int(h.rung_idx),
+                    int(h.arrival_idx),
+                    int(h.poller_idx),
+                    0,
+                )
+                if roce_pending.comm is not None and hasattr(
+                    roce_pending.comm, "finish_direct_op"
+                ):
+                    roce_pending.comm.finish_direct_op()
+                return
+        elif world == 1 and bands == 1 and mode in ("post_pre", "pre"):
+            if _probe_v080_mhc_decode_ready(
+                residual.device,
+                hidden,
+                rms_eps,
+                hc_eps,
+                iterations,
+                None,
+                mode=mode,
+                write_bf16=bool(write_bf16),
+                skip_wait=False,
+            ):
+                ring_slab, _, P_ring, S_ring, Q_ring = _v080_mhc_ring_buffers(
+                    residual.device, hidden
+                )
+                ctrl_d, slot_gen_d = _v080_mhc_coop_ctrl(residual.device, splits)
+                retain_cuda_graph_capture_resource(
+                    (ring_slab, ctrl_d, slot_gen_d)
+                )
+                x_in = x if x.ndim in (3, 4) else x.unsqueeze(0)
+                r_out_2d = updated.view(tokens, streams)
+                if finish_tail is not None:
+                    finish_tail()
+                kd = _mhc_decode_coop(
+                    hidden,
+                    mode,
+                    rms_eps,
+                    hc_eps,
+                    iterations,
+                    bool(write_bf16),
+                )
+                kd(
+                    x_in,
+                    source,
+                    mix_post,
+                    mix_comb,
+                    pre,
+                    fn,
+                    scale,
+                    base,
+                    norm,
+                    r_out_2d,
+                    P_ring,
+                    S_ring,
+                    Q_ring,
+                    post,
+                    comb,
+                    pre_out,
+                    y,
+                    y_q,
+                    y_sf,
+                    ctrl_d,
+                    slot_gen_d,
+                    0,
+                )
+                return
     use_async = (
         _async_sinkhorn_active()
         and residual.is_cuda
@@ -5008,6 +7543,80 @@ class TileLangMHC(nn.Module):
                     _post_collapse_norm_call(hidden, self.rms_eps, w)
                     for w in post_worlds
                 ),
+                *(
+                    [
+                        *(
+                            _mhc_persist_coop_call(
+                                hidden,
+                                *mix,
+                                world=world,
+                                mode=mode,
+                                write_bf16=wb,
+                            )
+                            for mode, world in entries
+                            if mode in ("post_pre", "pre", "broadcast")
+                            for wb in (True, False)
+                        ),
+                        *(
+                            _mhc_persist_coop_call(
+                                hidden,
+                                *mix,
+                                world=world,
+                                bands=(
+                                    10
+                                    if hidden % (10 * 256) == 0
+                                    else (5 if hidden % (5 * 256) == 0 else 4)
+                                ),
+                                mode="post_pre",
+                                write_bf16=wb,
+                            )
+                            for mode, world in entries
+                            if mode == "post_pre"
+                            and world >= 2
+                            and (hidden // BLOCK_H)
+                            % (
+                                10
+                                if hidden % (10 * 256) == 0
+                                else (5 if hidden % (5 * 256) == 0 else 4)
+                            )
+                            == 0
+                            for wb in (True, False)
+                        ),
+                    ]
+                    if _v080_mhc_persist_enabled()
+                    and hidden % BLOCK_H == 0
+                    and (hidden // BLOCK_H + _V080_MHC_SINKHORN_CTAS) <= 48
+                    else []
+                ),
+                *(
+                    [
+                        *(
+                            _mhc_decode_coop_call(
+                                hidden, mode, *mix, write_bf16=wb
+                            )
+                            for mode in ("post_pre", "pre")
+                            for wb in (True, False)
+                        ),
+                        *(
+                            [
+                                _mhc_decode_roce_coop_call(
+                                    hidden,
+                                    roce_spec,
+                                    *mix,
+                                    write_bf16=wb,
+                                    skip_wait=roce_spec.ring4,
+                                )
+                                for wb in (True, False)
+                            ]
+                            if roce_spec is not None
+                            else []
+                        ),
+                    ]
+                    if _v080_mhc_decode_enabled()
+                    and hidden % BLOCK_H == 0
+                    and (hidden // BLOCK_H + _V080_MHC_SINKHORN_CTAS) <= 48
+                    else []
+                ),
             ]
 
         def bind() -> None:
@@ -5075,6 +7684,14 @@ class TileLangMHC(nn.Module):
             _sinkhorn_stream(device)
             _sinkhorn_events(device)
             _sinkhorn_scratch(hidden // BLOCK_H, _ASYNC_SINKHORN_MAX_ROWS, device)
+            if _v080_mhc_persist_enabled() and hidden % BLOCK_H == 0:
+                _bind_and_negotiate_v080_mhc_persist_specs(
+                    device, hidden, mix, entries
+                )
+            if _v080_mhc_decode_enabled() and hidden % BLOCK_H == 0:
+                _bind_and_negotiate_v080_mhc_decode_specs(
+                    device, hidden, mix, roce_spec
+                )
 
         prepare.declare(calls, bind=bind)
 
@@ -5124,11 +7741,67 @@ class TileLangMHC(nn.Module):
         if out_buffers is not None:
             residual_out, post, comb, y, pre_out, y_mxfp8 = out_buffers
         else:
+            cand_bands = (
+                int(previous_output.shape[0])
+                if (previous_output is not None and previous_output.ndim == 4)
+                else 1
+            )
+            cand_world = (
+                int(previous_output.shape[1])
+                if (previous_output is not None and previous_output.ndim == 4)
+                else (
+                    int(previous_output.shape[0])
+                    if (previous_output is not None and previous_output.ndim == 3)
+                    else 1
+                )
+            )
+            has_banded_overlap_prologue = (
+                cand_bands > 1
+                and finish_tail is not None
+                and 0 < ready_bands < cand_bands
+                and tokens > _L2_CHUNK_ROWS
+            )
+            can_alias_r_inplace = (
+                not unchanged
+                and previous_output is not None
+                and not has_banded_overlap_prologue
+                and _v080_mhc_persist_enabled()
+                and tokens >= _PREFILL_CHUNK_MIN_ROWS
+                and roce_pending is None
+                and aux_out is None
+                and previous_addend is None
+                and residual.is_cuda
+                and residual.ndim == 3
+                and residual.is_contiguous()
+                and not torch.cuda.is_current_stream_capturing()
+                and self.hidden_size % BLOCK_H == 0
+                and (
+                    cand_bands == 1
+                    or (self.hidden_size // BLOCK_H) % cand_bands == 0
+                )
+                and _probe_v080_mhc_persist_ready(
+                    device,
+                    self.hidden_size,
+                    self.rms_eps,
+                    self.hc_eps,
+                    self.iterations,
+                    cand_world,
+                    cand_bands,
+                    "post_pre",
+                    bool(write_bf16),
+                )
+            )
             residual_out = (
                 None
                 if unchanged
-                else torch.empty(
-                    (tokens, MULT, self.hidden_size), dtype=residual.dtype, device=device
+                else (
+                    residual
+                    if can_alias_r_inplace
+                    else torch.empty(
+                        (tokens, MULT, self.hidden_size),
+                        dtype=residual.dtype,
+                        device=device,
+                    )
                 )
             )
             y = torch.empty(

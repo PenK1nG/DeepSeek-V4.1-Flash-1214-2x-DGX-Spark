@@ -79,6 +79,7 @@
 #    ./start.sh router    [args...] # Layer 1 multi-pair prefix-affinity + bounded-load SSE router
 #    ./start.sh autoshed  [args...] # hysteresis-gated queue-relief expert_budget autoshed daemon
 #    ./start.sh seed-recall [args]  # seed hot repo/tool/qhash recall snapshots (scripts/seed_recall.py)
+#    ./start.sh uma-tier    [args]  # evaluate independent dual-node GB10 UMA tier headroom (3916/4544/4800 MiB)
 #    DRY_RUN=1 ./start.sh <cmd>     # validate config & print planned commands without touching hosts
 #
 #  Drop-in 1017 Gateway Compatibility (:8089 -> 127.0.0.1:8001):
@@ -393,6 +394,39 @@ SPARK_V070_WQA_MESH="${SPARK_V070_WQA_MESH:-0}"
 SPARK_V070_COPY_524K="${SPARK_V070_COPY_524K:-0}"
 SPARK_V070_KVPEER_STREAM="${SPARK_V070_KVPEER_STREAM:-0}"
 
+# v0.7.1 Determinism, Cache Locality, Fairness & Strict Dual-Node UMA Tier Guard Flags (all default 0)
+SPARK_V071_EAGER_DIAG="${SPARK_V071_EAGER_DIAG:-0}"
+SPARK_V071_PREFIX_ROUTER="${SPARK_V071_PREFIX_ROUTER:-0}"
+SPARK_V071_SLRU_EXACT_BUDGET="${SPARK_V071_SLRU_EXACT_BUDGET:-0}"
+SPARK_V071_UMA_TIER_GUARD="${SPARK_V071_UMA_TIER_GUARD:-0}"
+SPARK_V071_PRIORITY_FAIRNESS="${SPARK_V071_PRIORITY_FAIRNESS:-0}"
+
+# v0.8.0 Kernel, Adaptive Speculation, Cross-Set KV & Research Vision Flags (all default 0)
+SPARK_V080_MHC_PERSIST="${SPARK_V080_MHC_PERSIST:-0}"
+SPARK_V080_MHC_DECODE="${SPARK_V080_MHC_DECODE:-0}"
+SPARK_V080_INDEX_STRIP_V2="${SPARK_V080_INDEX_STRIP_V2:-0}"
+SPARK_V080_FC2_CS="${SPARK_V080_FC2_CS:-0}"
+SPARK_V080_SMLA32="${SPARK_V080_SMLA32:-0}"
+SPARK_V080_SMLA_TAIL="${SPARK_V080_SMLA_TAIL:-0}"
+SPARK_V080_SPEC_EWMA="${SPARK_V080_SPEC_EWMA:-0}"
+SPARK_V080_COPY_V3="${SPARK_V080_COPY_V3:-0}"
+SPARK_V080_RECALL_SLRU="${SPARK_V080_RECALL_SLRU:-0}"
+SPARK_V080_KVPEER_V2="${SPARK_V080_KVPEER_V2:-0}"
+SPARK_V080_KV_ZEROCOPY="${SPARK_V080_KV_ZEROCOPY:-0}"
+SPARK_V080_NVME_QOS="${SPARK_V080_NVME_QOS:-0}"
+SPARK_V080_EXPANDED_KV="${SPARK_V080_EXPANDED_KV:-0}"
+SPARK_V080_VISION_MXFP8="${SPARK_V080_VISION_MXFP8:-0}"
+SPARK_UMA_GUARD_EXTRA_ALLOC_MIB="${SPARK_UMA_GUARD_EXTRA_ALLOC_MIB:-0}"
+SPARK_UMA_GUARD_HEAD_IDLE_MIB="${SPARK_UMA_GUARD_HEAD_IDLE_MIB:-}"
+SPARK_UMA_GUARD_WORKER_IDLE_MIB="${SPARK_UMA_GUARD_WORKER_IDLE_MIB:-}"
+SPARK_UMA_GUARD_ATTEST_FILE="${SPARK_UMA_GUARD_ATTEST_FILE:-${SCRIPT_DIR}/.uma-baseline-idle.json}"
+SPARK_UMA_RECONFIGURE="${SPARK_UMA_RECONFIGURE:-0}"
+LATCHED_UMA_TIER="baseline"
+UMA_TIER_RESOLVED="0"
+RETAINED_UMA_PRE_HEAD_MIB=""
+RETAINED_UMA_PRE_WORKER_MIB=""
+LAUNCH_TRANSACTION_ACTIVE="0"
+
 # v0.3.0 GB10 (48 SMs, 24 MiB L2, E=384, topk=6) b12x P8 Gen-2 & Engine Accelerations
 B12X_P8_UNIFORM_GEN2="${B12X_P8_UNIFORM_GEN2:-1}"
 B12X_P8_FC1_PREFILL_CTAS_PER_SM="${B12X_P8_FC1_PREFILL_CTAS_PER_SM:-1}"
@@ -426,6 +460,7 @@ SPARK_CROSS_SESSION_INDEX_PROMPTS="${SPARK_CROSS_SESSION_INDEX_PROMPTS:-1}"
 SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS="${SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS:-8192}"
 SPARK_CROSS_SESSION_MAX_ENTRIES="${SPARK_CROSS_SESSION_MAX_ENTRIES:-65536}"
 SPARK_RECALL_RELAY_URL="${SPARK_RECALL_RELAY_URL:-}"
+SPARK_RECALL_SINGLE_TENANT="${SPARK_RECALL_SINGLE_TENANT:-0}"
 SPARK_EXPERT_BUDGET="${SPARK_EXPERT_BUDGET:-0}"
 SPARK_EXPERT_BUDGET_P="${SPARK_EXPERT_BUDGET_P:-0.95}"
 SPARK_EXPERT_BUDGET_KCAP="${SPARK_EXPERT_BUDGET_KCAP:-0}"
@@ -847,13 +882,39 @@ PY
     warn "TRANSPORT_MODE=tcp-ring disables RoCE AllReduce (overriding VLLM_ENABLE_ROCE_ALLREDUCE=1 -> 0)"
   fi
 
-  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_TRELLISMX_ALIAS_SHARED_OUT SPARK_TRELLISMX_AB_FFN SPARK_TRELLISMX_DIRECT_ROCE SPARK_TRELLISMX_BANDED_SP SPARK_TRELLISMX_PREPACK_SP SPARK_P8_ROCE_PDL SPARK_DYNAMIC_MIXED_PREFILL SPARK_SHORT_INDEXER_SKIP SPARK_COPY_FIRST SPARK_COPY_FIRST_PARTIAL SPARK_COPY_DRAFTER_DUAL_WINDOW SPARK_ENGRAM_SLRU SPARK_ENGRAM_EARLY_PREFETCH SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS ENABLE_DIRECT_MESH ENABLE_V05_ADDITIONAL_CONFIG ENABLE_DRAFT_QUANTIZATION ENABLE_CED_PREFIX_EXTEND ENABLE_PREFILL_LAYER_SEGMENTS ENABLE_L2_PREFETCH_CONFIG ENABLE_SINK_V2 SPARK_V070_L2_ONCE SPARK_V070_PREFILL_POOL SPARK_V070_COPY_ELISION SPARK_V070_RP2_HIST SPARK_V070_OUTPUT_SLICE SPARK_V070_ADAPTIVE_TAU SPARK_V070_ROW_PRICE SPARK_V070_MTP_FRM SPARK_V070_MTP_FRM_CACHEABLE SPARK_V070_ENGRAM_RIGHTSIZE SPARK_V070_INDEX_STRIP SPARK_V070_FC2_STRIP SPARK_V070_WQA_MESH SPARK_V070_COPY_524K SPARK_V070_KVPEER_STREAM; do
+  for flag_name in ENABLE_E8M0_LUT2 ENABLE_TWO_WAVE_MOE ENABLE_L1_STREAM_RING ENABLE_PREFIX_CACHING ENGRAM_NVME_DIRECT ENABLE_VISION REQUIRE_MTU_9000 VLLM_ENABLE_ROCE_ALLREDUCE VLLM_DS41_PACKED_BF16_LM_HEAD ENABLE_1214_ENCODING_PATCH VLLM_DSV41_STRUCTURAL_DSML QUANTIZE_2SPARK QUANTIZE_INCLUDE_MTP MEMGUARD_ENABLE B12X_P8_UNIFORM_GEN2 SPARK_TRELLISMX_OVERLAP_SHARED SPARK_TRELLISMX_FUSED_SP_DEQUANT SPARK_TRELLISMX_ALIAS_SHARED_OUT SPARK_TRELLISMX_AB_FFN SPARK_TRELLISMX_DIRECT_ROCE SPARK_TRELLISMX_BANDED_SP SPARK_TRELLISMX_PREPACK_SP SPARK_P8_ROCE_PDL SPARK_DYNAMIC_MIXED_PREFILL SPARK_SHORT_INDEXER_SKIP SPARK_COPY_FIRST SPARK_COPY_FIRST_PARTIAL SPARK_COPY_DRAFTER_DUAL_WINDOW SPARK_ENGRAM_SLRU SPARK_ENGRAM_EARLY_PREFETCH SPARK_DSPARK_CHAINED KV_NVME_ENABLE KV_NVME_VERIFY_CRC SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS ENABLE_DIRECT_MESH ENABLE_V05_ADDITIONAL_CONFIG ENABLE_DRAFT_QUANTIZATION ENABLE_CED_PREFIX_EXTEND ENABLE_PREFILL_LAYER_SEGMENTS ENABLE_L2_PREFETCH_CONFIG ENABLE_SINK_V2 SPARK_V070_L2_ONCE SPARK_V070_PREFILL_POOL SPARK_V070_COPY_ELISION SPARK_V070_RP2_HIST SPARK_V070_OUTPUT_SLICE SPARK_V070_ADAPTIVE_TAU SPARK_V070_ROW_PRICE SPARK_V070_MTP_FRM SPARK_V070_MTP_FRM_CACHEABLE SPARK_V070_ENGRAM_RIGHTSIZE SPARK_V070_INDEX_STRIP SPARK_V070_FC2_STRIP SPARK_V070_WQA_MESH SPARK_V070_COPY_524K SPARK_V070_KVPEER_STREAM SPARK_V071_EAGER_DIAG SPARK_V071_PREFIX_ROUTER SPARK_V071_SLRU_EXACT_BUDGET SPARK_V071_UMA_TIER_GUARD SPARK_V071_PRIORITY_FAIRNESS SPARK_V080_MHC_PERSIST SPARK_V080_MHC_DECODE SPARK_V080_INDEX_STRIP_V2 SPARK_V080_FC2_CS SPARK_V080_SMLA32 SPARK_V080_SMLA_TAIL SPARK_V080_SPEC_EWMA SPARK_V080_COPY_V3 SPARK_V080_RECALL_SLRU SPARK_V080_KVPEER_V2 SPARK_V080_KV_ZEROCOPY SPARK_V080_NVME_QOS SPARK_V080_VISION_MXFP8 SPARK_RECALL_SINGLE_TENANT; do
     local val="${!flag_name}"
     case "${val}" in
       0|1) ;;
       *) error "${flag_name} must be 0 or 1 (got '${val}')"; exit 1 ;;
     esac
   done
+
+  if [[ ! "${SPARK_UMA_GUARD_EXTRA_ALLOC_MIB}" =~ ^[0-9]+$ ]]; then
+    error "SPARK_UMA_GUARD_EXTRA_ALLOC_MIB must be a non-negative integer >= 0 (no speculative credits; got '${SPARK_UMA_GUARD_EXTRA_ALLOC_MIB}')"
+    exit 1
+  fi
+  if [[ ! "${SPARK_ENGRAM_SLRU_BUDGET_MIB}" =~ ^[0-9]+$ ]]; then
+    error "SPARK_ENGRAM_SLRU_BUDGET_MIB must be strict untrimmed ASCII decimal digits (got '${SPARK_ENGRAM_SLRU_BUDGET_MIB}')"
+    exit 1
+  fi
+  if [[ "${SPARK_ENGRAM_SLRU}" == "1" ]]; then
+    if (( 10#${SPARK_ENGRAM_SLRU_BUDGET_MIB} < 32 || 10#${SPARK_ENGRAM_SLRU_BUDGET_MIB} > 4096 )); then
+      error "SPARK_ENGRAM_SLRU_BUDGET_MIB must be an integer in [32, 4096] when SPARK_ENGRAM_SLRU=1 (native contract; got '${SPARK_ENGRAM_SLRU_BUDGET_MIB}')"
+      exit 1
+    fi
+  elif (( 10#${SPARK_ENGRAM_SLRU_BUDGET_MIB} > 4096 )); then
+    error "SPARK_ENGRAM_SLRU_BUDGET_MIB must be in [0, 4096] when SPARK_ENGRAM_SLRU=0 (got '${SPARK_ENGRAM_SLRU_BUDGET_MIB}')"
+    exit 1
+  fi
+
+  case "${SPARK_V080_EXPANDED_KV}" in
+    ""|0|off|OFF|false|FALSE|no|NO|baseline|BASELINE|1|1.25|1.25g|1.25G|1.25gib|1.25GiB|1.25/128|tier1|TIER1|2|1.5|1.50|1.5g|1.5G|1.50g|1.50G|1.50gib|1.50GiB|1.50/128|tier2|TIER2|auto|AUTO) ;;
+    *)
+      error "SPARK_V080_EXPANDED_KV must be 0|1|2|1.25|1.50|auto (got '${SPARK_V080_EXPANDED_KV}')"
+      exit 1
+      ;;
+  esac
 
   case "${SPARK_SCHEDULER_POLICY}" in
     priority|fcfs) ;;
@@ -966,7 +1027,7 @@ assert 0 <= rp2_max <= 192, (
     f"SPARK_TRELLISMX_RP2_DIRECT_MAX_TOKENS must be in 0..192, got {rp2_max}"
 )
 assert 1 <= mac_ov <= 512, f"SPARK_TRELLISMX_MAC_OVERRIDE out of bounds: {mac_ov}"
-assert 0 <= slru_mib <= 2048, f"SPARK_ENGRAM_SLRU_BUDGET_MIB must be in 0..2048, got {slru_mib}"
+assert 0 <= slru_mib <= 4096, f"SPARK_ENGRAM_SLRU_BUDGET_MIB must be in 0..4096, got {slru_mib}"
 assert 4 <= kv_cap_gib <= 2048, f"KV_NVME_CAPACITY_GIB must be in 4..2048, got {kv_cap_gib}"
 assert 1 <= kv_qd <= 128, f"KV_NVME_QUEUE_DEPTH must be in 1..128, got {kv_qd}"
 assert 1 <= omp_threads <= 32, f"OMP_NUM_THREADS must be in 1..32, got {omp_threads}"
@@ -1027,8 +1088,422 @@ PY
     exit 1
   fi
 
+  # Resolve & latch UMA tier BEFORE constructing either Worker or Head launch command (P0-12)
+  resolve_and_latch_uma_tier
+
   ok "SM121/GB10 pins valid (arch=12.1a, NVLS=0, CUMEM=0, transport=${TRANSPORT_MODE}, mem_cap=${DOCKER_MEMORY_LIMIT}, memguard=${MEMGUARD_ENABLE}:${MEMGUARD_MIN_AVAIL_MIB}MiB@${MEMGUARD_POLL_SEC}s, breakable_cudagraph=${VLLM_USE_BREAKABLE_CUDAGRAPH}, cudagraph_mode=${CUDAGRAPH_MODE})"
-  ok "profile=${PROFILE} | max_len=${MAX_MODEL_LEN} | dspark=${DSPARK_MODE} | kv=${KV_CACHE_GIB:-util:${GPU_MEMORY_UTILIZATION}} GiB | vision=${ENABLE_VISION} | max_seqs=${MAX_NUM_SEQS} | batched=${MAX_NUM_BATCHED_TOKENS} | parallel_prefills=${MAX_PARALLEL_PREFILLS:-auto} | cg_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} | QD=${NVME_URING_QD}"
+  ok "profile=${PROFILE} | max_len=${MAX_MODEL_LEN} | dspark=${DSPARK_MODE} | kv=${KV_CACHE_GIB:-util:${GPU_MEMORY_UTILIZATION}} GiB (tier=${LATCHED_UMA_TIER}) | vision=${ENABLE_VISION} | max_seqs=${MAX_NUM_SEQS} | batched=${MAX_NUM_BATCHED_TOKENS} | parallel_prefills=${MAX_PARALLEL_PREFILLS:-auto} | cg_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} | QD=${NVME_URING_QD}"
+}
+
+# ---- Strict Dual-Node GB10 UMA Auto-Tier Guard (v0.7.1 / v0.8.0, P0-12) ------
+require_uma_tier_guard_module() {
+  if [[ ! -f "${SCRIPT_DIR}/patches/spark_ds41_trellismx/uma_tier_guard.py" ]]; then
+    error "Fail-closed: patches/spark_ds41_trellismx/uma_tier_guard.py is missing; standalone UMA tier expansion or guard bypass is forbidden"
+    exit 1
+  fi
+}
+
+inspect_running_container_baseline_norm() {
+  local which="$1" raw_idle="$2" inspect_json=""
+  if [[ "${which}" == "head" ]]; then
+    if ! inspect_json="$(docker inspect "${HEAD_CONTAINER}" 2>/dev/null)" || [[ -z "${inspect_json}" ]]; then
+      error "Fail-closed: docker inspect ${HEAD_CONTAINER} failed on head"
+      return 1
+    fi
+  else
+    if ! inspect_json="$(worker_docker inspect "${WORKER_CONTAINER}" 2>/dev/null)" || [[ -z "${inspect_json}" ]]; then
+      error "Fail-closed: worker_docker inspect ${WORKER_CONTAINER} failed on worker"
+      return 1
+    fi
+  fi
+  PYTHONPATH="${SCRIPT_DIR}/patches:${PYTHONPATH:-}" python3 - "${raw_idle}" "${ENABLE_VISION}" "${inspect_json}" <<'PY'
+import json, sys
+from spark_ds41_trellismx.uma_tier_guard import normalize_running_idle_to_baseline_mib
+
+try:
+    raw_idle = float(sys.argv[1])
+    enable_vision = bool(int(sys.argv[2]))
+    data = json.loads(sys.argv[3])
+except Exception as exc:
+    print(f"invalid inspect_running_container_baseline_norm inputs: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+    print("container inspect payload empty or malformed", file=sys.stderr)
+    sys.exit(1)
+
+cfg = data[0].get("Config")
+if not isinstance(cfg, dict):
+    print("container inspect Config missing", file=sys.stderr)
+    sys.exit(1)
+
+args = list(cfg.get("Args") or []) + list(cfg.get("Cmd") or [])
+active_kv = None
+for idx, tok in enumerate(args):
+    if tok == "--kv-cache-memory-bytes":
+        if idx + 1 >= len(args) or not isinstance(args[idx + 1], str):
+            print("truncated --kv-cache-memory-bytes argument", file=sys.stderr)
+            sys.exit(1)
+        # #566 #2 P0 Fix: Validate original UNTRIMMED string (no .strip()!) so NBSP/whitespace cannot slip past
+        raw_kv = args[idx + 1]
+        if not (bool(raw_kv) and raw_kv.isascii() and raw_kv.isdigit()):
+            print(f"non-ASCII-decimal --kv-cache-memory-bytes={raw_kv!r}", file=sys.stderr)
+            sys.exit(1)
+        kv_bytes = int(raw_kv, 10)
+        if kv_bytes <= 0:
+            print(f"non-positive --kv-cache-memory-bytes={kv_bytes}", file=sys.stderr)
+            sys.exit(1)
+        active_kv = float(kv_bytes) / float(1024 ** 3)
+    elif isinstance(tok, str) and tok.startswith("--kv-cache-memory-bytes="):
+        raw_kv = tok.split("=", 1)[1]
+        if not (bool(raw_kv) and raw_kv.isascii() and raw_kv.isdigit()):
+            print(f"non-ASCII-decimal {tok!r}", file=sys.stderr)
+            sys.exit(1)
+        kv_bytes = int(raw_kv, 10)
+        if kv_bytes <= 0:
+            print(f"non-positive {tok!r}", file=sys.stderr)
+            sys.exit(1)
+        active_kv = float(kv_bytes) / float(1024 ** 3)
+
+raw_slru_val = None
+slru_flag_val = None
+for env_line in cfg.get("Env") or []:
+    if not isinstance(env_line, str):
+        continue
+    if env_line.startswith("SPARK_ENGRAM_SLRU_BUDGET_MIB="):
+        raw_slru_val = env_line.split("=", 1)[1]
+    elif env_line.startswith("SPARK_ENGRAM_SLRU="):
+        slru_flag_val = env_line.split("=", 1)[1].strip().lower()
+
+# #558/#562/#566 #2 P0 Fix: Explicit SPARK_ENGRAM_SLRU=0/off/false/no unconditionally overrides
+# every exported SPARK_ENGRAM_SLRU_BUDGET_MIB (native reader allocates 0 bytes when disabled).
+# When enabled, validate the ORIGINAL UNTRIMMED string (`bool(s) and s.isascii() and s.isdigit()`,
+# rejecting NBSP `\u00a01024`, leading/trailing whitespace, `1_024`, `+128`) and enforce `[32, 4096]` MiB!
+if slru_flag_val in ("0", "off", "false", "no"):
+    active_slru = 0
+elif slru_flag_val in (None, "", "1", "on", "true", "yes"):
+    if raw_slru_val is None:
+        active_slru = None
+    elif not (bool(raw_slru_val) and raw_slru_val.isascii() and raw_slru_val.isdigit()):
+        print(
+            f"non-ASCII-decimal enabled SPARK_ENGRAM_SLRU_BUDGET_MIB={raw_slru_val!r} (diverges from native strtod)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    else:
+        parsed_budget_mib = int(raw_slru_val, 10)
+        if 32 <= parsed_budget_mib <= 4096:
+            active_slru = parsed_budget_mib
+        else:
+            print(
+                f"unsupported enabled SPARK_ENGRAM_SLRU_BUDGET_MIB={parsed_budget_mib} outside native [32, 4096] MiB contract",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+else:
+    print(f"unrecognized SPARK_ENGRAM_SLRU={slru_flag_val!r} on running container", file=sys.stderr)
+    sys.exit(1)
+
+if active_kv is None or active_slru is None:
+    print(
+        f"missing explicit KV/SLRU configuration on running container (active_kv={active_kv!r}, active_slru={active_slru!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+try:
+    norm = normalize_running_idle_to_baseline_mib(
+        raw_idle,
+        active_kv_gib=active_kv,
+        active_slru_mib=active_slru,
+        enable_vision=enable_vision,
+    )
+except Exception as exc:
+    print(f"baseline normalization failed: {exc}", file=sys.stderr)
+    sys.exit(1)
+print(f"{norm:.2f}")
+PY
+}
+
+check_running_pair_drained() {
+  local metrics_url="http://127.0.0.1:${PORT}/metrics"
+  local metrics_txt=""
+  if ! metrics_txt="$(curl -fsS --max-time 3 ${AUTH_CURL[@]+"${AUTH_CURL[@]}"} "${metrics_url}" 2>/dev/null)" || [[ -z "${metrics_txt}" ]]; then
+    error "Fail-closed: unable to retrieve ${metrics_url} for positive drain verification"
+    return 1
+  fi
+  python3 - "${metrics_txt}" <<'PY'
+import re, sys
+txt = sys.argv[1]
+for metric in ("vllm:num_requests_running", "vllm:num_requests_waiting"):
+    matches = list(re.finditer(rf"^{re.escape(metric)}(?:\{{[^}}]*\}})?\s+([0-9.eE+-]+)", txt, re.M))
+    if not matches:
+        sys.exit(1)
+    for m in matches:
+        if float(m.group(1)) > 0.0:
+            sys.exit(1)
+sys.exit(0)
+PY
+}
+
+evaluate_uma_tier_guard_pair() {
+  local phase="$1" tier_arg="$2" head_mib="$3" worker_mib="$4"
+  require_uma_tier_guard_module
+  local guard_out
+  if ! guard_out="$(PYTHONPATH="${SCRIPT_DIR}/patches:${PYTHONPATH:-}" python3 -m spark_ds41_trellismx.uma_tier_guard \
+    --phase "${phase}" \
+    --format shell \
+    --tier "${tier_arg}" \
+    --head-idle-mib "${head_mib}" \
+    --worker-idle-mib "${worker_mib}" \
+    --kv-gib "${KV_CACHE_GIB}" \
+    --slru-mib "${SPARK_ENGRAM_SLRU_BUDGET_MIB}" \
+    --admission-floor-mib "${SPARK_UMA_ADMISSION_FLOOR_MIB}" \
+    --enable-vision "${ENABLE_VISION}" \
+    --apiserver-mode "${APISERVER_MODE}" \
+    --kvpeer-v2 "${SPARK_V080_KVPEER_V2}" \
+    --recall-slru "${SPARK_V080_RECALL_SLRU}" \
+    --extra-alloc-mib "${SPARK_UMA_GUARD_EXTRA_ALLOC_MIB}")"; then
+    error "Dual-node UMA Tier Guard rejected configuration (${phase}, tier=${tier_arg}, APISERVER_MODE=${APISERVER_MODE} — no offnode exemption)"
+    return 1
+  fi
+  eval "${guard_out}"
+  if [[ "${phase}" == "pre_expansion" ]]; then
+    LATCHED_UMA_TIER="${UMA_GUARD_SELECTED_TIER}"
+    if [[ -n "${UMA_GUARD_TARGET_KV_GIB:-}" && ( "${PROFILE}" == "ram-3.04bpw" || "${PROFILE}" == "ram-3.14bpw" ) ]]; then
+      KV_CACHE_GIB="${UMA_GUARD_TARGET_KV_GIB}"
+    fi
+    if [[ -n "${UMA_GUARD_TARGET_SLRU_MIB:-}" ]]; then
+      SPARK_ENGRAM_SLRU_BUDGET_MIB="${UMA_GUARD_TARGET_SLRU_MIB}"
+    fi
+    if [[ -n "${UMA_GUARD_TARGET_ADMISSION_FLOOR_MIB:-}" ]]; then
+      SPARK_UMA_ADMISSION_FLOOR_MIB="${UMA_GUARD_TARGET_ADMISSION_FLOOR_MIB}"
+    fi
+  fi
+  ok "[UMA-TIER-GUARD] ${UMA_GUARD_REASON}"
+  return 0
+}
+
+has_requested_uma_expansion() {
+  case "${SPARK_V080_EXPANDED_KV}" in
+    ""|0|off|OFF|false|FALSE|no|NO|baseline|BASELINE) ;;
+    *) return 0 ;;
+  esac
+  local ref_slru_mib=128
+  [[ "${ENABLE_VISION}" == "1" ]] && ref_slru_mib=64
+  if [[ ( "${PROFILE}" == "ram-3.04bpw" || "${PROFILE}" == "ram-3.14bpw" ) && -n "${KV_CACHE_GIB}" ]]; then
+    if awk -v kv="${KV_CACHE_GIB}" 'BEGIN { exit !(kv > 1.200001) }' 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if [[ "${SPARK_ENGRAM_SLRU_BUDGET_MIB}" =~ ^[0-9]+$ ]] && (( SPARK_ENGRAM_SLRU_BUDGET_MIB > ref_slru_mib )); then
+    return 0
+  fi
+  return 1
+}
+
+resolve_and_latch_uma_tier() {
+  if [[ "${UMA_TIER_RESOLVED:-0}" == "1" ]]; then
+    return 0
+  fi
+
+  local norm_expanded_tier="baseline"
+  case "${SPARK_V080_EXPANDED_KV}" in
+    ""|0|off|OFF|false|FALSE|no|NO|baseline|BASELINE) norm_expanded_tier="baseline" ;;
+    1|1.25|1.25g|1.25G|1.25gib|1.25GiB|1.25/128|tier1|TIER1) norm_expanded_tier="1.25/128" ;;
+    2|1.5|1.50|1.5g|1.5G|1.50g|1.50G|1.50gib|1.50GiB|1.50/128|tier2|TIER2) norm_expanded_tier="1.50/128" ;;
+    auto|AUTO) norm_expanded_tier="auto" ;;
+  esac
+
+  local has_any_expansion=0
+  if has_requested_uma_expansion; then
+    has_any_expansion=1
+    SPARK_V071_UMA_TIER_GUARD="1"
+  fi
+
+  if [[ "${SPARK_V071_UMA_TIER_GUARD}" != "1" ]]; then
+    LATCHED_UMA_TIER="baseline"
+    UMA_TIER_RESOLVED="1"
+    return 0
+  fi
+
+  require_uma_tier_guard_module
+
+  local pre_head_mib="${RETAINED_UMA_PRE_HEAD_MIB:-}"
+  local pre_worker_mib="${RETAINED_UMA_PRE_WORKER_MIB:-}"
+  if [[ -n "${pre_head_mib}" && -n "${pre_worker_mib}" ]]; then
+    :
+  elif [[ -n "${SPARK_UMA_GUARD_HEAD_IDLE_MIB}" || -n "${SPARK_UMA_GUARD_WORKER_IDLE_MIB}" ]]; then
+    if [[ -z "${SPARK_UMA_GUARD_HEAD_IDLE_MIB}" || -z "${SPARK_UMA_GUARD_WORKER_IDLE_MIB}" ]]; then
+      error "Fail-closed: both SPARK_UMA_GUARD_HEAD_IDLE_MIB and SPARK_UMA_GUARD_WORKER_IDLE_MIB must be supplied together"
+      exit 1
+    fi
+    pre_head_mib="${SPARK_UMA_GUARD_HEAD_IDLE_MIB}"
+    pre_worker_mib="${SPARK_UMA_GUARD_WORKER_IDLE_MIB}"
+  elif [[ "${DRY_RUN}" != "1" ]] \
+       && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${HEAD_CONTAINER}" \
+       && worker_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${WORKER_CONTAINER}"; then
+    if ! check_running_pair_drained; then
+      error "Fail-closed: running pair has active/waiting requests or unreachable /metrics; drain traffic before UMA tier reconfiguration"
+      exit 1
+    fi
+    local raw_h raw_w
+    if ! raw_h="$(read_node_memavailable_mib head)" || [[ -z "${raw_h}" ]] \
+       || ! raw_w="$(read_node_memavailable_mib worker)" || [[ -z "${raw_w}" ]]; then
+      error "Fail-closed: unable to read dual-node MemAvailable from running pair"
+      exit 1
+    fi
+    if ! pre_head_mib="$(inspect_running_container_baseline_norm head "${raw_h}")" || [[ -z "${pre_head_mib}" ]] \
+       || ! pre_worker_mib="$(inspect_running_container_baseline_norm worker "${raw_w}")" || [[ -z "${pre_worker_mib}" ]]; then
+      error "Fail-closed: unable to normalize running container MemAvailable to baseline"
+      exit 1
+    fi
+  elif [[ -f "${SPARK_UMA_GUARD_ATTEST_FILE}" ]]; then
+    local attest_pair
+    if attest_pair="$(python3 - "${SPARK_UMA_GUARD_ATTEST_FILE}" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+h = float(d["head_idle_mib"])
+w = float(d["worker_idle_mib"])
+print(f"{h:.2f} {w:.2f}")
+PY
+    2>/dev/null)"; then
+      pre_head_mib="${attest_pair%% *}"
+      pre_worker_mib="${attest_pair##* }"
+    fi
+  fi
+
+  if [[ -n "${pre_head_mib}" && -n "${pre_worker_mib}" ]]; then
+    if ! evaluate_uma_tier_guard_pair "pre_expansion" "${SPARK_V080_EXPANDED_KV}" "${pre_head_mib}" "${pre_worker_mib}"; then
+      exit 1
+    fi
+    RETAINED_UMA_PRE_HEAD_MIB="${pre_head_mib}"
+    RETAINED_UMA_PRE_WORKER_MIB="${pre_worker_mib}"
+    UMA_TIER_RESOLVED="1"
+    return 0
+  fi
+
+  if (( has_any_expansion == 1 )); then
+    # Allow `DRY_RUN=1 ./start.sh uma-tier` preview without measured values, but NEVER allow serve/doctor/launch!
+    if [[ "${DRY_RUN}" == "1" && "${ACTION:-serve}" == "uma-tier" ]]; then
+      LATCHED_UMA_TIER="${norm_expanded_tier}"
+      UMA_TIER_RESOLVED="1"
+      return 0
+    fi
+    error "Fail-closed: storage expansion (tier=${SPARK_V080_EXPANDED_KV}, KV_CACHE_GIB=${KV_CACHE_GIB:-auto}, SLRU=${SPARK_ENGRAM_SLRU_BUDGET_MIB} MiB) requires measured dual-node loaded-baseline idle MemAvailable before launch (boot baseline 1.20 GiB/64 MiB and run './start.sh uma-tier --record', or set SPARK_UMA_GUARD_HEAD_IDLE_MIB & SPARK_UMA_GUARD_WORKER_IDLE_MIB)"
+    exit 1
+  fi
+
+  # Baseline fresh cold boot with SPARK_V071_UMA_TIER_GUARD=1: latch baseline and enforce post-boot 3,916 MiB gate
+  LATCHED_UMA_TIER="baseline"
+  UMA_TIER_RESOLVED="1"
+  info "[UMA-TIER-GUARD] Latched tier=baseline for cold launch; post-boot dual-node idle >= 3916 MiB will be enforced before readiness"
+}
+
+read_node_memavailable_mib() {
+  local which="$1"
+  if [[ "${which}" == "head" ]]; then
+    awk '/MemAvailable:/ {printf "%.2f\n", $2 / 1024.0; exit}' /proc/meminfo
+  else
+    wrun "awk '/MemAvailable:/ {printf \"%.2f\\n\", \$2 / 1024.0; exit}' /proc/meminfo"
+  fi
+}
+
+teardown_launched_pair_on_guard_failure() {
+  LAUNCH_TRANSACTION_ACTIVE="0"
+  warn "[UMA-TIER-GUARD] Tearing down newly launched Head & Worker containers due to launch/post-boot failure..."
+  stop_memguard_local || true
+  stop_memguard_worker || true
+  docker stop -t 10 "${HEAD_CONTAINER}" >/dev/null 2>&1 || true
+  docker rm -f "${HEAD_CONTAINER}" >/dev/null 2>&1 || true
+  worker_docker stop -t 10 "${WORKER_CONTAINER}" >/dev/null 2>&1 || true
+  worker_docker rm -f "${WORKER_CONTAINER}" >/dev/null 2>&1 || true
+  cleanup_orphan_shm_local || true
+  cleanup_orphan_shm_worker || true
+  cleanup_followers || true
+  rm -f "${PID_FILE}" || true
+}
+
+launch_transaction_rollback_on_exit() {
+  local rc=$?
+  cleanup_followers || true
+  if [[ "${LAUNCH_TRANSACTION_ACTIVE:-0}" == "1" ]]; then
+    teardown_launched_pair_on_guard_failure || true
+  fi
+  return "${rc}"
+}
+
+verify_deployed_container_tier_node() {
+  local which="$1" inspect_json=""
+  if [[ "${which}" == "head" ]]; then
+    inspect_json="$(docker inspect "${HEAD_CONTAINER}" 2>/dev/null || echo '[]')"
+  else
+    inspect_json="$(worker_docker inspect "${WORKER_CONTAINER}" 2>/dev/null || echo '[]')"
+  fi
+  PYTHONPATH="${SCRIPT_DIR}/patches:${PYTHONPATH:-}" python3 - \
+    "${LATCHED_UMA_TIER}" \
+    "${KV_CACHE_GIB}" \
+    "${SPARK_ENGRAM_SLRU_BUDGET_MIB}" \
+    "${inspect_json}" <<'PY'
+import json, sys
+from spark_ds41_trellismx.uma_tier_guard import verify_deployed_tier_matches_latched
+latched = sys.argv[1]
+exp_kv = sys.argv[2]
+exp_slru = int(sys.argv[3])
+data = json.loads(sys.argv[4])
+if not isinstance(data, list) or not data:
+    print("container inspect payload empty", file=sys.stderr)
+    sys.exit(1)
+cfg = data[0].get("Config") or {}
+args = list(cfg.get("Args") or []) + list(cfg.get("Cmd") or [])
+kv_bytes = None
+for idx, tok in enumerate(args):
+    if tok == "--kv-cache-memory-bytes" and idx + 1 < len(args):
+        kv_bytes = int(args[idx + 1])
+insp_tier = ""
+insp_slru = None
+for env_line in cfg.get("Env") or []:
+    if env_line.startswith("SPARK_LATCHED_UMA_TIER="):
+        insp_tier = env_line.split("=", 1)[1]
+    elif env_line.startswith("SPARK_ENGRAM_SLRU_BUDGET_MIB="):
+        insp_slru = int(env_line.split("=", 1)[1])
+ok, msg = verify_deployed_tier_matches_latched(
+    latched_tier=latched,
+    expected_kv_gib_str=exp_kv,
+    expected_slru_mib=exp_slru,
+    inspected_tier=insp_tier,
+    inspected_kv_bytes=kv_bytes,
+    inspected_slru_mib=insp_slru,
+)
+if not ok:
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+check_uma_tier_guard_post_boot() {
+  [[ "${SPARK_V071_UMA_TIER_GUARD}" == "1" ]] || return 0
+  [[ "${DRY_RUN}" == "1" ]] && return 0
+  if ! verify_deployed_container_tier_node head || ! verify_deployed_container_tier_node worker; then
+    error "[UMA-TIER-GUARD] Deployed container configuration did not match latched tier=${LATCHED_UMA_TIER}"
+    teardown_launched_pair_on_guard_failure
+    exit 1
+  fi
+  local head_mib="" worker_mib=""
+  if ! head_mib="$(read_node_memavailable_mib head)" || [[ -z "${head_mib}" ]]; then
+    error "[UMA-TIER-GUARD] Failed to read post-boot MemAvailable on head"
+    teardown_launched_pair_on_guard_failure
+    exit 1
+  fi
+  if ! worker_mib="$(read_node_memavailable_mib worker)" || [[ -z "${worker_mib}" ]]; then
+    error "[UMA-TIER-GUARD] Failed to read post-boot MemAvailable on worker"
+    teardown_launched_pair_on_guard_failure
+    exit 1
+  fi
+  if ! evaluate_uma_tier_guard_pair "post_expansion" "${LATCHED_UMA_TIER}" "${head_mib}" "${worker_mib}"; then
+    teardown_launched_pair_on_guard_failure
+    exit 1
+  fi
 }
 
 # ---- ConnectX-7 RoCE / L3 TCP-Ring probe helper -----------------------------
@@ -1605,6 +2080,7 @@ build_common_docker_env_args() {
     -e "SPARK_CROSS_SESSION_INDEX_PROMPTS=${SPARK_CROSS_SESSION_INDEX_PROMPTS}"
     -e "SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS=${SPARK_CROSS_SESSION_INDEX_PROMPT_MAX_TOKENS}"
     -e "SPARK_CROSS_SESSION_MAX_ENTRIES=${SPARK_CROSS_SESSION_MAX_ENTRIES}"
+    -e "SPARK_RECALL_SINGLE_TENANT=${SPARK_RECALL_SINGLE_TENANT}"
     -e "SPARK_EXPERT_BUDGET=${SPARK_EXPERT_BUDGET}"
     -e "SPARK_EXPERT_BUDGET_P=${SPARK_EXPERT_BUDGET_P}"
     -e "SPARK_EXPERT_BUDGET_KCAP=${SPARK_EXPERT_BUDGET_KCAP}"
@@ -1703,6 +2179,11 @@ build_common_docker_env_args() {
   if [[ -n "${SPARK_SPARSE_CUDAGRAPH_BUCKETS}" ]]; then
     COMMON_DOCKER_ENV+=(-e "SPARK_SPARSE_CUDAGRAPH_BUCKETS=${SPARK_SPARSE_CUDAGRAPH_BUCKETS}")
   fi
+  for opt_v080_env in SPARK_V071_MAX_PRIORITY_YIELD_STREAK SPARK_V071_FG_CONTROL_TIE_WAIT_S SPARK_TENANT_ID SPARK_V080_KVPEER_STRIPES; do
+    if [[ -n "${!opt_v080_env:-}" ]]; then
+      COMMON_DOCKER_ENV+=(-e "${opt_v080_env}=${!opt_v080_env}")
+    fi
+  done
   COMMON_DOCKER_ENV+=(
     -e "SPARK_TRELLISMX_DIRECT_ROCE=${SPARK_TRELLISMX_DIRECT_ROCE}"
     -e "SPARK_TRELLISMX_BANDED_SP=${SPARK_TRELLISMX_BANDED_SP}"
@@ -1740,6 +2221,26 @@ build_common_docker_env_args() {
     -e "SPARK_V070_WQA_MESH=${SPARK_V070_WQA_MESH}"
     -e "SPARK_V070_COPY_524K=${SPARK_V070_COPY_524K}"
     -e "SPARK_V070_KVPEER_STREAM=${SPARK_V070_KVPEER_STREAM}"
+    -e "SPARK_V071_EAGER_DIAG=${SPARK_V071_EAGER_DIAG}"
+    -e "SPARK_V071_PREFIX_ROUTER=${SPARK_V071_PREFIX_ROUTER}"
+    -e "SPARK_V071_SLRU_EXACT_BUDGET=${SPARK_V071_SLRU_EXACT_BUDGET}"
+    -e "SPARK_V071_UMA_TIER_GUARD=${SPARK_V071_UMA_TIER_GUARD}"
+    -e "SPARK_V071_PRIORITY_FAIRNESS=${SPARK_V071_PRIORITY_FAIRNESS}"
+    -e "SPARK_V080_MHC_PERSIST=${SPARK_V080_MHC_PERSIST}"
+    -e "SPARK_V080_MHC_DECODE=${SPARK_V080_MHC_DECODE}"
+    -e "SPARK_V080_INDEX_STRIP_V2=${SPARK_V080_INDEX_STRIP_V2}"
+    -e "SPARK_V080_FC2_CS=${SPARK_V080_FC2_CS}"
+    -e "SPARK_V080_SMLA32=${SPARK_V080_SMLA32}"
+    -e "SPARK_V080_SMLA_TAIL=${SPARK_V080_SMLA_TAIL}"
+    -e "SPARK_V080_SPEC_EWMA=${SPARK_V080_SPEC_EWMA}"
+    -e "SPARK_V080_COPY_V3=${SPARK_V080_COPY_V3}"
+    -e "SPARK_V080_RECALL_SLRU=${SPARK_V080_RECALL_SLRU}"
+    -e "SPARK_V080_KVPEER_V2=${SPARK_V080_KVPEER_V2}"
+    -e "SPARK_V080_KV_ZEROCOPY=${SPARK_V080_KV_ZEROCOPY}"
+    -e "SPARK_V080_NVME_QOS=${SPARK_V080_NVME_QOS}"
+    -e "SPARK_V080_EXPANDED_KV=${SPARK_V080_EXPANDED_KV}"
+    -e "SPARK_V080_VISION_MXFP8=${SPARK_V080_VISION_MXFP8}"
+    -e "SPARK_LATCHED_UMA_TIER=${LATCHED_UMA_TIER}"
   )
 }
 
@@ -2341,8 +2842,16 @@ launch() {
   local head_kv_nvme_vol=() worker_kv_nvme_vol=()
   local worker_kv_dir="${WORKER_KV_NVME_DIR:-${worker_cache_root}/kv-nvme}"
   if [[ "${KV_NVME_ENABLE}" == "1" ]]; then
-    head_kv_nvme_vol=(-v "${KV_NVME_DIR}:/var/cache/deepseek-kv" -e "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin")
-    worker_kv_nvme_vol=(-v "${worker_kv_dir}:/var/cache/deepseek-kv" -e "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin")
+    head_kv_nvme_vol=(
+      -v "${KV_NVME_DIR}:/var/cache/deepseek-kv"
+      -e "SPARK_KV_NVME_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin"
+      -e "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin"
+    )
+    worker_kv_nvme_vol=(
+      -v "${worker_kv_dir}:/var/cache/deepseek-kv"
+      -e "SPARK_KV_NVME_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin"
+      -e "SPARK_NVME_KV_RING_PATH=/var/cache/deepseek-kv/kv_ring.bin"
+    )
   fi
   local head_kv_shared_vol=() worker_kv_shared_vol=()
   local worker_kv_shared_dir="${WORKER_KV_SHARED_DIR:-${SPARK_KV_SHARED_DIR}}"
@@ -2515,13 +3024,14 @@ launch() {
     wrun "mkdir -p '${worker_kv_dir}'"
   fi
 
-  trap cleanup_followers EXIT
+  LAUNCH_TRANSACTION_ACTIVE="1"
+  trap launch_transaction_rollback_on_exit EXIT
   : >"${LOG_FILE}"
   : >"${WORKER_LOG_FILE}"
   # Logs capture launch args (which may include --api-key): keep owner-only.
   chmod 600 "${LOG_FILE}" "${WORKER_LOG_FILE}"
-  printf '[%s] launching %s PROFILE=%s TRANSPORT=%s TP=%s nnodes=%s image=%s\n' \
-    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${MODEL_ID}" "${PROFILE}" "${TRANSPORT_MODE}" "${TP_SIZE}" "${NNODES}" "${IMAGE}" >>"${LOG_FILE}"
+  printf '[%s] launching %s PROFILE=%s TRANSPORT=%s TP=%s nnodes=%s image=%s tier=%s\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${MODEL_ID}" "${PROFILE}" "${TRANSPORT_MODE}" "${TP_SIZE}" "${NNODES}" "${IMAGE}" "${LATCHED_UMA_TIER}" >>"${LOG_FILE}"
 
   if docker ps -a --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
     warn "stopping & removing stale ${HEAD_CONTAINER}"
@@ -2578,6 +3088,7 @@ wait_ready() {
       if python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 2.0); s.close()' \
            "${HEAD_CX7_IP}" "${DP_RPC_PORT}" >/dev/null 2>&1; then
         ok "Headless EngineCore DP RPC listening on ${HEAD_CX7_IP}:${DP_RPC_PORT}"
+        check_uma_tier_guard_post_boot
         local offnode_kv_shared_flags=""
         if [[ -n "${SPARK_KV_SHARED_DIR}" ]]; then
           offnode_kv_shared_flags=" -v ${SPARK_KV_SHARED_DIR}:/var/cache/deepseek-kv-shared -e SPARK_KV_SHARED_DIR=/var/cache/deepseek-kv-shared"
@@ -2632,6 +3143,7 @@ wait_ready() {
   while :; do
     if curl -fsS ${AUTH_CURL[@]+"${AUTH_CURL[@]}"} "${READY_URL}" >/dev/null 2>&1; then
       ok "API ready at ${READY_URL}"
+      check_uma_tier_guard_post_boot
       return 0
     fi
     if ! docker ps --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
@@ -2665,24 +3177,43 @@ wait_ready() {
 cmd_serve() {
   if [[ "${DRY_RUN}" != "1" ]] && docker ps --format '{{.Names}}' | grep -qx "${HEAD_CONTAINER}"; then
     if worker_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${WORKER_CONTAINER}"; then
-      ok "${HEAD_CONTAINER} + ${WORKER_CONTAINER} already running"
-      if [[ "${APISERVER_MODE}" == "offnode" ]]; then
-        ok "Headless EngineCore mode active (DP RPC ${HEAD_CX7_IP}:${DP_RPC_PORT})"
-      else
-        curl -fsS ${AUTH_CURL[@]+"${AUTH_CURL[@]}"} "${READY_URL}" >/dev/null 2>&1 \
-          && ok "API ready: ${READY_URL}" \
-          || info "API still booting — check ./start.sh logs"
+      local want_reconfig=0
+      if [[ "${SPARK_UMA_RECONFIGURE}" == "1" ]] || has_requested_uma_expansion; then
+        want_reconfig=1
       fi
-      exit 0
+      if (( want_reconfig == 1 )); then
+        info "[UMA-TIER-GUARD] Validating drained dual-node UMA tier reconfiguration BEFORE stopping running pair..."
+        validate_config
+        if verify_deployed_container_tier_node head >/dev/null 2>&1 \
+           && verify_deployed_container_tier_node worker >/dev/null 2>&1 \
+           && [[ "${SPARK_UMA_RECONFIGURE}" != "1" ]]; then
+          ok "${HEAD_CONTAINER} + ${WORKER_CONTAINER} already running at latched tier=${LATCHED_UMA_TIER}"
+          exit 0
+        fi
+        info "[UMA-TIER-GUARD] Pre-expansion check passed (latched tier=${LATCHED_UMA_TIER}); draining & restarting pair..."
+        cmd_stop
+      else
+        ok "${HEAD_CONTAINER} + ${WORKER_CONTAINER} already running"
+        if [[ "${APISERVER_MODE}" == "offnode" ]]; then
+          ok "Headless EngineCore mode active (DP RPC ${HEAD_CX7_IP}:${DP_RPC_PORT})"
+        else
+          curl -fsS ${AUTH_CURL[@]+"${AUTH_CURL[@]}"} "${READY_URL}" >/dev/null 2>&1 \
+            && ok "API ready: ${READY_URL}" \
+            || info "API still booting — check ./start.sh logs"
+        fi
+        exit 0
+      fi
+    else
+      error "half-assembled pair: head running but worker missing — run './start.sh stop && ./start.sh serve'"
+      exit 1
     fi
-    error "half-assembled pair: head running but worker missing — run './start.sh stop && ./start.sh serve'"
-    exit 1
   fi
 
   preflight serve
   apply_clock_lock
   launch
   wait_ready
+  LAUNCH_TRANSACTION_ACTIVE="0"
   cleanup_followers
   trap - EXIT
 
@@ -2980,6 +3511,91 @@ cmd_seed_recall() {
     ${extra[@]+"${extra[@]}"}
 }
 
+cmd_uma_tier() {
+  local record_attest=0 passthrough=() arg
+  for arg in "$@"; do
+    if [[ "${arg}" == "--record" ]]; then
+      record_attest=1
+    else
+      passthrough+=("${arg}")
+    fi
+  done
+  require_uma_tier_guard_module
+  local head_mib="${SPARK_UMA_GUARD_HEAD_IDLE_MIB:-}"
+  local worker_mib="${SPARK_UMA_GUARD_WORKER_IDLE_MIB:-}"
+  local phase="${SPARK_UMA_GUARD_PHASE:-pre_expansion}"
+  if [[ -z "${head_mib}" || -z "${worker_mib}" ]]; then
+    if [[ "${DRY_RUN}" == "1" ]]; then
+      info "[DRY_RUN] PYTHONPATH=${SCRIPT_DIR}/patches python3 -m spark_ds41_trellismx.uma_tier_guard --phase ${phase} --tier ${SPARK_V080_EXPANDED_KV} --kv-gib ${KV_CACHE_GIB} --slru-mib ${SPARK_ENGRAM_SLRU_BUDGET_MIB} --admission-floor-mib ${SPARK_UMA_ADMISSION_FLOOR_MIB} --enable-vision ${ENABLE_VISION} --apiserver-mode ${APISERVER_MODE} ${passthrough[*]+"${passthrough[*]}"}"
+      return 0
+    fi
+    local raw_h raw_w
+    raw_h="$(read_node_memavailable_mib head)"
+    raw_w="$(read_node_memavailable_mib worker)"
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${HEAD_CONTAINER}" \
+       && worker_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${WORKER_CONTAINER}"; then
+      check_running_pair_drained || {
+        error "Fail-closed: running pair is not drained; wait for running=0 and waiting=0 before measuring baseline UMA headroom"
+        exit 1
+      }
+      head_mib="$(inspect_running_container_baseline_norm head "${raw_h}")"
+      worker_mib="$(inspect_running_container_baseline_norm worker "${raw_w}")"
+    else
+      head_mib="${raw_h}"
+      worker_mib="${raw_w}"
+    fi
+  fi
+  if (( record_attest == 1 )); then
+    PYTHONPATH="${SCRIPT_DIR}/patches:${PYTHONPATH:-}" python3 -m spark_ds41_trellismx.uma_tier_guard \
+      --phase "pre_expansion" \
+      --tier "baseline" \
+      --head-idle-mib "${head_mib}" \
+      --worker-idle-mib "${worker_mib}" \
+      --enable-vision "${ENABLE_VISION}" \
+      --apiserver-mode "${APISERVER_MODE}" >/dev/null
+    python3 - "${SPARK_UMA_GUARD_ATTEST_FILE}" "${head_mib}" "${worker_mib}" <<'PY'
+import json, pathlib, sys, time
+p = pathlib.Path(sys.argv[1])
+p.write_text(
+    json.dumps(
+        {
+            "head_idle_mib": round(float(sys.argv[2]), 2),
+            "worker_idle_mib": round(float(sys.argv[3]), 2),
+            "recorded_at": round(time.time(), 3),
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n",
+    encoding="utf-8",
+)
+PY
+    ok "[UMA-TIER-GUARD] Recorded drained dual-node baseline idle attestation -> ${SPARK_UMA_GUARD_ATTEST_FILE} (head=${head_mib} MiB, worker=${worker_mib} MiB)"
+  fi
+  PYTHONPATH="${SCRIPT_DIR}/patches:${PYTHONPATH:-}" exec python3 -m spark_ds41_trellismx.uma_tier_guard \
+    --phase "${phase}" \
+    --tier "${SPARK_V080_EXPANDED_KV}" \
+    --head-idle-mib "${head_mib}" \
+    --worker-idle-mib "${worker_mib}" \
+    --kv-gib "${KV_CACHE_GIB}" \
+    --slru-mib "${SPARK_ENGRAM_SLRU_BUDGET_MIB}" \
+    --admission-floor-mib "${SPARK_UMA_ADMISSION_FLOOR_MIB}" \
+    --enable-vision "${ENABLE_VISION}" \
+    --apiserver-mode "${APISERVER_MODE}" \
+    --kvpeer-v2 "${SPARK_V080_KVPEER_V2}" \
+    --recall-slru "${SPARK_V080_RECALL_SLRU}" \
+    --extra-alloc-mib "${SPARK_UMA_GUARD_EXTRA_ALLOC_MIB}" \
+    ${passthrough[@]+"${passthrough[@]}"}
+}
+
+cmd_build_v080() {
+  if [[ ! -f "${SCRIPT_DIR}/scripts/build_v080.sh" ]]; then
+    error "Fail-closed (P1-19): ${SCRIPT_DIR}/scripts/build_v080.sh is missing"
+    exit 1
+  fi
+  DRY_RUN="${DRY_RUN}" bash "${SCRIPT_DIR}/scripts/build_v080.sh" "$@"
+}
+
 # ---- CLI dispatch -----------------------------------------------------------
 ACTION="${1:-serve}"
 case "${ACTION}" in
@@ -2987,10 +3603,10 @@ case "${ACTION}" in
     sed -n '2,${/^#/!{/^$/!q;};p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
-  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed|seed-recall) ;;
+  doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed|seed-recall|uma-tier|build-v080) ;;
   *)
     error "unknown command: ${ACTION}"
-    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed|seed-recall|--help]" >&2
+    echo "Usage: $0 [doctor|download|quantize|pack|serve|stop|status|logs|smoke|bench|eval|realworld|probe|attach|breakdown|tune|router|autoshed|seed-recall|uma-tier|build-v080|--help]" >&2
     exit 1
     ;;
 esac
@@ -3017,4 +3633,6 @@ case "${ACTION}" in
   router)      shift; cmd_router "$@" ;;
   autoshed)    shift; cmd_autoshed "$@" ;;
   seed-recall) shift; cmd_seed_recall "$@" ;;
+  uma-tier)    shift; validate_config; cmd_uma_tier "$@" ;;
+  build-v080)  shift; cmd_build_v080 "$@" ;;
 esac

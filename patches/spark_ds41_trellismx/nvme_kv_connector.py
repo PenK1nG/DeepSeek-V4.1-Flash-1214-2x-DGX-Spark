@@ -175,6 +175,8 @@ DEFAULT_V070_KV_PEER_RING_MIB: int = 32
 DEFAULT_V070_KV_PEER_RING_SLOT_BYTES: int = 256 * 1024
 DEFAULT_KV_PEER_FETCH_TARGET_BYTES: int = 16 * 1024 * 1024
 DEFAULT_V070_KV_PEER_STREAM_TARGET_BYTES: int = 64 * 1024 * 1024
+DEFAULT_V080_KV_PEER_STRIPES: int = 4
+MAX_V080_KV_PEER_STRIPES: int = 8
 MAX_KV_PEER_RESPONSE_BYTES: int = 128 * 1024 * 1024
 
 
@@ -182,6 +184,36 @@ def is_v070_kvpeer_stream_enabled() -> bool:
     """Return True iff Wave-2 ``SPARK_V070_KVPEER_STREAM=1`` is enabled (default ``0``)."""
     raw = os.environ.get("SPARK_V070_KVPEER_STREAM", "0").strip().lower()
     return raw not in ("", "0", "false", "no", "off")
+
+
+def is_v080_kvpeer_v2_enabled() -> bool:
+    """Return True iff ``SPARK_V080_KVPEER_V2=1`` is enabled (default ``0``)."""
+    raw = os.environ.get("SPARK_V080_KVPEER_V2", "0").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def is_v080_kv_zerocopy_enabled() -> bool:
+    """Return True iff ``SPARK_V080_KV_ZEROCOPY=1`` is enabled (default ``0``)."""
+    raw = os.environ.get("SPARK_V080_KV_ZEROCOPY", "0").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def is_v080_nvme_qos_enabled() -> bool:
+    """Return True iff ``SPARK_V080_NVME_QOS=1`` is enabled (default ``0``)."""
+    raw = os.environ.get("SPARK_V080_NVME_QOS", "0").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def get_v080_kvpeer_stripes() -> int:
+    """Return parallel fetch stripe count (`[1, 8]`, default ``4`` when `KVPEER_V2=1` else ``1``)."""
+    if not is_v080_kvpeer_v2_enabled():
+        return 1
+    raw = os.environ.get("SPARK_V080_KVPEER_STRIPES", str(DEFAULT_V080_KV_PEER_STRIPES)).strip()
+    try:
+        val = int(raw, 10)
+    except ValueError:
+        val = DEFAULT_V080_KV_PEER_STRIPES
+    return max(1, min(MAX_V080_KV_PEER_STRIPES, val))
 
 
 _RING_EPOCH_MAGIC: bytes = b"DSEP"
@@ -273,8 +305,8 @@ def _crc32c_pure_py(data: bytes | bytearray | memoryview) -> int:
     return (~crc) & 0xFFFFFFFF
 
 
-def _crc32c_verify_bytes(data: bytes | bytearray | memoryview) -> int:
-    """Compute Castagnoli CRC32C via ``csrc.kv_nvme_store._crc32c_fast`` or table-driven stdlib."""
+def _crc32c_verify_bytes(data: bytes | bytearray | memoryview, *, c_addr: int = 0) -> int:
+    """Compute Castagnoli CRC32C via ``libkv_nvme_store.so`` (`__crc32cd`) or table-driven stdlib."""
     ro_lib = _get_kv_ro_index_lib()
     if ro_lib is not None:
         try:
@@ -282,8 +314,13 @@ def _crc32c_verify_bytes(data: bytes | bytearray | memoryview) -> int:
             n = mv.nbytes
             if n == 0:
                 return 0
+            if c_addr:
+                return int(ro_lib.ds41_kv_crc32c(ctypes.c_void_p(int(c_addr)), ctypes.c_size_t(n)))
             if isinstance(data, bytes):
                 return int(ro_lib.ds41_kv_crc32c(ctypes.c_char_p(data), ctypes.c_size_t(n)))
+            if not mv.readonly and mv.c_contiguous:
+                c_view = (ctypes.c_uint8 * n).from_buffer(mv)
+                return int(ro_lib.ds41_kv_crc32c(ctypes.addressof(c_view), ctypes.c_size_t(n)))
         except Exception:
             pass
     for mod_name in ("csrc.kv_nvme_store", "kv_nvme_store"):
@@ -823,7 +860,12 @@ _RO_RING_CACHE = _ReadOnlyRingIndexCache()
 def _resolve_local_ring_path(ring_path: str | None = None) -> str:
     if ring_path is not None:
         return str(ring_path).strip()
-    return os.environ.get("SPARK_NVME_KV_RING_PATH", "/var/cache/deepseek-kv/kv_ring.bin").strip()
+    return (
+        os.environ.get("SPARK_KV_NVME_RING_PATH", "").strip()
+        or os.environ.get("SPARK_NVME_KV_RING_PATH", "").strip()
+        or os.environ.get("SPARK_KV_NVME_PATH", "").strip()
+        or "/var/cache/deepseek-kv/kv_ring.bin"
+    )
 
 
 def is_valid_sha256_hex(value: Any) -> bool:
@@ -1643,6 +1685,8 @@ class _PeerHttpPool:
         if sock is not None:
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if is_v080_kvpeer_v2_enabled():
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
             except OSError:
                 pass
 
@@ -1745,8 +1789,9 @@ class _PeerHttpPool:
     ) -> tuple[int, dict[bytes, _PeerRingLease], int]:
         """Stream an ``SKVB`` response incrementally directly into ``ring`` leases.
 
-        Verifies IEEE CRC32 **before** ``lease.mark_crc_verified()`` so corrupt or
-        truncated blocks are aborted immediately and NEVER published!
+        Negotiates ARM64 hardware ``__crc32cd`` Castagnoli CRC32C (`X-Spark-SKVB-CRC: crc32c`)
+        when ``SPARK_V080_KVPEER_V2=1`` (preserving legacy IEEE CRC32 fallback) and verifies
+        CRC unconditionally **before** ``lease.mark_crc_verified()``!
         Returns ``(http_status, {sha: verified_lease}, crc_errors)``.
         """
         full_path = f"{self.base_path}{path}"
@@ -1755,6 +1800,8 @@ class _PeerHttpPool:
         req_headers = dict(headers)
         req_headers["Content-Length"] = str(len(body))
         req_headers["X-Spark-Deadline-Ms"] = str(max(50, int(eff_timeout * 1000.0)))
+        if is_v080_kvpeer_v2_enabled():
+            req_headers.setdefault("X-Spark-Accept-SKVB-CRC", "crc32c,ieee")
         req_headers.setdefault("Connection", "keep-alive")
 
         for attempt in range(2):
@@ -1788,6 +1835,9 @@ class _PeerHttpPool:
                     self._release(conn, False)
                     released = True
                     raise OSError(f"HTTP {status} from {self.host}:{self.port}{full_path}")
+
+                wire_crc_hdr = (resp.getheader("X-Spark-SKVB-CRC") or "ieee").strip().lower()
+                use_crc32c_wire = wire_crc_hdr == "crc32c"
 
                 hdr_buf = bytearray(SKVB_HEADER_STRUCT.size)
                 if not _read_exact_into_deadline(resp, hdr_buf, deadline_mono):
@@ -1835,7 +1885,10 @@ class _PeerHttpPool:
                                 stream_clean = False
                                 break
                             bytes_seen += plen
-                            got_crc = zlib.crc32(w_mv) & 0xFFFFFFFF
+                            if use_crc32c_wire:
+                                got_crc = _crc32c_verify_bytes(w_mv, c_addr=lease.c_addr)
+                            else:
+                                got_crc = zlib.crc32(w_mv) & 0xFFFFFFFF
                         finally:
                             w_mv.release()
                         # P0-6 unconditional CRC verification on streaming paths (never
@@ -1989,12 +2042,12 @@ class SharedTierKVClient:
         # sha_hex -> (owner_peer_indices, expires_at, confirmed_miss)
         self._peer_has_cache: dict[str, tuple[tuple[int, ...], float, bool]] = {}
         self._http_pools: dict[str, _PeerHttpPool] = {
-            u: _PeerHttpPool(u, timeout_s=self.peer_timeout_s, max_conns=4)
+            u: _PeerHttpPool(u, timeout_s=self.peer_timeout_s, max_conns=MAX_V080_KV_PEER_STRIPES)
             for u in self.peer_urls
         }
         self._probe_pool: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(
-                max_workers=min(8, max(2, len(self.peer_urls) * 2)),
+                max_workers=min(16, max(4, len(self.peer_urls) * 4)),
                 thread_name_prefix="spark-kv-peer-io",
             )
             if self.peer_urls
@@ -2544,14 +2597,24 @@ class SharedTierKVClient:
                 return missing_here
 
             retry_routed: list[bytes] = []
+            stripes = get_v080_kvpeer_stripes()
             if routed_by_peer:
                 tasks: list[tuple[int, str, list[bytes]]] = []
                 for p_idx, p_keys in routed_by_peer.items():
                     p_url = active_by_idx[p_idx]
+                    base_max_k = min(
+                        stream_batch_k,
+                        wave_slot_cap if callable(on_lease_ready) else stream_batch_k,
+                    )
+                    if stripes > 1 and len(p_keys) >= 4:
+                        eff_s = min(stripes, len(p_keys))
+                        stripe_k = max(1, min(base_max_k, (len(p_keys) + eff_s - 1) // eff_s))
+                    else:
+                        stripe_k = base_max_k
                     for chunk in self._chunk_fetch_keys(
                         p_keys,
                         expected_sizes,
-                        max_keys_override=min(stream_batch_k, wave_slot_cap if callable(on_lease_ready) else stream_batch_k),
+                        max_keys_override=stripe_k,
                         max_bytes_override=stream_target_b,
                     ):
                         tasks.append((p_idx, p_url, chunk))
@@ -2605,14 +2668,27 @@ class SharedTierKVClient:
                                 break
                     if alt_idx is not None:
                         fallback_by_peer.setdefault(alt_idx, []).append(k)
+                fb_tasks: list[tuple[int, str, list[bytes]]] = []
                 for p_idx, p_keys in fallback_by_peer.items():
                     p_url = active_by_idx[p_idx]
+                    base_max_k = min(
+                        stream_batch_k,
+                        wave_slot_cap if callable(on_lease_ready) else stream_batch_k,
+                    )
+                    stripe_k = (
+                        max(1, min(base_max_k, (len(p_keys) + min(stripes, len(p_keys)) - 1) // min(stripes, len(p_keys))))
+                        if (stripes > 1 and len(p_keys) >= 4)
+                        else base_max_k
+                    )
                     for chunk in self._chunk_fetch_keys(
                         p_keys,
                         expected_sizes,
-                        max_keys_override=min(stream_batch_k, wave_slot_cap if callable(on_lease_ready) else stream_batch_k),
+                        max_keys_override=stripe_k,
                         max_bytes_override=stream_target_b,
                     ):
+                        fb_tasks.append((p_idx, p_url, chunk))
+                if len(fb_tasks) <= 1 or self._probe_pool is None:
+                    for p_idx, p_url, chunk in fb_tasks:
                         _, leases, _ = self._fetch_stream_chunk_into_ring(
                             p_idx,
                             p_url,
@@ -2622,28 +2698,77 @@ class SharedTierKVClient:
                             store_generation=store_generation,
                         )
                         _apply_leases(chunk, leases, p_idx, is_routed=False)
+                else:
+                    fb_futs = [
+                        (
+                            chunk,
+                            self._probe_pool.submit(
+                                self._fetch_stream_chunk_into_ring,
+                                p_idx,
+                                p_url,
+                                chunk,
+                                ring=ring,
+                                req_generation=req_generation,
+                                store_generation=store_generation,
+                            ),
+                        )
+                        for p_idx, p_url, chunk in fb_tasks
+                    ]
+                    for chunk, fut in fb_futs:
+                        p_idx, leases, _ = fut.result()
+                        _apply_leases(chunk, leases, p_idx, is_routed=False)
 
             if unhinted:
                 rem = [k for k in unhinted if k not in wave_leases]
                 for p_idx, p_url in active_list:
                     if not rem:
                         break
-                    still_missing: list[bytes] = []
-                    for chunk in self._chunk_fetch_keys(
+                    base_max_k = min(
+                        stream_batch_k,
+                        wave_slot_cap if callable(on_lease_ready) else stream_batch_k,
+                    )
+                    stripe_k = (
+                        max(1, min(base_max_k, (len(rem) + min(stripes, len(rem)) - 1) // min(stripes, len(rem))))
+                        if (stripes > 1 and len(rem) >= 4)
+                        else base_max_k
+                    )
+                    uh_chunks = self._chunk_fetch_keys(
                         rem,
                         expected_sizes,
-                        max_keys_override=min(stream_batch_k, wave_slot_cap if callable(on_lease_ready) else stream_batch_k),
+                        max_keys_override=stripe_k,
                         max_bytes_override=stream_target_b,
-                    ):
-                        _, leases, _ = self._fetch_stream_chunk_into_ring(
-                            p_idx,
-                            p_url,
-                            chunk,
-                            ring=ring,
-                            req_generation=req_generation,
-                            store_generation=store_generation,
-                        )
-                        still_missing.extend(_apply_leases(chunk, leases, p_idx, is_routed=False))
+                    )
+                    still_missing: list[bytes] = []
+                    if len(uh_chunks) <= 1 or self._probe_pool is None:
+                        for chunk in uh_chunks:
+                            _, leases, _ = self._fetch_stream_chunk_into_ring(
+                                p_idx,
+                                p_url,
+                                chunk,
+                                ring=ring,
+                                req_generation=req_generation,
+                                store_generation=store_generation,
+                            )
+                            still_missing.extend(_apply_leases(chunk, leases, p_idx, is_routed=False))
+                    else:
+                        uh_futs = [
+                            (
+                                chunk,
+                                self._probe_pool.submit(
+                                    self._fetch_stream_chunk_into_ring,
+                                    p_idx,
+                                    p_url,
+                                    chunk,
+                                    ring=ring,
+                                    req_generation=req_generation,
+                                    store_generation=store_generation,
+                                ),
+                            )
+                            for chunk in uh_chunks
+                        ]
+                        for chunk, fut in uh_futs:
+                            _, leases, _ = fut.result()
+                            still_missing.extend(_apply_leases(chunk, leases, p_idx, is_routed=False))
                     rem = still_missing
 
             if callable(on_lease_ready):
@@ -5598,7 +5723,7 @@ class SparkNVMeOffloadingWorker(_OffloadingWorker):  # type: ignore[misc]
                 expected_sizes = {
                     sha: sum(int(sz) for _, sz in segs) for sha, segs in remote_items
                 }
-                if is_v070_kvpeer_stream_enabled():
+                if is_v070_kvpeer_stream_enabled() or is_v080_kvpeer_v2_enabled():
                     ring = self._get_or_create_peer_staging_ring()
                     with self._peer_ring_lock:
                         req_gen = self._next_stream_req_gen
@@ -6025,7 +6150,7 @@ class SparkNVMeOffloadingSpec(_OffloadingSpec):  # type: ignore[misc]
         self.ring_path = str(
             extra.get(
                 "ring_path",
-                os.environ.get("SPARK_NVME_KV_RING_PATH", "/var/cache/deepseek-kv/kv_ring.bin"),
+                _resolve_local_ring_path(),
             )
         )
         self.capacity_bytes = int(

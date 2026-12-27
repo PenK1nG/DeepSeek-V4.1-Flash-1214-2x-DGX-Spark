@@ -45,6 +45,15 @@ HOOK_ADAPTIVE_TAU = "v070_adaptive_tau_hook"
 HOOK_ROW_PRICE = "v070_row_price_hook"
 HOOK_OUTPUT_SLICE = "v070_output_slice_hook"
 HOOK_COPY_524K = "v070_copy_524k_hook"
+HOOK_COPY_V3 = "v080_copy_v3_hook"
+
+COPY_V3_PRIOR_HITS = 19.0
+COPY_V3_PRIOR_TRIALS = 20.0
+COPY_V3_DECAY = 0.9
+COPY_V3_MAX_DOUBLINGS = 16
+COPY_V3_RUN_DOUBLE2 = 16
+COPY_V3_RUN_DOUBLE3 = 32
+COPY_V3_MIN_EST = 0.85
 
 V070_C1_DINKELBACH_ALPHA = 0.05
 V070_C1_DINKELBACH_RC_SCALE_DEFAULT = 2.75
@@ -99,6 +108,7 @@ class V070SpecConfig:
     row_price_bonus: float = V070_ROW_PRICE_BONUS_DEFAULT
     output_slice: bool = False
     copy_524k: bool = False
+    copy_v3: bool = False
 
     @classmethod
     def from_env(cls) -> "V070SpecConfig":
@@ -127,6 +137,7 @@ class V070SpecConfig:
             ),
             output_slice=_env_bool("SPARK_V070_OUTPUT_SLICE", False),
             copy_524k=_env_bool("SPARK_V070_COPY_524K", False),
+            copy_v3=_env_bool("SPARK_V080_COPY_V3", False),
         )
 
 
@@ -285,6 +296,100 @@ def compute_v070_step_cost(
             eff_r += float(tile_share) * _piecewise_scalar(rp)
         out.append(1.0 + eff_rc * eff_r)
     return out
+
+
+def compute_copy_alloc_step_v3(
+    *,
+    length: int,
+    source: int,
+    best_run: int,
+    slot_gen: int = 1,
+    prev_doublings: int = 0,
+    prev_pending: int = 0,
+    prev_hits: float = 0.0,
+    prev_trials: float = 0.0,
+    num_sampled: int = 0,
+    verified: int = 0,
+    cut: int = 0,
+    min_match: int = 12,
+    initial: int = 6,
+    lookahead: int = 31,
+    block: int = 5,
+    fast_ramp: bool = False,
+    min_est: float = COPY_V3_MIN_EST,
+) -> dict[str, Any]:
+    """Pure-Python bit-exact mirror of ``V/tilelang_copy.py:copy_alloc_kernel`` (v0.8.0-S2).
+
+    Applies verified-run acceleration (``best_run >= 16 -> doublings >= 2``,
+    ``best_run >= 32 -> doublings >= 3``) BEFORE ``cap = min(initial << doublings, lookahead)``
+    using updated acceptance estimate ``>= min_est``, complete-match bounds
+    (``0 <= best_run <= source < length``), positive ``slot_gen > 0``, and
+    non-rejection guard on the previous step.
+    """
+    doublings = int(prev_doublings)
+    pending = int(prev_pending)
+    hits = float(prev_hits)
+    trials = float(prev_trials)
+    just_rejected = False
+    if pending > 0 and int(num_sampled) > 0:
+        live = min(pending, min(int(verified), int(cut)))
+        if live > 0:
+            accepted = min(int(num_sampled) - 1, live)
+            if accepted < live:
+                just_rejected = True
+            if accepted >= live:
+                doublings = min(doublings + 1, COPY_V3_MAX_DOUBLINGS)
+            elif accepted >= int(initial):
+                doublings = max(doublings - 1, 0)
+            else:
+                doublings = 0
+            hits = hits * COPY_V3_DECAY + float(accepted)
+            trials = trials * COPY_V3_DECAY + float(min(accepted + 1, live))
+
+    est_now = (hits + COPY_V3_PRIOR_HITS) / (trials + COPY_V3_PRIOR_TRIALS)
+    is_full_copy = (
+        int(source) >= 0
+        and int(source) < int(length)
+        and int(best_run) >= int(min_match)
+    )
+    if (
+        fast_ramp
+        and is_full_copy
+        and int(source) >= int(best_run)
+        and int(slot_gen) > 0
+        and not just_rejected
+        and est_now >= float(min_est)
+    ):
+        if int(best_run) >= COPY_V3_RUN_DOUBLE3:
+            ramp_d = 3
+        elif int(best_run) >= COPY_V3_RUN_DOUBLE2:
+            ramp_d = 2
+        else:
+            ramp_d = doublings
+        doublings = min(max(doublings, ramp_d), COPY_V3_MAX_DOUBLINGS)
+
+    is_splice = (
+        int(source) >= 0
+        and int(source) < int(length)
+        and int(best_run) < int(min_match)
+    )
+    cap = min(int(initial) << doublings, int(lookahead))
+    distance = int(length) - int(source)
+    offered = min(cap, distance) if is_full_copy else 0
+    after = min(min(2 * cap, int(lookahead)), distance) if is_full_copy else 0
+    splice_avail = min(int(block), distance) if is_splice else 0
+
+    return {
+        "doublings": doublings if is_full_copy else 0,
+        "offered": offered,
+        "after": after,
+        "chosen_offered": (-splice_avail if is_splice else offered),
+        "estimate": est_now,
+        "alloc": max(after, int(block)),
+        "hits": hits,
+        "trials": trials,
+        "just_rejected": just_rejected,
+    }
 
 
 def _seq_len_0(arr: Any) -> int:
@@ -866,6 +971,56 @@ def install_v070_copy_524k_hook(
     return True
 
 
+def install_v080_copy_v3_hook(
+    tilelang_copy_mod: Any | None = None,
+    *,
+    config: V070SpecConfig | None = None,
+) -> bool:
+    """Attach / verify Wave-2 ``SPARK_V080_COPY_V3`` (v0.8.0-S2 fast-ramp)."""
+    cfg = config or V070SpecConfig.from_env()
+    if not cfg.copy_v3:
+        record_hook_status(
+            HOOK_COPY_V3,
+            "idle",
+            reason="SPARK_V080_COPY_V3=0 (opt-in disabled)",
+        )
+        return False
+
+    mod = tilelang_copy_mod
+    if mod is None:
+        try:
+            import spark_ds41.sampling.tilelang_copy as _tc_mod
+
+            mod = _tc_mod
+        except Exception:
+            mod = None
+
+    has_overlay = bool(
+        mod is not None and getattr(mod, "_SPARK_V080_COPY_V3_OVERLAY", False)
+    )
+    if not has_overlay:
+        record_hook_status(
+            HOOK_COPY_V3,
+            "off",
+            reason="spark_ds41.sampling.tilelang_copy v0.8.0 overlay not loaded",
+            fix="Deploy patches/v070_upstream/tilelang_copy.py overlay in container",
+        )
+        return False
+
+    record_hook_status(
+        HOOK_COPY_V3,
+        "on",
+        detail={
+            "overlay": True,
+            "run_double2": COPY_V3_RUN_DOUBLE2,
+            "run_double3": COPY_V3_RUN_DOUBLE3,
+            "min_acceptance_estimate": COPY_V3_MIN_EST,
+            "applied_before_cap": True,
+        },
+    )
+    return True
+
+
 def install_v070_spec_hooks(
     *,
     config: V070SpecConfig | None = None,
@@ -878,3 +1033,20 @@ def install_v070_spec_hooks(
         HOOK_OUTPUT_SLICE: install_v070_output_slice_hook(config=cfg),
         HOOK_COPY_524K: install_v070_copy_524k_hook(config=cfg),
     }
+
+
+def install_v080_spec_hooks(
+    *,
+    config: V070SpecConfig | None = None,
+) -> dict[str, bool]:
+    """Install all v0.7.0 + v0.8.0 speculation & output hooks and record attach_ledger status."""
+    cfg = config or V070SpecConfig.from_env()
+    from .v080_online_spec_controller import (
+        HOOK_V080_SPEC_EWMA,
+        install_v080_online_spec_controller_hook,
+    )
+
+    out = install_v070_spec_hooks(config=cfg)
+    out[HOOK_COPY_V3] = install_v080_copy_v3_hook(config=cfg)
+    out[HOOK_V080_SPEC_EWMA] = install_v080_online_spec_controller_hook()
+    return out

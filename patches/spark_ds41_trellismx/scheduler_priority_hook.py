@@ -123,6 +123,9 @@ class SchedulerPriorityConfig:
     uma_idle_max_defer_steps: int = 4
     uma_idle_shed_timeout_s: float = 2.0
     cap_torch_threads: bool = True
+    priority_fairness: bool = False
+    max_priority_yield_streak: int = 6
+    fg_control_tie_wait_s: float = 12.0
 
     @classmethod
     def from_env(cls) -> "SchedulerPriorityConfig":
@@ -162,6 +165,13 @@ class SchedulerPriorityConfig:
                 0.0, _env_float("SPARK_UMA_IDLE_SHED_TIMEOUT_S", 2.0)
             ),
             cap_torch_threads=_env_bool("SPARK_CAP_TORCH_THREADS", True),
+            priority_fairness=_env_bool("SPARK_V071_PRIORITY_FAIRNESS", False),
+            max_priority_yield_streak=max(
+                1, _env_int("SPARK_V071_MAX_PRIORITY_YIELD_STREAK", 6)
+            ),
+            fg_control_tie_wait_s=max(
+                0.0, _env_float("SPARK_V071_FG_CONTROL_TIE_WAIT_S", 12.0)
+            ),
         )
 
 
@@ -175,6 +185,7 @@ class SchedulerPriorityStats:
     parallel_prefill_priority_preemptions: int = 0
     background_solo_segmentations: int = 0
     aged_promotions: int = 0
+    priority_fairness_grants: int = 0
     intra_priority_reorders: int = 0
     uma_admission_deferrals: int = 0
     uma_idle_reclaims: int = 0
@@ -200,6 +211,7 @@ def reset_scheduler_priority_stats() -> None:
     _STATS.parallel_prefill_priority_preemptions = 0
     _STATS.background_solo_segmentations = 0
     _STATS.aged_promotions = 0
+    _STATS.priority_fairness_grants = 0
     _STATS.intra_priority_reorders = 0
     _STATS.uma_admission_deferrals = 0
     _STATS.uma_idle_reclaims = 0
@@ -446,6 +458,21 @@ def _get_effective_waiting_computed_tokens(scheduler: Any, req: Any) -> int:
     return max(0, hit - unrewound_replay)
 
 
+def _get_or_stamp_base_priority(req: Any) -> int:
+    """Return ``req``'s original arrival priority (stamping ``_spark_base_priority`` on first view)."""
+    cur_prio = int(getattr(req, "priority", 0) or 0)
+    if not hasattr(req, "_spark_base_priority"):
+        with contextlib.suppress(AttributeError, TypeError):
+            setattr(req, "_spark_base_priority", cur_prio)
+    return int(getattr(req, "_spark_base_priority", cur_prio))
+
+
+def _is_foreground_fairness_eligible(req: Any) -> bool:
+    """Return True for non-control interactive foreground requests (``-10 < base_priority <= 0``)."""
+    base = _get_or_stamp_base_priority(req)
+    return -10 < base <= 0
+
+
 def compute_aged_priority(
     base_priority: int,
     waited_s: float,
@@ -528,9 +555,13 @@ def _install_heap_queue_cache_overlay(waiting: Any) -> bool:
             return None
         while prefs:
             cand = prefs[0]
+            is_valid_waiter = _is_plain_waiting(cand) or (
+                bool(getattr(cand, "_spark_fairness_overlay_active", False))
+                and _is_waiting_or_preempted(cand)
+            )
             if (
                 int(getattr(cand, "priority", 0) or 0) == top_prio
-                and _is_plain_waiting(cand)
+                and is_valid_waiter
                 and any(item is cand for item in heap_list)
             ):
                 return cand
@@ -1043,6 +1074,137 @@ def _has_higher_priority_admissible_prefill_for_segment_slot(
     return False
 
 
+def _get_fairness_wait_since(req: Any, default_now: float) -> float:
+    """Return wall-clock timestamp since ``req`` last received foreground prefill service."""
+    since = getattr(req, "_spark_fairness_wait_since", None)
+    if since is not None:
+        return float(since)
+    arr = getattr(req, "arrival_time", None)
+    return float(arr) if arr is not None else float(default_now)
+
+
+def _select_foreground_fairness_grant(
+    scheduler: Any,
+    now_wall: float,
+    cfg: SchedulerPriorityConfig,
+) -> tuple[Any | None, bool]:
+    """Select the oldest-unserved eligible foreground prefill for one ``-10`` overlay turn.
+
+    Returns ``(granted_req_or_None, has_any_eligible_fg_prefill)``.
+    Under ``SPARK_V071_PRIORITY_FAIRNESS=1``:
+      - Guarantees one eligible foreground segment/chunk after ``cfg.max_priority_yield_streak``
+        consecutive priority yields OR ``cfg.fg_control_tie_wait_s`` seconds waiting since
+        arrival / last prefill service.
+      - Strictly preserves ``_paused_prefill`` single-carry-slot semantics,
+        ``_inflight_prefills`` KV reservations, ``_spark_kv_blocked_backoff``,
+        ``prefill_hold``, and external / UMA pause states (``PAUSED_ALL`` / ``PAUSED_NEW``).
+    """
+    if not cfg.priority_fairness or not _is_priority_policy(scheduler):
+        return None, False
+
+    pause_state = getattr(scheduler, "_pause_state", None)
+    if getattr(pause_state, "name", "UNPAUSED") == "PAUSED_ALL":
+        return None, False
+    if bool(getattr(getattr(scheduler, "prefill_hold", None), "hold", False)):
+        return None, False
+
+    streak = int(getattr(scheduler, "_spark_priority_yield_streak", 0) or 0)
+    tie_wait_s = float(cfg.fg_control_tie_wait_s)
+    streak_due = streak >= int(cfg.max_priority_yield_streak)
+    needs_no_more = getattr(scheduler, "_needs_no_more_steps", lambda _r: False)
+    ec_pending = getattr(scheduler, "_ec_transfer_pending", lambda _r, _n: False)
+    num_dec = _count_runnable_decodes(scheduler)
+    running_reqs = getattr(scheduler, "running", ()) or ()
+
+    paused = getattr(scheduler, "_paused_prefill", None)
+    if paused is not None:
+        paused_req = getattr(scheduler, "requests", {}).get(paused.req_id)
+        if (
+            paused_req is not None
+            and paused_req in running_reqs
+            and not needs_no_more(paused_req)
+            and _is_foreground_fairness_eligible(paused_req)
+        ):
+            out_ph_p = int(getattr(paused_req, "num_output_placeholders", 0) or 0)
+            comp_p = int(getattr(paused_req, "num_computed_tokens", 0) or 0)
+            if not ec_pending(paused_req, comp_p - out_ph_p):
+                since_p = _get_fairness_wait_since(paused_req, float(now_wall))
+                waited = max(0.0, float(now_wall) - since_p)
+                if streak_due or (tie_wait_s >= 0.0 and waited >= tie_wait_s):
+                    return paused_req, True
+                return None, True
+
+    candidates: list[tuple[float, float, int, Any]] = []
+    has_any_fg = False
+    seq_idx = 0
+
+    if paused is None:
+        for req in running_reqs:
+            if not getattr(req, "is_prefill_chunk", False):
+                continue
+            if not _is_foreground_fairness_eligible(req):
+                continue
+            if needs_no_more(req):
+                continue
+            out_ph = int(getattr(req, "num_output_placeholders", 0) or 0)
+            comp = int(getattr(req, "num_computed_tokens", 0) or 0)
+            if ec_pending(req, comp - out_ph):
+                continue
+            has_any_fg = True
+            arr = getattr(req, "arrival_time", None)
+            arr_f = float(arr) if arr is not None else float(now_wall)
+            since_f = _get_fairness_wait_since(req, float(now_wall))
+            waited = max(0.0, float(now_wall) - since_f)
+            if streak_due or (tie_wait_s >= 0.0 and waited >= tie_wait_s):
+                candidates.append((since_f, arr_f, seq_idx, req))
+            seq_idx += 1
+
+    if _admission_is_open(scheduler) and not getattr(
+        scheduler, "_spark_kv_blocked_backoff", False
+    ):
+        for queue in (
+            getattr(scheduler, "kv_holding_waiting", ()),
+            getattr(scheduler, "skipped_waiting", ()),
+            getattr(scheduler, "waiting", ()),
+        ):
+            if not queue:
+                continue
+            heap_list = getattr(queue, "_heap", None)
+            iterable = heap_list if isinstance(heap_list, list) else queue
+            for req in iterable:
+                if not _is_waiting_or_preempted(req):
+                    continue
+                if getattr(req, "num_stale_output_tokens", 0) and not getattr(
+                    req, "drop_stale_output", False
+                ):
+                    continue
+                if not _is_foreground_fairness_eligible(req):
+                    continue
+                comp = _get_effective_waiting_computed_tokens(scheduler, req)
+                if not _waiting_can_admit_under_parallel_prefill_cap(
+                    scheduler,
+                    req,
+                    comp,
+                    num_dec,
+                    for_paused_carry=(paused is not None),
+                    config=cfg,
+                ):
+                    continue
+                has_any_fg = True
+                arr = getattr(req, "arrival_time", None)
+                arr_f = float(arr) if arr is not None else float(now_wall)
+                since_f = _get_fairness_wait_since(req, float(now_wall))
+                waited = max(0.0, float(now_wall) - since_f)
+                if streak_due or (tie_wait_s >= 0.0 and waited >= tie_wait_s):
+                    candidates.append((since_f, arr_f, seq_idx, req))
+                seq_idx += 1
+
+    if not candidates:
+        return None, has_any_fg
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][3], True
+
+
 def _ensure_effective_max_parallel_prefills(
     scheduler: Any, cfg: SchedulerPriorityConfig
 ) -> None:
@@ -1410,13 +1572,27 @@ def install_scheduler_priority_hook(
 
         def _wrapped_begin_prefill_segment_step(self: Any, token_budget: int) -> str:
             mode = orig_seg_begin(self, token_budget)
-            if mode != "resume":
+            if mode in ("disabled", "normal"):
                 return mode
             paused = getattr(self, "_paused_prefill", None)
             if paused is None:
                 return mode
             paused_req = getattr(self, "requests", {}).get(paused.req_id)
-            if paused_req is None:
+            if paused_req is None or paused_req not in (
+                getattr(self, "running", ()) or ()
+            ):
+                return mode
+            grant_req = getattr(self, "_spark_fairness_grant_req", None)
+            if (
+                grant_req is not None
+                and getattr(grant_req, "request_id", None) == paused.req_id
+                and int(token_budget) > 0
+                and not bool(getattr(getattr(self, "prefill_hold", None), "hold", False))
+                and getattr(getattr(self, "_pause_state", None), "name", "UNPAUSED")
+                != "PAUSED_ALL"
+            ):
+                return "resume"
+            if mode != "resume":
                 return mode
             if (
                 int(getattr(paused, "interleaved_steps", 0) or 0)
@@ -1429,6 +1605,8 @@ def install_scheduler_priority_hook(
                 for_paused_carry=True,
                 config=cfg,
             ):
+                with contextlib.suppress(AttributeError, TypeError):
+                    setattr(self, "_spark_step_had_priority_yield", True)
                 _STATS.segment_priority_preemptions += 1
                 return "interleave"
             return mode
@@ -1483,6 +1661,27 @@ def install_scheduler_priority_hook(
         def _wrapped_should_force_start_prefill_segment(
             self: Any, seg_mode: str
         ) -> bool:
+            if seg_mode == "normal" and _is_priority_policy(self):
+                grant_req = getattr(self, "_spark_fairness_grant_req", None)
+                if grant_req is not None and getattr(self, "_paused_prefill", None) is None:
+                    segments_on = (
+                        callable(getattr(self, "_prefill_segments_enabled", None))
+                        and self._prefill_segments_enabled()
+                    )
+                    if segments_on:
+                        finishes_fn = getattr(self, "_prefill_finishes_in_chunk", None)
+                        num_dec = _count_runnable_decodes(self)
+                        comp = (
+                            int(getattr(grant_req, "num_computed_tokens", 0) or 0)
+                            if grant_req in getattr(self, "running", ())
+                            else _get_effective_waiting_computed_tokens(self, grant_req)
+                        )
+                        g_tok = int(getattr(grant_req, "num_tokens", 0) or 0)
+                        is_single = bool(
+                            callable(finishes_fn) and finishes_fn(comp, g_tok, num_dec)
+                        )
+                        if not is_single and g_tok > comp:
+                            return True
             if orig_force_start(self, seg_mode):
                 return True
             if seg_mode != "normal" or not _is_priority_policy(self):
@@ -1562,6 +1761,8 @@ def install_scheduler_priority_hook(
                     ):
                         if isinstance(deferred_set, set) and req_id is not None:
                             deferred_set.add(req_id)
+                        with contextlib.suppress(AttributeError, TypeError):
+                            setattr(self, "_spark_step_had_priority_yield", True)
                         _STATS.force_start_priority_defers += 1
                         return "defer", False, ()
             elif getattr(self, "_spark_base_max_parallel_prefills", None) is not None:
@@ -1628,6 +1829,31 @@ def install_scheduler_priority_hook(
             if not has_inflight_long:
                 return yield_now, False, False, False, num_dec
 
+            grant_req = getattr(self, "_spark_fairness_grant_req", None)
+            if (
+                grant_req is not None
+                and getattr(self, "_paused_prefill", None) is None
+                and _is_priority_policy(self)
+            ):
+                finishes_fn = getattr(self, "_prefill_finishes_in_chunk", None)
+                comp = (
+                    int(getattr(grant_req, "num_computed_tokens", 0) or 0)
+                    if grant_req in getattr(self, "running", ())
+                    else _get_effective_waiting_computed_tokens(self, grant_req)
+                )
+                g_tok = int(getattr(grant_req, "num_tokens", 0) or 0)
+                is_single = bool(
+                    callable(finishes_fn) and finishes_fn(comp, g_tok, num_dec)
+                )
+                if is_single:
+                    return yield_now, interleave_due, True, yield_long, num_dec
+                segments_on = (
+                    callable(getattr(self, "_prefill_segments_enabled", None))
+                    and self._prefill_segments_enabled()
+                )
+                if not segments_on:
+                    return yield_now, False, False, False, num_dec
+
             if not yield_long and cfg.priority_preemption and _is_priority_policy(self):
                 paused = getattr(self, "_paused_prefill", None)
                 for req in getattr(self, "running", ()):
@@ -1647,6 +1873,8 @@ def install_scheduler_priority_hook(
                             yield_now = time.monotonic()
                         short_wait = True
                         yield_long = True
+                        with contextlib.suppress(AttributeError, TypeError):
+                            setattr(self, "_spark_step_had_priority_yield", True)
                         _STATS.chunk_priority_preemptions += 1
                         break
             return yield_now, interleave_due, short_wait, yield_long, num_dec
@@ -1663,167 +1891,301 @@ def install_scheduler_priority_hook(
             _ensure_effective_max_parallel_prefills(self, cfg)
             is_prio = _is_priority_policy(self)
             now_wall = time.time()
+            for r_cur in getattr(self, "running", ()):
+                _get_or_stamp_base_priority(r_cur)
             if is_prio and cfg.priority_aging_s > 0.0:
                 apply_priority_aging_to_queue(
                     getattr(self, "waiting", None),
                     now_wall,
                     cfg.priority_aging_s,
                 )
+            elif is_prio and cfg.priority_fairness:
+                w_q = getattr(self, "waiting", None)
+                w_items = getattr(w_q, "_heap", None)
+                for r_w in (w_items if isinstance(w_items, list) else (w_q or ())):
+                    _get_or_stamp_base_priority(r_w)
             if is_prio and cfg.cache_tiebreak_window >= 2:
                 reorder_waiting_intra_priority_by_cache(
                     self, window=cfg.cache_tiebreak_window
                 )
 
-            if (
-                is_prio
-                and cfg.priority_preemption
-                and getattr(self, "_paused_prefill", None) is None
-            ):
-                running = getattr(self, "running", None)
-                if isinstance(running, list) and len(running) >= 2:
-                    prefill_positions = [
-                        idx
-                        for idx, r in enumerate(running)
-                        if getattr(r, "is_prefill_chunk", False)
-                    ]
-                    if len(prefill_positions) >= 2:
-                        ordered_pf = sorted(
-                            (running[idx] for idx in prefill_positions),
-                            key=lambda r: (
-                                int(getattr(r, "priority", 0) or 0),
-                                float(getattr(r, "arrival_time", 0.0) or 0.0),
-                            ),
-                        )
-                        for pos, pf_req in zip(prefill_positions, ordered_pf):
-                            running[pos] = pf_req
-
-            # Step-scoped priority preemption of `max_parallel_prefills == 1` (#386):
-            # When `align_prefill_chunks = True`, a `prio=0` chat's uncached tail (e.g. 4.5K-5.1K,
-            # or even 2K near an 8192/4096 boundary) crosses the aligned boundary (`_is_short_wait=False`).
-            # Without removing lower-priority holders from `self._inflight_prefills` (preserving P0-3
-            # KV reservations) and ONLY when `_paused_prefill is None`, temporarily elevate
-            # `self.max_parallel_prefills` by +1 for this step if a strictly higher-priority waiting
-            # prefill satisfies `_can_priority_preempt_inflight_cap`.
+            # v0.7.1-S2 (`SPARK_V071_PRIORITY_FAIRNESS=1`): bounded priority yielding
+            # (`max_priority_yield_streak=6` OR `fg_control_tie_wait_s=12.0`s since last
+            # prefill service) via an oldest-unserved effective `-10` overlay on at most ONE
+            # eligible foreground prefill. EVERY priority, heap, `max_parallel_prefills`,
+            # and `_pause_state` mutation executes strictly inside `try:` so `finally:`
+            # restores all 3 waiting queues (`kv_holding_waiting`, `skipped_waiting`, `waiting`)
+            # and scheduler invariants unconditionally even on mid-setup exceptions.
+            fairness_queue_attrs = (
+                "kv_holding_waiting",
+                "skipped_waiting",
+                "waiting",
+            )
+            fg_grant_req: Any = None
+            has_any_fg_prefill = False
+            saved_fg_prio: int | None = None
+            fg_overlay_prio: int | None = None
+            fg_reordered_seq_backups: dict[str, list[Any]] = {}
             saved_max_par = int(getattr(self, "max_parallel_prefills", 0) or 0)
             did_elevate_max_par = False
-            prio_deferred_this_step: set[str] = set()
-            with contextlib.suppress(AttributeError, TypeError):
-                setattr(self, "_spark_prio_deferred_this_step", prio_deferred_this_step)
-                setattr(self, "_spark_base_max_parallel_prefills", None)
-            inflight_now = getattr(self, "_inflight_prefills", ())
-            if (
-                is_prio
-                and cfg.priority_preemption
-                and saved_max_par > 0
-                and len(inflight_now) >= saved_max_par
-                and getattr(self, "_paused_prefill", None) is None
-                and not getattr(self, "_spark_kv_blocked_backoff", False)
-                and _admission_is_open(self)
-            ):
-                num_dec_now = _count_runnable_decodes(self)
-                finishes_fn = getattr(self, "_prefill_finishes_in_chunk", None)
-                for w_req in _iter_waiting_candidates(self, scan=16):
-                    comp = _get_effective_waiting_computed_tokens(self, w_req)
-                    w_tokens = int(getattr(w_req, "num_tokens", 0) or 0)
-                    is_single = bool(
-                        callable(finishes_fn)
-                        and finishes_fn(comp, w_tokens, num_dec_now)
-                    )
-                    if not is_single and _can_priority_preempt_inflight_cap(
-                        self, w_req, cfg
-                    ):
-                        with contextlib.suppress(AttributeError, TypeError):
-                            setattr(
-                                self,
-                                "_spark_base_max_parallel_prefills",
-                                saved_max_par,
-                            )
-                            self.max_parallel_prefills = len(inflight_now) + 1
-                            did_elevate_max_par = True
-                            _STATS.parallel_prefill_priority_preemptions += 1
-                        break
-
-            # Proactive GB10 UMA waiting-admission shedding gate (`SPARK_UMA_ADMISSION_FLOOR_MIB`, default 2048 MiB):
-            # - Allocation-aware: projects transient activation/KV headroom for the incoming waiting chunk
-            #   (`estimate_waiting_admission_headroom_mib`) so `avail_mib - projected_mib >= floor_mib`.
-            # - Covers ALL new-admission queues (`waiting`, `async_kv_waiting`, `skipped_waiting`).
-            # - When active requests are running, switches `_pause_state` to `PAUSED_NEW` for this step.
-            # - When idle (`running == 0` and `kv_holding_waiting == 0`) below floor, runs bounded reclaim
-            #   (`gc.collect` / `cuda.empty_cache` / `malloc_trim`), re-probes `MemAvailable`, holds `PAUSED_NEW`
-            #   if still below floor (never blindly admits under floor!), and boundedly rejects queued work
-            #   after `uma_idle_max_defer_steps` / `uma_idle_shed_timeout_s`.
-            # - Restores `saved_pause_state` in `finally:` ONLY if `_pause_state` is still our injected `PAUSED_NEW`
-            #   (never clobbers an externally imposed `PAUSED_ALL`!).
             saved_pause_state = getattr(self, "_pause_state", None)
             injected_pause_state: Any = None
             did_uma_pause_new = False
-            if (
-                cfg.uma_admission_floor_mib > 0
-                and saved_pause_state is not None
-                and getattr(saved_pause_state, "name", "UNPAUSED") == "UNPAUSED"
-                and _has_any_new_admission_queue(self)
-            ):
-                projected_mib = estimate_waiting_admission_headroom_mib(self, cfg)
-                required_floor_mib = float(cfg.uma_admission_floor_mib) + projected_mib
-                avail_mib = read_host_mem_available_mib(ttl_s=cfg.uma_probe_ttl_s)
-                if avail_mib is not None and avail_mib < required_floor_mib:
-                    has_active_work = bool(getattr(self, "running", None)) or bool(
-                        getattr(self, "kv_holding_waiting", None)
-                    )
-                    if not has_active_work:
-                        _attempt_idle_uma_reclaim(self, cfg)
-                        avail_mib = read_host_mem_available_mib(
-                            ttl_s=0.0, force_refresh=True
-                        )
+            prio_deferred_this_step: set[str] = set()
 
-                    if avail_mib is not None and avail_mib < required_floor_mib:
-                        if not has_active_work:
-                            now_mono = time.monotonic()
-                            streak = int(getattr(self, "_spark_uma_idle_defer_streak", 0) or 0) + 1
-                            since = getattr(self, "_spark_uma_idle_since", None)
-                            if since is None:
-                                since = now_mono
-                            with contextlib.suppress(AttributeError, TypeError):
-                                setattr(self, "_spark_uma_idle_defer_streak", streak)
-                                setattr(self, "_spark_uma_idle_since", since)
-                            timed_out = (
-                                cfg.uma_idle_shed_timeout_s > 0.0
-                                and (now_mono - float(since)) >= cfg.uma_idle_shed_timeout_s
-                            )
-                            if streak >= cfg.uma_idle_max_defer_steps or timed_out:
-                                _reject_one_waiting_on_uma_floor(
-                                    self, avail_mib, int(round(required_floor_mib))
+            if is_prio and cfg.priority_fairness:
+                for q_attr_s in ("kv_holding_waiting", "skipped_waiting"):
+                    q_s = getattr(self, q_attr_s, None)
+                    if not q_s:
+                        continue
+                    hp_s = getattr(q_s, "_heap", None)
+                    for r_s in hp_s if isinstance(hp_s, list) else q_s:
+                        _get_or_stamp_base_priority(r_s)
+
+            try:
+                with contextlib.suppress(AttributeError, TypeError):
+                    setattr(self, "_spark_fairness_grant_req", None)
+                    setattr(self, "_spark_step_had_priority_yield", False)
+                    setattr(
+                        self, "_spark_prio_deferred_this_step", prio_deferred_this_step
+                    )
+                    setattr(self, "_spark_base_max_parallel_prefills", None)
+
+                if is_prio and cfg.priority_fairness:
+                    fg_grant_req, has_any_fg_prefill = _select_foreground_fairness_grant(
+                        self, now_wall, cfg
+                    )
+                    if fg_grant_req is not None:
+                        saved_fg_prio = int(getattr(fg_grant_req, "priority", 0) or 0)
+                        top_ctrl_prio = -10
+                        for q_attr_c in fairness_queue_attrs:
+                            q_c = getattr(self, q_attr_c, None)
+                            if not q_c:
+                                continue
+                            hp_c = getattr(q_c, "_heap", None)
+                            if isinstance(hp_c, list) and hp_c:
+                                top_ctrl_prio = min(
+                                    top_ctrl_prio,
+                                    int(getattr(hp_c[0], "priority", 0) or 0),
                                 )
+                            elif isinstance(q_c, list) and q_c:
+                                top_ctrl_prio = min(
+                                    top_ctrl_prio,
+                                    min(
+                                        int(getattr(item, "priority", 0) or 0)
+                                        for item in q_c
+                                    ),
+                                )
+                        for r_run in getattr(self, "running", ()):
+                            top_ctrl_prio = min(
+                                top_ctrl_prio,
+                                int(getattr(r_run, "priority", 0) or 0),
+                            )
+                        fg_overlay_prio = min(-10, top_ctrl_prio)
+                        with contextlib.suppress(AttributeError, TypeError):
+                            fg_grant_req.priority = fg_overlay_prio
+                            setattr(fg_grant_req, "_spark_fairness_overlay_active", True)
+                            setattr(self, "_spark_fairness_grant_req", fg_grant_req)
+                        for q_attr_o in fairness_queue_attrs:
+                            q_o = getattr(self, q_attr_o, None)
+                            if q_o is None:
+                                continue
+                            hp_o = getattr(q_o, "_heap", None)
+                            if isinstance(hp_o, list):
+                                if any(item is fg_grant_req for item in hp_o):
+                                    heapq.heapify(hp_o)
+                                    if _install_heap_queue_cache_overlay(q_o):
+                                        pref_map = getattr(
+                                            q_o, "_spark_preferred_by_prio", None
+                                        )
+                                        if not isinstance(pref_map, dict):
+                                            pref_map = {}
+                                            setattr(
+                                                q_o,
+                                                "_spark_preferred_by_prio",
+                                                pref_map,
+                                            )
+                                        existing_prefs = [
+                                            r
+                                            for r in pref_map.get(fg_overlay_prio, ())
+                                            if r is not fg_grant_req
+                                        ]
+                                        pref_map[fg_overlay_prio] = [
+                                            fg_grant_req,
+                                            *existing_prefs,
+                                        ]
+                            elif isinstance(q_o, list) and any(
+                                item is fg_grant_req for item in q_o
+                            ):
+                                fg_reordered_seq_backups[q_attr_o] = list(q_o)
+                                q_o[:] = [
+                                    fg_grant_req,
+                                    *(
+                                        item
+                                        for item in q_o
+                                        if item is not fg_grant_req
+                                    ),
+                                ]
+
+                if (
+                    is_prio
+                    and cfg.priority_preemption
+                    and getattr(self, "_paused_prefill", None) is None
+                ):
+                    running = getattr(self, "running", None)
+                    if isinstance(running, list) and len(running) >= 2:
+                        prefill_positions = [
+                            idx
+                            for idx, r in enumerate(running)
+                            if getattr(r, "is_prefill_chunk", False)
+                        ]
+                        if len(prefill_positions) >= 2:
+                            ordered_pf = sorted(
+                                (running[idx] for idx in prefill_positions),
+                                key=lambda r: (
+                                    0
+                                    if (fg_grant_req is not None and r is fg_grant_req)
+                                    else 1,
+                                    int(getattr(r, "priority", 0) or 0),
+                                    float(getattr(r, "arrival_time", 0.0) or 0.0),
+                                ),
+                            )
+                            for pos, pf_req in zip(prefill_positions, ordered_pf):
+                                running[pos] = pf_req
+
+                # Step-scoped priority preemption of `max_parallel_prefills == 1` (#386):
+                # Without removing lower-priority holders from `self._inflight_prefills`
+                # (preserving P0-3 KV reservations) and ONLY when `_paused_prefill is None`,
+                # temporarily elevate `self.max_parallel_prefills` by +1 for this step if a
+                # strictly higher-priority waiting prefill satisfies `_can_priority_preempt_inflight_cap`.
+                inflight_now = getattr(self, "_inflight_prefills", ())
+                if (
+                    is_prio
+                    and cfg.priority_preemption
+                    and saved_max_par > 0
+                    and len(inflight_now) >= saved_max_par
+                    and getattr(self, "_paused_prefill", None) is None
+                    and not getattr(self, "_spark_kv_blocked_backoff", False)
+                    and _admission_is_open(self)
+                ):
+                    num_dec_now = _count_runnable_decodes(self)
+                    finishes_fn = getattr(self, "_prefill_finishes_in_chunk", None)
+                    for w_req in _iter_waiting_candidates(self, scan=16):
+                        comp = _get_effective_waiting_computed_tokens(self, w_req)
+                        w_tokens = int(getattr(w_req, "num_tokens", 0) or 0)
+                        is_single = bool(
+                            callable(finishes_fn)
+                            and finishes_fn(comp, w_tokens, num_dec_now)
+                        )
+                        if not is_single and _can_priority_preempt_inflight_cap(
+                            self, w_req, cfg
+                        ):
+                            with contextlib.suppress(AttributeError, TypeError):
+                                setattr(
+                                    self,
+                                    "_spark_base_max_parallel_prefills",
+                                    saved_max_par,
+                                )
+                                self.max_parallel_prefills = len(inflight_now) + 1
+                                did_elevate_max_par = True
+                                _STATS.parallel_prefill_priority_preemptions += 1
+                            break
+
+                # Proactive GB10 UMA waiting-admission shedding gate (`SPARK_UMA_ADMISSION_FLOOR_MIB`):
+                saved_pause_state = getattr(self, "_pause_state", None)
+                if (
+                    cfg.uma_admission_floor_mib > 0
+                    and saved_pause_state is not None
+                    and getattr(saved_pause_state, "name", "UNPAUSED") == "UNPAUSED"
+                    and _has_any_new_admission_queue(self)
+                ):
+                    projected_mib = estimate_waiting_admission_headroom_mib(self, cfg)
+                    required_floor_mib = float(cfg.uma_admission_floor_mib) + projected_mib
+                    avail_mib = read_host_mem_available_mib(ttl_s=cfg.uma_probe_ttl_s)
+                    if avail_mib is not None and avail_mib < required_floor_mib:
+                        has_active_work = bool(getattr(self, "running", None)) or bool(
+                            getattr(self, "kv_holding_waiting", None)
+                        )
+                        if not has_active_work:
+                            _attempt_idle_uma_reclaim(self, cfg)
+                            avail_mib = read_host_mem_available_mib(
+                                ttl_s=0.0, force_refresh=True
+                            )
+
+                        if avail_mib is not None and avail_mib < required_floor_mib:
+                            if not has_active_work:
+                                now_mono = time.monotonic()
+                                streak = (
+                                    int(
+                                        getattr(self, "_spark_uma_idle_defer_streak", 0)
+                                        or 0
+                                    )
+                                    + 1
+                                )
+                                since = getattr(self, "_spark_uma_idle_since", None)
+                                if since is None:
+                                    since = now_mono
+                                with contextlib.suppress(AttributeError, TypeError):
+                                    setattr(self, "_spark_uma_idle_defer_streak", streak)
+                                    setattr(self, "_spark_uma_idle_since", since)
+                                timed_out = (
+                                    cfg.uma_idle_shed_timeout_s > 0.0
+                                    and (now_mono - float(since))
+                                    >= cfg.uma_idle_shed_timeout_s
+                                )
+                                if streak >= cfg.uma_idle_max_defer_steps or timed_out:
+                                    _reject_one_waiting_on_uma_floor(
+                                        self, avail_mib, int(round(required_floor_mib))
+                                    )
+                                    with contextlib.suppress(AttributeError, TypeError):
+                                        setattr(self, "_spark_uma_idle_defer_streak", 0)
+                                        setattr(self, "_spark_uma_idle_since", None)
+                            else:
                                 with contextlib.suppress(AttributeError, TypeError):
                                     setattr(self, "_spark_uma_idle_defer_streak", 0)
                                     setattr(self, "_spark_uma_idle_since", None)
+
+                            with contextlib.suppress(AttributeError, TypeError):
+                                injected_pause_state = _resolve_paused_new_state(
+                                    saved_pause_state
+                                )
+                                self._pause_state = injected_pause_state
+                                did_uma_pause_new = True
+                                _STATS.uma_admission_deferrals += 1
                         else:
                             with contextlib.suppress(AttributeError, TypeError):
                                 setattr(self, "_spark_uma_idle_defer_streak", 0)
                                 setattr(self, "_spark_uma_idle_since", None)
-
-                        with contextlib.suppress(AttributeError, TypeError):
-                            injected_pause_state = _resolve_paused_new_state(
-                                saved_pause_state
-                            )
-                            self._pause_state = injected_pause_state
-                            did_uma_pause_new = True
-                            _STATS.uma_admission_deferrals += 1
                     else:
                         with contextlib.suppress(AttributeError, TypeError):
                             setattr(self, "_spark_uma_idle_defer_streak", 0)
                             setattr(self, "_spark_uma_idle_since", None)
-                else:
-                    with contextlib.suppress(AttributeError, TypeError):
-                        setattr(self, "_spark_uma_idle_defer_streak", 0)
-                        setattr(self, "_spark_uma_idle_since", None)
 
-            was_prefill_ids = {
-                getattr(r, "request_id", None)
-                for r in getattr(self, "running", ())
-                if getattr(r, "is_prefill_chunk", False)
-            }
-            try:
+                was_prefill_ids = {
+                    getattr(r, "request_id", None)
+                    for r in getattr(self, "running", ())
+                    if getattr(r, "is_prefill_chunk", False)
+                }
+                pre_step_base_prios: dict[str, int] = {}
+                if is_prio and cfg.priority_fairness:
+                    for r_p in getattr(self, "running", ()):
+                        rid_p = getattr(r_p, "request_id", None)
+                        if rid_p is not None:
+                            pre_step_base_prios[str(rid_p)] = _get_or_stamp_base_priority(
+                                r_p
+                            )
+                    for q_attr_p in fairness_queue_attrs:
+                        q_p = getattr(self, q_attr_p, None)
+                        if not q_p:
+                            continue
+                        hp_p = getattr(q_p, "_heap", None)
+                        for r_p in hp_p if isinstance(hp_p, list) else q_p:
+                            rid_p = getattr(r_p, "request_id", None)
+                            if rid_p is not None:
+                                pre_step_base_prios[str(rid_p)] = (
+                                    _get_or_stamp_base_priority(r_p)
+                                )
+
                 out = orig_schedule(self, *args, **kwargs)
                 if is_prio and cfg.priority_preemption:
                     if prio_deferred_this_step and bool(
@@ -1860,14 +2222,144 @@ def install_scheduler_priority_hook(
                         ):
                             with contextlib.suppress(AttributeError, TypeError):
                                 setattr(self, "_spark_kv_blocked_backoff", False)
+                if is_prio and cfg.priority_fairness:
+                    sched_map = getattr(out, "num_scheduled_tokens", None) or {}
+                    reqs_map = getattr(self, "requests", None) or {}
+                    new_reqs = getattr(out, "scheduled_new_reqs", None) or ()
+                    new_ids = {
+                        getattr(nr, "req_id", getattr(nr, "request_id", None))
+                        for nr in new_reqs
+                    }
+                    fg_id = (
+                        getattr(fg_grant_req, "request_id", None)
+                        if fg_grant_req is not None
+                        else None
+                    )
+                    grant_scheduled = bool(
+                        fg_id is not None
+                        and (
+                            int(sched_map.get(fg_id, 0) or 0) > 0
+                            or fg_id in new_ids
+                        )
+                    )
+                    if grant_scheduled and fg_grant_req is not None:
+                        with contextlib.suppress(AttributeError, TypeError):
+                            setattr(
+                                fg_grant_req,
+                                "_spark_fairness_wait_since",
+                                float(now_wall),
+                            )
+                    any_fg_prefill_scheduled = grant_scheduled
+                    for rid, n_tok in sched_map.items():
+                        if int(n_tok or 0) <= 0:
+                            continue
+                        r_obj = (
+                            reqs_map.get(rid)
+                            if isinstance(reqs_map, dict)
+                            else None
+                        )
+                        if r_obj is None:
+                            for cand_r in getattr(self, "running", ()):
+                                if getattr(cand_r, "request_id", None) == rid:
+                                    r_obj = cand_r
+                                    break
+                        if r_obj is not None and _is_foreground_fairness_eligible(
+                            r_obj
+                        ):
+                            if (
+                                rid in was_prefill_ids
+                                or rid in new_ids
+                                or getattr(r_obj, "is_prefill_chunk", False)
+                                or getattr(out, "prefill_layer_segment", None)
+                                is not None
+                            ):
+                                any_fg_prefill_scheduled = True
+                                with contextlib.suppress(AttributeError, TypeError):
+                                    setattr(
+                                        r_obj,
+                                        "_spark_fairness_wait_since",
+                                        float(now_wall),
+                                    )
+                    if grant_scheduled:
+                        _STATS.priority_fairness_grants += 1
+                    if any_fg_prefill_scheduled or not has_any_fg_prefill:
+                        with contextlib.suppress(AttributeError, TypeError):
+                            setattr(self, "_spark_priority_yield_streak", 0)
+                    else:
+                        control_scheduled = False
+                        for rid, n_tok in sched_map.items():
+                            if int(n_tok or 0) <= 0:
+                                continue
+                            base_p = pre_step_base_prios.get(str(rid))
+                            if base_p is None:
+                                r_obj = (
+                                    reqs_map.get(rid)
+                                    if isinstance(reqs_map, dict)
+                                    else None
+                                )
+                                if r_obj is not None:
+                                    base_p = _get_or_stamp_base_priority(r_obj)
+                            if base_p is not None and base_p <= -10:
+                                control_scheduled = True
+                                break
+                        if control_scheduled or bool(
+                            getattr(self, "_spark_step_had_priority_yield", False)
+                        ):
+                            prev_streak = int(
+                                getattr(self, "_spark_priority_yield_streak", 0) or 0
+                            )
+                            with contextlib.suppress(AttributeError, TypeError):
+                                setattr(
+                                    self,
+                                    "_spark_priority_yield_streak",
+                                    prev_streak + 1,
+                                )
                 return out
             finally:
+                if fg_grant_req is not None and saved_fg_prio is not None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        fg_grant_req.priority = saved_fg_prio
+                        setattr(fg_grant_req, "_spark_fairness_overlay_active", False)
+                    for q_attr_f in fairness_queue_attrs:
+                        q_f = getattr(self, q_attr_f, None)
+                        if q_f is None:
+                            continue
+                        hp_f = getattr(q_f, "_heap", None)
+                        if isinstance(hp_f, list):
+                            pref_map = getattr(q_f, "_spark_preferred_by_prio", None)
+                            if (
+                                isinstance(pref_map, dict)
+                                and fg_overlay_prio in pref_map
+                            ):
+                                pref_map[fg_overlay_prio] = [
+                                    r
+                                    for r in pref_map[fg_overlay_prio]
+                                    if r is not fg_grant_req
+                                ]
+                                if not pref_map[fg_overlay_prio]:
+                                    pref_map.pop(fg_overlay_prio, None)
+                            if any(item is fg_grant_req for item in hp_f):
+                                heapq.heapify(hp_f)
+                        elif (
+                            isinstance(q_f, list)
+                            and q_attr_f in fg_reordered_seq_backups
+                            and any(item is fg_grant_req for item in q_f)
+                        ):
+                            backup_seq = fg_reordered_seq_backups[q_attr_f]
+                            live_ids = {id(item) for item in q_f}
+                            q_f[:] = [
+                                item
+                                for item in backup_seq
+                                if id(item) in live_ids
+                            ]
                 if did_elevate_max_par:
                     with contextlib.suppress(AttributeError, TypeError):
                         self.max_parallel_prefills = saved_max_par
                 with contextlib.suppress(AttributeError, TypeError):
                     setattr(self, "_spark_base_max_parallel_prefills", None)
                     setattr(self, "_spark_prio_deferred_this_step", None)
+                    setattr(self, "_spark_fairness_grant_req", None)
+                    setattr(self, "_spark_step_had_priority_yield", False)
                 if (
                     did_uma_pause_new
                     and getattr(self, "_pause_state", None) is injected_pause_state
@@ -1898,6 +2390,9 @@ def install_scheduler_priority_hook(
             "fix_ram_prefix_blindness": cfg.fix_ram_prefix_blindness,
             "priority_preemption": cfg.priority_preemption,
             "priority_aging_s": cfg.priority_aging_s,
+            "priority_fairness": cfg.priority_fairness,
+            "max_priority_yield_streak": cfg.max_priority_yield_streak,
+            "fg_control_tie_wait_s": cfg.fg_control_tie_wait_s,
             "cache_tiebreak_window": cfg.cache_tiebreak_window,
             "uma_admission_floor_mib": cfg.uma_admission_floor_mib,
             "cpu_thread_cap": cpu_ok,

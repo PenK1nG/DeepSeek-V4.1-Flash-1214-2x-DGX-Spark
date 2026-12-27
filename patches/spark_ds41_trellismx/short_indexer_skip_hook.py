@@ -50,10 +50,18 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _v071_eager_diag_enabled() -> bool:
+    return _env_bool("SPARK_V071_EAGER_DIAG", False)
+
+
 @dataclass
 class ShortIndexerSkipStats:
     bypass_calls: int = 0
     passthrough_calls: int = 0
+    split_bypass_calls: int = 0
+    sp_full_bypass_calls: int = 0
+    eager_diag_events: int = 0
+    last_diag: dict[str, Any] | None = None
 
 
 _STATS = ShortIndexerSkipStats()
@@ -61,6 +69,15 @@ _STATS = ShortIndexerSkipStats()
 
 def get_short_indexer_skip_stats() -> ShortIndexerSkipStats:
     return _STATS
+
+
+def reset_short_indexer_skip_stats() -> None:
+    _STATS.bypass_calls = 0
+    _STATS.passthrough_calls = 0
+    _STATS.split_bypass_calls = 0
+    _STATS.sp_full_bypass_calls = 0
+    _STATS.eager_diag_events = 0
+    _STATS.last_diag = None
 
 
 def _get_iota_range(device: Any, width: int):
@@ -153,23 +170,34 @@ def install_short_indexer_skip_hook(attn_cls: Any | None = None) -> bool:
         pad_mask: Any,
         pending_aux: Any,
         issue_pending_aux: Any,
+        *,
+        sp_full: bool = False,
+        local_start: int = 0,
+        local_real: int = 0,
+        **extra_kwargs: Any,
     ):
         import torch
 
         bypass_prepared = False
+        bypass_kind = "unsplit"
+        split_selected = None
+        capturing = bool(torch.cuda.is_current_stream_capturing())
+        split = None
+        diag_max_seq = 0
         try:
             if (
                 rows > 0
-                and not torch.cuda.is_current_stream_capturing()
+                and not capturing
                 and index_query is not None
                 and len(index_query) >= 2
             ):
                 split = index_query[-2]
                 reference = index_query[-1]
-                if split is None and reference is None:
+                if reference is None:
                     im = self._query_metadata(metadata[self.indexer.k_cache.prefix])
                     ratio = max(1, int(getattr(self, "compress_ratio", 1) or 1))
                     max_seq = int(getattr(im, "max_seq_len", 0) or 0)
+                    diag_max_seq = max_seq
                     # Conservative check: compressed visible count cdiv(max_seq, ratio) <= _INDEX_TOPK (512)
                     if 0 < max_seq and ((max_seq + ratio - 1) // ratio) <= _INDEX_TOPK:
                         im_lengths = (
@@ -177,41 +205,174 @@ def install_short_indexer_skip_hook(attn_cls: Any | None = None) -> bool:
                             if pad_mask is not None
                             else im.cache_lengths
                         )
-                        cand_out = None
-                        cand_lens = None
-                        if getattr(self, "layer_id", -1) == getattr(
+                        is_cand_src = getattr(self, "layer_id", -1) == getattr(
                             self, "candidate_source_layer", -2
-                        ):
-                            cand_out = self._candidates[:rows]
-                            cand_lens = self._candidate_lens[:rows]
-                        # Complete all validation & iota writes BEFORE invoking
-                        # issue_pending_aux() so a pre-launch fallback into orig_fn
-                        # can never double-issue pending aux work.
-                        fill_short_iota_indices(
-                            im_lengths,
-                            self.topk_indices_buffer,
-                            rows=rows,
-                            topk=_INDEX_TOPK,
-                            candidate_out=cand_out,
-                            candidate_lengths_out=cand_lens,
                         )
-                        bypass_prepared = True
+                        if sp_full:
+                            if local_real > 0:
+                                cand_out = (
+                                    self._candidates[local_start : local_start + local_real]
+                                    if is_cand_src
+                                    else None
+                                )
+                                cand_lens = (
+                                    self._candidate_lens[
+                                        local_start : local_start + local_real
+                                    ]
+                                    if is_cand_src
+                                    else None
+                                )
+                                fill_short_iota_indices(
+                                    im_lengths[local_start : local_start + local_real],
+                                    self.topk_indices_buffer[
+                                        local_start : local_start + local_real
+                                    ],
+                                    rows=local_real,
+                                    topk=_INDEX_TOPK,
+                                    candidate_out=cand_out,
+                                    candidate_lengths_out=cand_lens,
+                                )
+                            bypass_prepared = True
+                            bypass_kind = "sp_full"
+                        elif split is not None:
+                            # P0-1: On TP-split steps, fill ONLY this rank's owned slice
+                            # [split.start : split.start + split.real_rows] into a local
+                            # (split.local_rows, 512) buffer and preserve the EXACT SAME
+                            # split.gather / split.gather_many_async collective as orig_fn.
+                            # Even if a transient rank-local failure makes one rank fall back
+                            # to orig_fn while its peer bypasses scoring, BOTH ranks execute
+                            # the identical collective in lockstep with zero deadlock!
+                            if (
+                                getattr(self, "topk_indices_buffer", None) is not None
+                                and im_lengths is not None
+                                and (
+                                    not is_cand_src
+                                    or (
+                                        getattr(self, "_candidates", None) is not None
+                                        and getattr(self, "_candidate_lens", None)
+                                        is not None
+                                    )
+                                )
+                            ):
+                                sp_start = int(split.start)
+                                sp_real = int(split.real_rows)
+                                sp_local = int(split.local_rows)
+                                selected_buf = torch.empty(
+                                    (sp_local, _INDEX_TOPK),
+                                    dtype=torch.int32,
+                                    device=device,
+                                )
+                                if sp_real > 0:
+                                    cand_out = (
+                                        self._candidates[sp_start : sp_start + sp_real]
+                                        if is_cand_src
+                                        else None
+                                    )
+                                    cand_lens = (
+                                        self._candidate_lens[
+                                            sp_start : sp_start + sp_real
+                                        ]
+                                        if is_cand_src
+                                        else None
+                                    )
+                                    fill_short_iota_indices(
+                                        im_lengths[sp_start : sp_start + sp_real],
+                                        selected_buf[:sp_real],
+                                        rows=sp_real,
+                                        topk=_INDEX_TOPK,
+                                        candidate_out=cand_out,
+                                        candidate_lengths_out=cand_lens,
+                                    )
+                                split_selected = selected_buf
+                                bypass_prepared = True
+                                bypass_kind = "split"
+                        else:
+                            cand_out = self._candidates[:rows] if is_cand_src else None
+                            cand_lens = (
+                                self._candidate_lens[:rows] if is_cand_src else None
+                            )
+                            # Complete all validation & iota writes BEFORE invoking
+                            # issue_pending_aux() so a pre-launch fallback into orig_fn
+                            # can never double-issue pending aux work.
+                            fill_short_iota_indices(
+                                im_lengths,
+                                self.topk_indices_buffer,
+                                rows=rows,
+                                topk=_INDEX_TOPK,
+                                candidate_out=cand_out,
+                                candidate_lengths_out=cand_lens,
+                            )
+                            bypass_prepared = True
+                            bypass_kind = "unsplit"
         except Exception:
-            logger.debug("Short indexer bypass fallback on L%s", getattr(self, "layer_id", "?"), exc_info=True)
+            logger.debug(
+                "Short indexer bypass fallback on L%s",
+                getattr(self, "layer_id", "?"),
+                exc_info=True,
+            )
+
+        if _v071_eager_diag_enabled():
+            _STATS.eager_diag_events += 1
+            _STATS.last_diag = {
+                "layer_id": int(getattr(self, "layer_id", -1)),
+                "mode": mode,
+                "rows": int(rows),
+                "decode_rows": int(decode_rows),
+                "capturing": capturing,
+                "split": split is not None,
+                "sp_full": bool(sp_full),
+                "bypassed": bypass_prepared,
+                "bypass_kind": bypass_kind if bypass_prepared else "none",
+                "max_seq_len": diag_max_seq,
+            }
 
         if bypass_prepared:
-            # Past the point of fallback: propagate any auxiliary launch or stream
-            # synchronization error directly rather than swallowing it or passing a no-op.
+            # Past the point of fallback: propagate any auxiliary launch, collective,
+            # or stream synchronization error directly rather than swallowing it.
             ret_aux = issue_pending_aux()
             if ret_aux is not None:
                 pending_aux = ret_aux
+            if bypass_kind == "split":
+                assert split is not None and split_selected is not None
+                gathered_selected = None
+                wait_selected = None
+                if hasattr(split, "gather_many_async") and getattr(
+                    split, "can_gather_async", lambda *_: False
+                )(device):
+                    (gathered_selected,), wait_selected = split.gather_many_async(
+                        split_selected
+                    )
+                else:
+                    self.topk_indices_buffer[:rows].copy_(split.gather(split_selected))
+                _STATS.bypass_calls += 1
+                _STATS.split_bypass_calls += 1
+                return gathered_selected, wait_selected, pending_aux
             if pending_aux is not None:
                 torch.cuda.current_stream(device).wait_stream(pending_aux)
                 pending_aux = None
             _STATS.bypass_calls += 1
+            if bypass_kind == "sp_full":
+                _STATS.sp_full_bypass_calls += 1
             return None, None, pending_aux
 
         _STATS.passthrough_calls += 1
+        if sp_full or local_start or local_real or extra_kwargs:
+            return orig_fn(
+                self,
+                mode,
+                rows,
+                decode_rows,
+                device,
+                metadata,
+                index_query,
+                pad_mask,
+                pending_aux,
+                issue_pending_aux,
+                sp_full=sp_full,
+                local_start=local_start,
+                local_real=local_real,
+                **extra_kwargs,
+            )
         return orig_fn(
             self,
             mode,

@@ -75,11 +75,368 @@ _DECODE_CAND_MAX_CTAS = 256
 _V070_STRIP_WIDTH = 32768
 _V070_STRIP_ROWS_DENSE = 128
 _V070_STRIP_ROWS_CAND = 64
+_V080_STRIP_V2_ROWS_CAND = 24
 
 
 def _v070_index_strip_enabled() -> bool:
     raw = os.environ.get("SPARK_V070_INDEX_STRIP", "0").strip().lower()
     return raw in ("1", "true", "yes", "on")
+
+
+def _v080_index_strip_v2_enabled() -> bool:
+    """Opt-in v0.8.0 K2 persistent 48-CTA cooperative L2-ring + zero-rescore L20 strip indexer (`default=0`)."""
+    raw = os.environ.get("SPARK_V080_INDEX_STRIP_V2", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+_V080_STRIP_COOP_CTAS = 48
+_V080_COOP_PROOF_MAGIC = 0xC009A57A
+_V080_STRIP_COOP_CTRL: dict[int, torch.Tensor] = {}
+_V080_STRIP_COOP_READY: dict[tuple, bool] = {}
+
+# P0-4: Keep pure device helpers (128-thread radix select + L20 8-BF16 block copy)
+# strictly separate from the cooperative host-launch override so non-cooperative
+# fallback selector (`indexer_strip_select_v2_v41`) and merge (`indexer_topk_merge_cand_scores_v41`)
+# kernels ALWAYS compile against standard `cudaLaunchKernel`.
+_V080_COOP_LAUNCH_HEADER = r"""
+#ifndef DSV41_INDEXER_V080_COOP_LAUNCH_H
+#define DSV41_INDEXER_V080_COOP_LAUNCH_H
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+#define DSV41_IDX_COOP_PROOF_MAGIC 0xC009A57AULL
+__device__ unsigned long long g_dsv41_idx_coop_launch_proof = 0ULL;
+
+static inline cudaError_t dsv41_idx_cudaLaunchKernel_coop(
+    const void* func,
+    dim3 gridDim,
+    dim3 blockDim,
+    void** args,
+    size_t sharedMem,
+    cudaStream_t stream) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    return cudaErrorInvalidDevice;
+  }
+  int coop = 0, sms = 0, bpsm = 0;
+  bool ok = (
+      cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess &&
+      coop > 0 &&
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+      sms > 0 &&
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &bpsm, func, (int)(blockDim.x * blockDim.y * blockDim.z), sharedMem) == cudaSuccess &&
+      bpsm > 0);
+  long long needed = (long long)gridDim.x * (long long)gridDim.y * (long long)gridDim.z;
+  long long cap = ok ? ((long long)bpsm * (long long)sms) : 0LL;
+  if (!ok || needed > cap) {
+    return cudaLaunchCooperativeKernel(
+        func, (!ok ? dim3(0x7fffffffU, 1, 1) : gridDim), blockDim, args, sharedMem, stream);
+  }
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+      cap_status == cudaStreamCaptureStatusNone) {
+    unsigned long long c_cap = (unsigned long long)(cap > 65535LL ? 65535LL : cap);
+    unsigned long long c_need = (unsigned long long)(needed > 65535LL ? 65535LL : needed);
+    unsigned long long proof =
+        (DSV41_IDX_COOP_PROOF_MAGIC << 32) | (c_cap << 16) | c_need;
+    cudaError_t sym_err = cudaMemcpyToSymbolAsync(
+        g_dsv41_idx_coop_launch_proof,
+        &proof,
+        sizeof(unsigned long long),
+        0,
+        cudaMemcpyHostToDevice,
+        stream);
+    if (sym_err != cudaSuccess) {
+      return sym_err;
+    }
+  }
+  return cudaLaunchCooperativeKernel(func, gridDim, blockDim, args, sharedMem, stream);
+}
+
+#define cudaLaunchKernel dsv41_idx_cudaLaunchKernel_coop
+
+static __device__ __forceinline__ int tl_idx_probe_coop_grid(
+    void* out_slot_ptr, int probe_only) {
+  unsigned long long grid_ctas =
+      (unsigned long long)gridDim.x *
+      (unsigned long long)gridDim.y *
+      (unsigned long long)gridDim.z;
+  unsigned long long clamped_ctas = (grid_ctas > 65535ULL) ? 65535ULL : grid_ctas;
+  unsigned long long proof = g_dsv41_idx_coop_launch_proof;
+  bool launcher_verified =
+      ((proof >> 32) == DSV41_IDX_COOP_PROOF_MAGIC) &&
+      (((proof >> 16) & 0xFFFFULL) >= clamped_ctas) &&
+      ((proof & 0xFFFFULL) == clamped_ctas);
+  if (probe_only != 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      *reinterpret_cast<int64_t*>(out_slot_ptr) =
+          launcher_verified ? (int64_t)proof : 0LL;
+    }
+    return 0;
+  }
+  if (!launcher_verified) {
+    asm volatile("trap;");
+    return 0;
+  }
+  return 1;
+}
+
+// 64-bit monotonic cooperative grid barrier across guaranteed co-resident CTAs
+// (P0-2: device-scope acquire-release arrival + ordered release/acquire epoch publication).
+static __device__ __forceinline__ void tl_idx_coop_grid_barrier_u64(
+    void* ctrl_ptr, int expected_ctas) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned long long* ctrl = reinterpret_cast<unsigned long long*>(ctrl_ptr);
+    unsigned long long exp_u = (unsigned long long)expected_ctas;
+    unsigned long long gen = 0ULL;
+    asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
+                 : "=l"(gen) : "l"(&ctrl[0]) : "memory");
+    unsigned long long next_epoch = (gen / exp_u) + 1ULL;
+    if ((gen % exp_u) + 1ULL == exp_u) {
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
+      asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                   :: "l"(&ctrl[1]), "l"(next_epoch) : "memory");
+    } else {
+      unsigned long long v = 0ULL;
+      do {
+        asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+                     : "=l"(v) : "l"(&ctrl[1]) : "memory");
+      } while ((long long)(v - next_epoch) < 0LL);
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
+  }
+  __syncthreads();
+}
+#endif
+"""
+
+_V080_STRIP_DEVICE_HELPERS_HEADER = r"""
+#ifndef DSV41_INDEXER_V080_STRIP_HELPERS_H
+#define DSV41_INDEXER_V080_STRIP_HELPERS_H
+#include <cuda_bf16.h>
+#include <stdint.h>
+
+static __device__ __forceinline__ void __tl_suffix_counts_128(
+    int* __restrict__ hist,
+    int* __restrict__ warp_sums,
+    int tx) {
+  int k0 = tx << 1;
+  int v0 = hist[255 - k0];
+  int v1 = hist[255 - (k0 + 1)];
+  int pair_sum = v0 + v1;
+  int lane = tx & 31;
+  int warp = tx >> 5;
+  #pragma unroll
+  for (int s = 0; s < 5; ++s) {
+    int prior = __shfl_up_sync(0xffffffffu, pair_sum, 1 << s);
+    if (lane >= (1 << s)) pair_sum += prior;
+  }
+  if (lane == 31) warp_sums[warp] = pair_sum;
+  __syncthreads();
+  if (warp == 0) {
+    int ws = (lane < 4) ? warp_sums[lane] : 0;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      int prior = __shfl_up_sync(0xffffffffu, ws, 1 << s);
+      if (lane >= (1 << s)) ws += prior;
+    }
+    if (lane < 4) warp_sums[lane] = ws;
+  }
+  __syncthreads();
+  int warp_base = (warp > 0) ? warp_sums[warp - 1] : 0;
+  int prefix_after_v1 = warp_base + pair_sum;
+  int prefix_after_v0 = prefix_after_v1 - v1;
+  hist[255 - k0] = prefix_after_v0;
+  hist[255 - (k0 + 1)] = prefix_after_v1;
+  if (tx == 0) hist[256] = 0;
+  __syncthreads();
+}
+
+template <int TOPK>
+static __device__ __forceinline__ int __tl_radix_select_128(
+    const uint16_t* __restrict__ keys,
+    int n,
+    int* __restrict__ hist,
+    int* __restrict__ warp_sums,
+    int* __restrict__ params,
+    int* __restrict__ scan_total,
+    int* __restrict__ sel_idx,
+    uint16_t* __restrict__ sel_key,
+    int tx) {
+  hist[tx] = 0;
+  hist[128 + tx] = 0;
+  if (tx == 0) {
+    hist[256] = 0;
+    params[2] = 0;
+    params[3] = 0;
+  }
+  __syncthreads();
+  for (int idx = tx; idx < n; idx += 128) {
+    int key = (int)keys[idx ^ ((idx >> 5) & 31)];
+    if (key > 0x007F) {
+      atomicAdd(&hist[key >> 8], 1);
+    }
+  }
+  __syncthreads();
+  __tl_suffix_counts_128(hist, warp_sums, tx);
+  {
+    int b0 = tx;
+    int b1 = 128 + tx;
+    if (hist[b0] >= TOPK && hist[b0 + 1] < TOPK) params[2] = b0;
+    if (hist[b1] >= TOPK && hist[b1 + 1] < TOPK) params[2] = b1;
+  }
+  __syncthreads();
+  int hi = params[2];
+  int above = hist[hi + 1];
+  int selectable = hist[0];
+  __syncthreads();
+  hist[tx] = 0;
+  hist[128 + tx] = 0;
+  if (tx == 0) hist[256] = 0;
+  __syncthreads();
+  for (int idx = tx; idx < n; idx += 128) {
+    int key = (int)keys[idx ^ ((idx >> 5) & 31)];
+    if (key > 0x007F && (key >> 8) == hi) {
+      atomicAdd(&hist[key & 0xFF], 1);
+    }
+  }
+  __syncthreads();
+  __tl_suffix_counts_128(hist, warp_sums, tx);
+  {
+    int b0 = tx;
+    int b1 = 128 + tx;
+    if (above + hist[b0] >= TOPK && above + hist[b0 + 1] < TOPK) params[3] = b0;
+    if (above + hist[b1] >= TOPK && above + hist[b1 + 1] < TOPK) params[3] = b1;
+  }
+  __syncthreads();
+  if (tx == 0) {
+    if (selectable <= TOPK) {
+      params[0] = 0x007F + 1;
+      params[1] = selectable;
+    } else {
+      int lo = params[3];
+      params[0] = (hi << 8) | lo;
+      params[1] = TOPK - above - hist[lo + 1];
+    }
+  }
+  __syncthreads();
+
+  int thr = params[0];
+  int need = params[1];
+  int own = (n + 127) >> 7;
+  int start = tx * own;
+  int stop = start + own;
+  if (stop > n) stop = n;
+  int n_gt = 0;
+  int n_eq = 0;
+  for (int idx = start; idx < stop; ++idx) {
+    int key = (int)keys[idx ^ ((idx >> 5) & 31)];
+    if (key > thr) {
+      n_gt += 1;
+    } else if (key == thr) {
+      n_eq += 1;
+    }
+  }
+  uint32_t packed = ((uint32_t)n_eq << 16) | (uint32_t)n_gt;
+  int lane = tx & 31;
+  int warp = tx >> 5;
+  #pragma unroll
+  for (int s = 0; s < 5; ++s) {
+    uint32_t prior = __shfl_up_sync(0xffffffffu, packed, 1 << s);
+    if (lane >= (1 << s)) packed += prior;
+  }
+  if (lane == 31) warp_sums[warp] = (int)packed;
+  __syncthreads();
+  if (warp == 0) {
+    uint32_t ws = (lane < 4) ? (uint32_t)warp_sums[lane] : 0u;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      uint32_t prior = __shfl_up_sync(0xffffffffu, ws, 1 << s);
+      if (lane >= (1 << s)) ws += prior;
+    }
+    if (lane < 4) warp_sums[lane] = (int)ws;
+  }
+  __syncthreads();
+  uint32_t warp_base = (warp > 0) ? (uint32_t)warp_sums[warp - 1] : 0u;
+  uint32_t incl = warp_base + packed;
+  int eq_before = (int)(incl >> 16) - n_eq;
+  int gt_before = (int)(incl & 0xFFFFu) - n_gt;
+  int clamp_need = (need > 0) ? need : 0;
+  int sel_eq = need - eq_before;
+  if (sel_eq > n_eq) sel_eq = n_eq;
+  if (sel_eq < 0) sel_eq = 0;
+  int out_pos = gt_before + ((clamp_need < eq_before) ? clamp_need : eq_before);
+  if (tx == 127) {
+    int tot_eq = eq_before + n_eq;
+    scan_total[0] = gt_before + n_gt + ((clamp_need < tot_eq) ? clamp_need : tot_eq);
+  }
+  int taken = 0;
+  if (n_gt > 0 || sel_eq > 0) {
+    for (int idx = start; idx < stop; ++idx) {
+      int key = (int)keys[idx ^ ((idx >> 5) & 31)];
+      if (key > thr || (key == thr && taken < sel_eq)) {
+        if (key == thr) taken += 1;
+        sel_idx[out_pos] = idx;
+        sel_key[out_pos] = (uint16_t)key;
+        out_pos += 1;
+      }
+    }
+  }
+  __syncthreads();
+  int total = scan_total[0];
+  __syncthreads();
+  return total;
+}
+
+static __device__ __forceinline__ void __tl_copy_cand_block8_bf16(
+    const void* src_row_scores,
+    void* dst_block_scores,
+    int local_blk,
+    int local_ext,
+    int strip_width) {
+  const uint16_t* src = reinterpret_cast<const uint16_t*>(src_row_scores);
+  uint16_t* dst = reinterpret_cast<uint16_t*>(dst_block_scores);
+  int base_p = local_blk << 3;
+  if (local_blk >= 0 && (base_p + 8) <= local_ext && (base_p + 8) <= strip_width &&
+      ((reinterpret_cast<uintptr_t>(src + base_p) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src + base_p);
+  } else {
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int p = base_p + k;
+      dst[k] = (local_blk >= 0 && p < local_ext && p < strip_width) ? src[p] : (uint16_t)0xFF80u;
+    }
+  }
+}
+
+static __device__ __forceinline__ void __tl_copy_merged_block8_bf16(
+    const void* src_block_ptr,
+    void* dst_block_ptr,
+    int valid) {
+  uint16_t* dst = reinterpret_cast<uint16_t*>(dst_block_ptr);
+  if (valid) {
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(src_block_ptr);
+    if (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+      *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+      return;
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) dst[k] = src[k];
+  } else {
+    if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+      *reinterpret_cast<uint4*>(dst) = make_uint4(0xFF80FF80u, 0xFF80FF80u, 0xFF80FF80u, 0xFF80FF80u);
+      return;
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) dst[k] = (uint16_t)0xFF80u;
+  }
+}
+#endif
+"""
 
 _PURE_SCORE_PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
@@ -5859,6 +6216,2234 @@ def indexer_strip_select_v41(
     return indexer_strip_select
 
 
+@tilelang.jit(
+    pass_configs={tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True}
+)
+def indexer_strip_select_v2_v41(
+    strip_width: int,
+    full_width: int,
+    num_strips: int,
+    topk: int = CANDIDATE_BLOCKS,
+    group: int = CANDIDATE_BLOCK,
+    super_size: int = _BLOCKMAX_BLOCK,
+    threads: int = _TOPK_THREADS,
+):
+    """Non-cooperative fallback strip selector for L20 (`group == 8`) under `INDEX_STRIP_V2`
+    that also saves each selected block's 8 BF16 scores into `WorkBlockScores` (`0-ULP` zero-rescore)."""
+    assert strip_width % super_size == 0 and super_size % group == 0
+    assert group == CANDIDATE_BLOCK
+    n_super_total = strip_width // super_size
+    max_keys = strip_width // group
+    assert max_keys <= _LONG_SEGMENT_ENTRIES and max_keys % threads == 0
+    per_b = max_keys // threads
+    key_dtype = T.uint16
+    swizzle = True
+    rows = T.dynamic("rows")
+    threshold, compact = _select_macros(threads, topk, swizzle)
+
+    @T.prim_func
+    def indexer_strip_select_v2(
+        ScoresStrip: T.Tensor([rows, strip_width], T.bfloat16),
+        BlockMaxStrip: T.Tensor([rows, n_super_total], T.bfloat16),
+        Lengths: T.Tensor([rows], T.int32),
+        Active: T.Tensor([1], T.int32),
+        WorkValues: T.Tensor([rows, num_strips * topk], T.bfloat16),
+        WorkEntries: T.Tensor([rows, num_strips * topk], T.int32),
+        WorkBlockScores: T.Tensor(
+            [rows, num_strips * topk, CANDIDATE_BLOCK], T.bfloat16
+        ),
+        strip_idx: T.int32,
+    ):
+        with T.Kernel(1, rows, threads=threads) as (_, row):
+            T.import_source(
+                _KEY_LOAD_HEADER
+                + "\n"
+                + _GATHER_LOAD_HEADER
+                + "\n"
+                + _V080_STRIP_DEVICE_HELPERS_HEADER
+            )
+            pdl.chain()
+            tx = T.get_thread_binding()
+            keys = T.alloc_shared([max_keys], key_dtype)
+            hist = T.alloc_shared([257], T.int32)
+            scan = T.alloc_shared([threads], T.int32)
+            params = T.alloc_shared([4], T.int32)
+            sel_idx = T.alloc_shared([topk], T.int32)
+            sel_key = T.alloc_shared([topk], key_dtype)
+
+            strip_pos0 = strip_idx * strip_width
+            g_ext = _row_extent(Lengths, Active, row, full_width)
+            local_ext = T.min(T.max(g_ext - strip_pos0, 0), strip_width)
+            out_base = strip_idx * topk
+
+            if local_ext > 0:
+                n_blks = T.ceildiv(local_ext, group)
+                strip_blk0 = strip_pos0 // group
+                g_last_blk = (g_ext - 1) // group
+                for i in T.serial(T.ceildiv(n_blks, threads)):
+                    j = i * threads + tx
+                    if j < n_blks:
+                        g_blk = strip_blk0 + j
+                        base_p = j * group
+                        best = T.alloc_var(T.int32, init=0)
+                        if g_blk == g_last_blk:
+                            best = 0xFF80
+                        else:
+                            for o in T.unroll(group):
+                                if base_p + o < local_ext:
+                                    best = T.max(
+                                        best,
+                                        _key16(
+                                            ScoresStrip[
+                                                row,
+                                                T.min(base_p + o, strip_width - 1),
+                                            ]
+                                        ),
+                                    )
+                        keys[_swizzle_key_idx(j, swizzle)] = T.cast(best, key_dtype)
+                T.sync_threads()
+                threshold(keys, n_blks, tx, hist, scan, params)
+                compact(
+                    keys,
+                    per_b,
+                    tx,
+                    scan,
+                    params,
+                    sel_idx,
+                    sel_key,
+                    n_blks,
+                    warp_sums=hist,
+                )
+                total = scan[threads - 1]
+                for i in T.serial(T.ceildiv(topk, threads)):
+                    s_o = i * threads + tx
+                    if s_o < topk:
+                        if s_o < total:
+                            lblk = sel_idx[s_o]
+                            WorkEntries[row, out_base + s_o] = strip_blk0 + lblk
+                            WorkValues[row, out_base + s_o] = _value16(
+                                T.cast(sel_key[s_o], T.int32)
+                            )
+                            T.call_extern(
+                                "handle",
+                                "__tl_copy_cand_block8_bf16",
+                                T.address_of(ScoresStrip[row, 0]),
+                                T.address_of(WorkBlockScores[row, out_base + s_o, 0]),
+                                lblk,
+                                local_ext,
+                                strip_width,
+                            )
+                        else:
+                            WorkEntries[row, out_base + s_o] = -1
+                            WorkValues[row, out_base + s_o] = -T.infinity(T.bfloat16)
+                            T.call_extern(
+                                "handle",
+                                "__tl_copy_cand_block8_bf16",
+                                T.address_of(ScoresStrip[row, 0]),
+                                T.address_of(WorkBlockScores[row, out_base + s_o, 0]),
+                                -1,
+                                local_ext,
+                                strip_width,
+                            )
+            elif strip_idx == 0:
+                for i in T.serial(T.ceildiv(topk, threads)):
+                    s_o = i * threads + tx
+                    if s_o < topk:
+                        WorkEntries[row, s_o] = -1
+                        WorkValues[row, s_o] = -T.infinity(T.bfloat16)
+                        T.call_extern(
+                            "handle",
+                            "__tl_copy_cand_block8_bf16",
+                            T.address_of(ScoresStrip[row, 0]),
+                            T.address_of(WorkBlockScores[row, s_o, 0]),
+                            -1,
+                            0,
+                            strip_width,
+                        )
+
+    return indexer_strip_select_v2
+
+
+@tilelang.jit(
+    pass_configs={tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True}
+)
+def indexer_topk_merge_cand_scores_v41(
+    width: int,
+    topk: int = CANDIDATE_BLOCKS,
+    group: int = CANDIDATE_BLOCK,
+    lists: int = 2,
+    span: int = _V070_STRIP_WIDTH // CANDIDATE_BLOCK,
+    fan_in: int = 8,
+    threads: int = _TOPK_THREADS,
+):
+    """Exact block-winner merge for L20 (`group == 8`) propagating each surviving block's
+    8 BF16 scores (`InBlockScores -> OutBlockScores`) so L20 selects top-512 positions
+    with ZERO `KPool`/`KScale` re-scoring (`0-ULP`)."""
+    assert group == CANDIDATE_BLOCK
+    rows = T.dynamic("rows")
+    groups = tilelang.cdiv(lists, fan_in)
+    final = groups == 1
+    n = min(lists, fan_in) * topk
+    n_pad = tilelang.cdiv(n, threads) * threads
+    per = n_pad // threads
+    key_dtype = T.uint16
+    swizzle = True
+    assert n_pad * 2 <= 64 * 1024
+    threshold, compact = _select_macros(threads, topk, swizzle)
+    write_final, write_empty_final = _final_writer(threads, topk, group)
+
+    @T.macro
+    def body(
+        WorkValues,
+        WorkEntries,
+        InBlockScores,
+        Lengths,
+        Active,
+        Indices,
+        Values,
+        Counts,
+        OutBlockScores,
+    ):
+        with T.Kernel(groups, rows, threads=threads) as (g, row):
+            T.import_source(_V080_STRIP_DEVICE_HELPERS_HEADER)
+            pdl.chain()
+            tx = T.get_thread_binding()
+            keys = T.alloc_shared([n_pad], key_dtype)
+            hist = T.alloc_shared([257], T.int32)
+            scan = T.alloc_shared([threads], T.int32)
+            params = T.alloc_shared([4], T.int32)
+            sel_idx = T.alloc_shared([topk], T.int32)
+            sel_key = T.alloc_shared([topk], key_dtype)
+            extent = _row_extent(Lengths, Active, row, width)
+            live = T.min(T.ceildiv(T.ceildiv(extent, group), span), lists)
+            base = g * fan_in * topk
+            group_live = T.min(T.max(live - g * fan_in, 0), fan_in)
+            if group_live <= 0:
+                if final:
+                    write_empty_final(Indices, Values, Counts, row)
+                    for i in T.serial(T.ceildiv(topk, threads)):
+                        slot = i * threads + tx
+                        if slot < topk:
+                            T.call_extern(
+                                "handle",
+                                "__tl_copy_merged_block8_bf16",
+                                T.address_of(InBlockScores[row, 0, 0]),
+                                T.address_of(OutBlockScores[row, slot, 0]),
+                                0,
+                            )
+            elif group_live == 1:
+                if final:
+                    write_final(
+                        Indices,
+                        Values,
+                        Counts,
+                        None,
+                        row,
+                        extent,
+                        lambda slot: WorkEntries[row, base + slot] >= 0,
+                        lambda slot: WorkEntries[row, base + slot],
+                        lambda slot: WorkValues[row, base + slot],
+                        params,
+                    )
+                    for i in T.serial(T.ceildiv(topk, threads)):
+                        slot = i * threads + tx
+                        if slot < topk:
+                            vld = T.Select(
+                                WorkEntries[row, base + slot] >= 0,
+                                T.int32(1),
+                                T.int32(0),
+                            )
+                            T.call_extern(
+                                "handle",
+                                "__tl_copy_merged_block8_bf16",
+                                T.address_of(InBlockScores[row, base + slot, 0]),
+                                T.address_of(OutBlockScores[row, slot, 0]),
+                                vld,
+                            )
+                else:
+                    for i in T.serial(T.ceildiv(topk, threads)):
+                        slot = i * threads + tx
+                        if slot < topk:
+                            Values[row, g * topk + slot] = WorkValues[row, base + slot]
+                            Indices[row, g * topk + slot] = WorkEntries[
+                                row, base + slot
+                            ]
+                            vld = T.Select(
+                                WorkEntries[row, base + slot] >= 0,
+                                T.int32(1),
+                                T.int32(0),
+                            )
+                            T.call_extern(
+                                "handle",
+                                "__tl_copy_merged_block8_bf16",
+                                T.address_of(InBlockScores[row, base + slot, 0]),
+                                T.address_of(OutBlockScores[row, g * topk + slot, 0]),
+                                vld,
+                            )
+            else:
+                n_active = group_live * topk
+                for i in T.serial(T.ceildiv(n_active, threads)):
+                    j = i * threads + tx
+                    if j < n_active:
+                        c = base + j
+                        keys[_swizzle_key_idx(j, swizzle)] = T.cast(
+                            T.if_then_else(
+                                WorkEntries[row, c] >= 0,
+                                _key16(WorkValues[row, c]),
+                                0,
+                            ),
+                            key_dtype,
+                        )
+                T.sync_threads()
+                threshold(keys, n_active, tx, hist, scan, params)
+                compact(
+                    keys,
+                    per,
+                    tx,
+                    scan,
+                    params,
+                    sel_idx,
+                    sel_key,
+                    n_active,
+                    warp_sums=hist,
+                )
+                total = scan[threads - 1]
+                if final:
+                    write_final(
+                        Indices,
+                        Values,
+                        Counts,
+                        None,
+                        row,
+                        extent,
+                        lambda slot: slot < total,
+                        lambda slot: WorkEntries[row, sel_idx[slot]],
+                        lambda slot: _value16(T.cast(sel_key[slot], T.int32)),
+                        params,
+                    )
+                    for i in T.serial(T.ceildiv(topk, threads)):
+                        slot = i * threads + tx
+                        if slot < topk:
+                            src_idx = T.if_then_else(slot < total, sel_idx[slot], 0)
+                            vld = T.Select(slot < total, T.int32(1), T.int32(0))
+                            T.call_extern(
+                                "handle",
+                                "__tl_copy_merged_block8_bf16",
+                                T.address_of(InBlockScores[row, src_idx, 0]),
+                                T.address_of(OutBlockScores[row, slot, 0]),
+                                vld,
+                            )
+                else:
+                    for i in T.serial(T.ceildiv(topk, threads)):
+                        slot = i * threads + tx
+                        if slot < topk:
+                            if slot < total:
+                                src_c = base + sel_idx[slot]
+                                Values[row, g * topk + slot] = _value16(
+                                    T.cast(sel_key[slot], T.int32)
+                                )
+                                Indices[row, g * topk + slot] = WorkEntries[row, src_c]
+                                T.call_extern(
+                                    "handle",
+                                    "__tl_copy_merged_block8_bf16",
+                                    T.address_of(InBlockScores[row, src_c, 0]),
+                                    T.address_of(
+                                        OutBlockScores[row, g * topk + slot, 0]
+                                    ),
+                                    1,
+                                )
+                            else:
+                                Values[row, g * topk + slot] = -T.infinity(T.bfloat16)
+                                Indices[row, g * topk + slot] = -1
+                                T.call_extern(
+                                    "handle",
+                                    "__tl_copy_merged_block8_bf16",
+                                    T.address_of(InBlockScores[row, 0, 0]),
+                                    T.address_of(
+                                        OutBlockScores[row, g * topk + slot, 0]
+                                    ),
+                                    0,
+                                )
+
+    if not final:
+
+        @T.prim_func
+        def indexer_topk_merge_cand_scores(
+            WorkValues: T.Tensor([rows, lists * topk], T.bfloat16),
+            WorkEntries: T.Tensor([rows, lists * topk], T.int32),
+            InBlockScores: T.Tensor(
+                [rows, lists * topk, CANDIDATE_BLOCK], T.bfloat16
+            ),
+            Lengths: T.Tensor([rows], T.int32),
+            Active: T.Tensor([1], T.int32),
+            OutValues: T.Tensor([rows, groups * topk], T.bfloat16),
+            OutEntries: T.Tensor([rows, groups * topk], T.int32),
+            OutBlockScores: T.Tensor(
+                [rows, groups * topk, CANDIDATE_BLOCK], T.bfloat16
+            ),
+        ):
+            body(
+                WorkValues,
+                WorkEntries,
+                InBlockScores,
+                Lengths,
+                Active,
+                OutEntries,
+                OutValues,
+                None,
+                OutBlockScores,
+            )
+
+        return indexer_topk_merge_cand_scores
+
+    @T.prim_func
+    def indexer_topk_merge_cand_scores(
+        WorkValues: T.Tensor([rows, lists * topk], T.bfloat16),
+        WorkEntries: T.Tensor([rows, lists * topk], T.int32),
+        InBlockScores: T.Tensor([rows, lists * topk, CANDIDATE_BLOCK], T.bfloat16),
+        Lengths: T.Tensor([rows], T.int32),
+        Active: T.Tensor([1], T.int32),
+        Indices: T.Tensor([rows, topk], T.int32),
+        Values: T.Tensor([rows, topk], T.bfloat16),
+        Counts: T.Tensor([rows], T.int32),
+        OutBlockScores: T.Tensor([rows, topk, CANDIDATE_BLOCK], T.bfloat16),
+    ):
+        body(
+            WorkValues,
+            WorkEntries,
+            InBlockScores,
+            Lengths,
+            Active,
+            Indices,
+            Values,
+            Counts,
+            OutBlockScores,
+        )
+
+    return indexer_topk_merge_cand_scores
+
+
+@tilelang.jit(pass_configs=_PURE_SCORE_PASS_CONFIGS)
+def indexer_strip_persistent_v2_v41(
+    strip_width: int,
+    full_width: int,
+    num_strips: int,
+    page_size: int,
+    topk: int = INDEX_TOPK,
+    group: int = 1,
+    heads: int = INDEX_HEADS,
+    block_P: int = 64,
+    threads: int = 128,
+    ctas: int = _V080_STRIP_COOP_CTAS,
+    row_group: int = _BLOCKMAX_SMALL_ROW_GROUP,
+    chunk_shift: int = _BLOCKMAX_CHUNK_SHIFT,
+    super_size: int = _BLOCKMAX_BLOCK,
+):
+    """Occupancy-proven 48-CTA cooperative persistent L2-ring strip scorer + selector.
+
+    Executes only `live_strips = ceildiv(max_r min(Lengths[r], Active[0], full_width), strip_width)`
+    on-device in ONE cooperative launch per sub-batch, fencing `ScoresStrip` (`<= 8 MiB`,
+    resident in GB10's 24 MiB L2) across `score -> select` and `select -> next strip score`,
+    and saving selected candidate blocks' 8 BF16 scores on L20 (`group == 8`) for 0-ULP
+    zero-rescore top-512 position selection.
+    """
+    assert page_size % block_P == 0
+    assert strip_width % _BLOCKMAX_BLOCK == 0 and strip_width % page_size == 0
+    assert block_P == 64 and threads == 128 and heads == INDEX_HEADS
+    assert row_group == 4 and group in (1, 8)
+    force_last_block = group == 8
+    save_block_scores = group == 8
+    D = INDEX_DIM
+    fp4 = T.float4_e2m1fn
+    page_words = page_bytes(page_size) // 4
+    scale_word0 = page_size * D // 2 // 4
+    n_blocks = strip_width // _BLOCKMAX_BLOCK
+    eff_chunk_shift = chunk_shift if strip_width >= 32768 else min(chunk_shift, 4)
+    chunk_t = 1 << eff_chunk_shift
+    chunk_b = chunk_t * 2
+    chunk_w = chunk_t * 4
+    R = row_group
+    max_keys = (
+        topk * (super_size // group)
+        if group == 1
+        else (strip_width // group)
+    )
+    assert max_keys <= _LONG_SEGMENT_ENTRIES
+
+    rows, table_width, pool_pages, pool_stride, scale_stride = T.dynamic(
+        "rows, table_width, pool_pages, pool_stride, scale_stride"
+    )
+    row_blocks = T.ceildiv(rows, R)
+
+    @T.macro
+    def issue_k_whole(
+        KPool, KScale, PageTable, K_s, SFK_s, row_k, strip_pos0, p0, tx, stage
+    ):
+        g_p0 = strip_pos0 + p0
+        raw_pg = T.alloc_var(T.int32, init=0)
+        if table_width >= 1:
+            lpage = T.min(g_p0 // page_size, table_width - 1)
+            raw_pg = PageTable[row_k, lpage]
+        page = T.min(T.max(raw_pg, 0), pool_pages - 1)
+        pos_base = g_p0 % page_size
+        vld_pg = (table_width >= 1) & (page >= 0) & (page < pool_pages)
+        c = tx & 3
+        p_a = tx >> 2
+        p_b = 32 + p_a
+        T.ptx_cp_async(
+            T.access_ptr(K_s[stage, p_a, c * 32], "w", 32),
+            T.access_ptr(KPool[page, (pos_base + p_a) * D + c * 32], "r", 32),
+            32,
+            predicate=vld_pg,
+        )
+        T.ptx_cp_async(
+            T.access_ptr(K_s[stage, p_b, c * 32], "w", 32),
+            T.access_ptr(KPool[page, (pos_base + p_b) * D + c * 32], "r", 32),
+            32,
+            predicate=vld_pg,
+        )
+        if tx < 16:
+            T.ptx_cp_async(
+                T.access_ptr(SFK_s[stage, tx * 4, 0], "w", 4),
+                T.access_ptr(KScale[page, scale_word0 + pos_base + tx * 4], "r", 4),
+                4,
+                predicate=vld_pg,
+            )
+        T.ptx_commit_group()
+
+    @T.macro
+    def issue_k_partial(
+        KPool, KScale, PageTable, K_s, SFK_s, row_k, strip_pos0, p0, ext_k, tx, stage
+    ):
+        g_p0 = strip_pos0 + p0
+        raw_pg = T.alloc_var(T.int32, init=0)
+        if table_width >= 1:
+            lpage = T.min(g_p0 // page_size, table_width - 1)
+            raw_pg = PageTable[row_k, lpage]
+        page = T.min(T.max(raw_pg, 0), pool_pages - 1)
+        pos_base = g_p0 % page_size
+        vld_pg = (table_width >= 1) & (page >= 0) & (page < pool_pages)
+        c = tx & 3
+        p_a = tx >> 2
+        p_b = 32 + p_a
+        T.ptx_cp_async(
+            T.access_ptr(K_s[stage, p_a, c * 32], "w", 32),
+            T.access_ptr(KPool[page, (pos_base + p_a) * D + c * 32], "r", 32),
+            32,
+            predicate=vld_pg & (p0 + p_a < ext_k),
+        )
+        T.ptx_cp_async(
+            T.access_ptr(K_s[stage, p_b, c * 32], "w", 32),
+            T.access_ptr(KPool[page, (pos_base + p_b) * D + c * 32], "r", 32),
+            32,
+            predicate=vld_pg & (p0 + p_b < ext_k),
+        )
+        if tx < 64:
+            T.ptx_cp_async(
+                T.access_ptr(SFK_s[stage, tx, 0], "w", 1),
+                T.access_ptr(KScale[page, scale_word0 + pos_base + tx], "r", 1),
+                1,
+                predicate=vld_pg & (p0 + tx < ext_k),
+            )
+        T.ptx_commit_group()
+
+    @T.macro
+    def run_tile_stage(
+        KPool,
+        KScale,
+        PageTable,
+        K_s,
+        SFK_s,
+        Q_s,
+        SFQ_s,
+        w_reg,
+        acc,
+        Scores,
+        bmax_smem,
+        row0,
+        strip_pos0,
+        p0,
+        st,
+        stage,
+        issue_next,
+        p0_next,
+        tx,
+        lane,
+        warp,
+        gid,
+        t_in_q,
+        src_lane_pair,
+        sub_r,
+        p_in_w,
+        check_row,
+    ):
+        p_lo = warp * 16 + gid
+        p_hi = warp * 16 + 8 + gid
+        s = T.alloc_var(T.float32, init=0.0)
+
+        for rp in T.unroll(R // 2):
+            T.mma_gemm_blockscaled(
+                K_s[stage, :, :],
+                Q_s[rp, :, :],
+                acc,
+                SFK_s[stage, :, :],
+                SFQ_s[rp, :, :],
+                transpose_B=True,
+                policy=T.GemmWarpPolicy.FullRow,
+                clear_accum=True,
+                k_start=0,
+                sf_a_granularity_k=SF_BLOCK,
+                sf_b_granularity_k=SF_BLOCK,
+            )
+            if rp == (R // 2) - 1:
+                if issue_next:
+                    T.sync_threads()
+                    issue_k_whole(
+                        KPool,
+                        KScale,
+                        PageTable,
+                        K_s,
+                        SFK_s,
+                        row0,
+                        strip_pos0,
+                        p0_next,
+                        tx,
+                        stage,
+                    )
+
+            s = 0.0
+            for ni in (0, 1, 2, 3):
+                h0 = ni * 8 + t_in_q * 2
+                w2_0 = w_reg[rp, 0, ni]
+                w2_1 = w_reg[rp, 1, ni]
+                m0 = T.call_extern(
+                    "uint32",
+                    "tl_relu_mul_bf16x2",
+                    acc[p_lo, h0],
+                    acc[p_lo, h0 + 1],
+                    w2_0,
+                )
+                m1 = T.call_extern(
+                    "uint32",
+                    "tl_relu_mul_bf16x2",
+                    acc[p_hi, h0],
+                    acc[p_hi, h0 + 1],
+                    w2_0,
+                )
+                m2 = T.call_extern(
+                    "uint32",
+                    "tl_relu_mul_bf16x2",
+                    acc[p_lo, 32 + h0],
+                    acc[p_lo, 32 + h0 + 1],
+                    w2_1,
+                )
+                m3 = T.call_extern(
+                    "uint32",
+                    "tl_relu_mul_bf16x2",
+                    acc[p_hi, 32 + h0],
+                    acc[p_hi, 32 + h0 + 1],
+                    w2_1,
+                )
+                s = T.call_extern(
+                    "float32", "tl_xpose_shfl_sum", s, m0, m1, m2, m3, t_in_q
+                )
+            ra = rp * 2
+            if check_row:
+                r_dst = row0 + ra + sub_r
+                store_ok = T.Select(r_dst < rows, T.int32(1), T.int32(0))
+                T.call_extern(
+                    "handle",
+                    "tl_store_and_bmax_u16_masked",
+                    s,
+                    src_lane_pair,
+                    sub_r,
+                    lane,
+                    store_ok,
+                    T.address_of(
+                        Scores[T.min(r_dst, rows - 1), p0 + warp * 16 + p_in_w]
+                    ),
+                    T.address_of(bmax_smem[ra, st * 4 + warp]),
+                    T.address_of(bmax_smem[ra + 1, st * 4 + warp]),
+                )
+            else:
+                T.call_extern(
+                    "handle",
+                    "tl_store_and_bmax_u16",
+                    s,
+                    src_lane_pair,
+                    sub_r,
+                    lane,
+                    T.address_of(Scores[row0 + ra + sub_r, p0 + warp * 16 + p_in_w]),
+                    T.address_of(bmax_smem[ra, st * 4 + warp]),
+                    T.address_of(bmax_smem[ra + 1, st * 4 + warp]),
+                )
+
+    @T.macro
+    def clear_empty_rows_v2(
+        WorkEntries, WorkValues, WorkBlockScores, ScoresStrip, cta, tx
+    ):
+        for row_it in T.serial(T.ceildiv(rows, ctas)):
+            row_e = row_it * ctas + cta
+            if row_e < rows:
+                for i_e in T.serial(T.ceildiv(topk, 128)):
+                    s_e = i_e * 128 + tx
+                    if s_e < topk:
+                        WorkEntries[row_e, s_e] = -1
+                        WorkValues[row_e, s_e] = -T.infinity(T.bfloat16)
+                        if save_block_scores:
+                            T.call_extern(
+                                "handle",
+                                "__tl_copy_cand_block8_bf16",
+                                T.address_of(ScoresStrip[row_e, 0]),
+                                T.address_of(WorkBlockScores[row_e, s_e, 0]),
+                                -1,
+                                0,
+                                strip_width,
+                            )
+
+    @T.macro
+    def load_rowblock_q_and_weights_v2(
+        Q,
+        QScale,
+        Weights,
+        Q_s,
+        SFQ_s,
+        W_s,
+        q_nan_s,
+        w_reg,
+        row0,
+        tx,
+        warp,
+        lane,
+        t_in_q,
+    ):
+        q_nan_lane = T.alloc_var(T.uint32, init=0)
+        for r in range(R):
+            rr = row0 + r
+            rp_l = r >> 1
+            sub_l = r & 1
+            if rr < rows:
+                T.copy(
+                    Q[rr, :, :],
+                    Q_s[rp_l, sub_l * 32 : (sub_l + 1) * 32, :],
+                    disable_tma=True,
+                )
+                if tx < heads:
+                    qs_u = QScale[rr, tx]
+                    SFQ_s[rp_l, sub_l * 32 + tx, 0] = qs_u
+                    W_s[rp_l, sub_l * 32 + tx] = Weights[rr, tx]
+                    q_nan_lane = q_nan_lane | (
+                        (
+                            (qs_u ^ T.uint32(0xFFFFFFFF))
+                            - T.uint32(0x01010101)
+                        )
+                        & qs_u
+                        & T.uint32(0x80808080)
+                    )
+            else:
+                T.copy(
+                    Q[row0, :, :],
+                    Q_s[rp_l, sub_l * 32 : (sub_l + 1) * 32, :],
+                    disable_tma=True,
+                )
+                if tx < heads:
+                    SFQ_s[rp_l, sub_l * 32 + tx, 0] = T.cast(0, T.uint32)
+                    W_s[rp_l, sub_l * 32 + tx] = T.cast(0.0, T.bfloat16)
+        if warp == 0:
+            q_nan_w = T.warp_reduce_max(q_nan_lane)
+            if lane == 0:
+                q_nan_s[0] = q_nan_w
+        T.sync_threads()
+        for rp_w in T.unroll(R // 2):
+            for ni_w in T.unroll(4):
+                h0_w = ni_w * 8 + t_in_q * 2
+                w_reg[rp_w, 0, ni_w] = T.cast(
+                    T.reinterpret(W_s[rp_w, h0_w], T.uint16),
+                    T.uint32,
+                ) | (
+                    T.cast(
+                        T.reinterpret(W_s[rp_w, h0_w + 1], T.uint16),
+                        T.uint32,
+                    )
+                    << 16
+                )
+                w_reg[rp_w, 1, ni_w] = T.cast(
+                    T.reinterpret(W_s[rp_w, 32 + h0_w], T.uint16),
+                    T.uint32,
+                ) | (
+                    T.cast(
+                        T.reinterpret(W_s[rp_w, 32 + h0_w + 1], T.uint16),
+                        T.uint32,
+                    )
+                    << 16
+                )
+
+    @T.macro
+    def check_chunk_same_k_v2(
+        PageTable,
+        same_k_s,
+        row0,
+        strip_pos0,
+        t_chunk0,
+        n_st,
+        min_ext,
+        q_any_nan,
+        tx,
+        warp,
+        lane,
+    ):
+        chunk_p_end = (t_chunk0 + n_st) * 64
+        if (chunk_p_end > min_ext) | (q_any_nan != T.uint32(0)):
+            if tx == 0:
+                same_k_s[0] = 0
+            T.sync_threads()
+        elif table_width < 1:
+            if tx == 0:
+                same_k_s[0] = 1
+            T.sync_threads()
+        else:
+            if warp == 0:
+                my_ok = T.alloc_var(T.int32, init=1)
+                for st_c in T.serial(T.ceildiv(n_st, 32)):
+                    st_idx = st_c * 32 + lane
+                    if st_idx < n_st:
+                        lp_c = T.min(
+                            (strip_pos0 + (t_chunk0 + st_idx) * 64)
+                            // page_size,
+                            table_width - 1,
+                        )
+                        p_ref = PageTable[row0, lp_c]
+                        for r_c in range(1, R):
+                            if row0 + r_c < rows:
+                                if PageTable[row0 + r_c, lp_c] != p_ref:
+                                    my_ok = 0
+                all_ok = T.warp_reduce_min(my_ok)
+                if lane == 0:
+                    same_k_s[0] = all_ok
+            T.sync_threads()
+
+    @T.macro
+    def score_chunk_same_k_v2(
+        KPool,
+        KScale,
+        PageTable,
+        K_s,
+        SFK_s,
+        Q_s,
+        SFQ_s,
+        w_reg,
+        acc,
+        ScoresStrip,
+        bmax_smem,
+        row0,
+        strip_pos0,
+        t_chunk0,
+        n_st,
+        tx,
+        lane,
+        warp,
+        gid,
+        t_in_q,
+        src_lane_pair,
+        sub_r,
+        p_in_w,
+    ):
+        check_r = row0 + R > rows
+        issue_k_whole(
+            KPool,
+            KScale,
+            PageTable,
+            K_s,
+            SFK_s,
+            row0,
+            strip_pos0,
+            t_chunk0 * 64,
+            tx,
+            0,
+        )
+        if 1 < n_st:
+            issue_k_whole(
+                KPool,
+                KScale,
+                PageTable,
+                K_s,
+                SFK_s,
+                row0,
+                strip_pos0,
+                (t_chunk0 + 1) * 64,
+                tx,
+                1,
+            )
+        n_pairs = n_st >> 1
+        for st2 in T.serial(n_pairs):
+            st0 = st2 * 2
+            T.ptx_wait_group(1)
+            T.sync_threads()
+            run_tile_stage(
+                KPool,
+                KScale,
+                PageTable,
+                K_s,
+                SFK_s,
+                Q_s,
+                SFQ_s,
+                w_reg,
+                acc,
+                ScoresStrip,
+                bmax_smem,
+                row0,
+                strip_pos0,
+                (t_chunk0 + st0) * 64,
+                st0,
+                0,
+                st0 + 2 < n_st,
+                (t_chunk0 + st0 + 2) * 64,
+                tx,
+                lane,
+                warp,
+                gid,
+                t_in_q,
+                src_lane_pair,
+                sub_r,
+                p_in_w,
+                check_r,
+            )
+            st1 = st0 + 1
+            if st1 + 1 < n_st:
+                T.ptx_wait_group(1)
+            else:
+                T.ptx_wait_group(0)
+            T.sync_threads()
+            run_tile_stage(
+                KPool,
+                KScale,
+                PageTable,
+                K_s,
+                SFK_s,
+                Q_s,
+                SFQ_s,
+                w_reg,
+                acc,
+                ScoresStrip,
+                bmax_smem,
+                row0,
+                strip_pos0,
+                (t_chunk0 + st1) * 64,
+                st1,
+                1,
+                st1 + 2 < n_st,
+                (t_chunk0 + st1 + 2) * 64,
+                tx,
+                lane,
+                warp,
+                gid,
+                t_in_q,
+                src_lane_pair,
+                sub_r,
+                p_in_w,
+                check_r,
+            )
+        if (n_st & 1) != 0:
+            st_l = n_st - 1
+            T.ptx_wait_group(0)
+            T.sync_threads()
+            run_tile_stage(
+                KPool,
+                KScale,
+                PageTable,
+                K_s,
+                SFK_s,
+                Q_s,
+                SFQ_s,
+                w_reg,
+                acc,
+                ScoresStrip,
+                bmax_smem,
+                row0,
+                strip_pos0,
+                (t_chunk0 + st_l) * 64,
+                st_l,
+                0,
+                False,
+                0,
+                tx,
+                lane,
+                warp,
+                gid,
+                t_in_q,
+                src_lane_pair,
+                sub_r,
+                p_in_w,
+                check_r,
+            )
+
+    @T.macro
+    def score_single_partial_row_tile_v2(
+        KPool,
+        KScale,
+        PageTable,
+        K_s,
+        SFK_s,
+        Q_s,
+        SFQ_s,
+        w_reg,
+        acc,
+        ScoresStrip,
+        bmax_smem,
+        r,
+        rr,
+        ext_r,
+        strip_pos0,
+        p0,
+        st,
+        q_any_nan,
+        tx,
+        lane,
+        warp,
+        t_in_q,
+        src_lane_pair,
+        sub_r,
+        p_in_w,
+        p_lo,
+        p_hi,
+    ):
+        T.sync_threads()
+        issue_k_partial(
+            KPool,
+            KScale,
+            PageTable,
+            K_s,
+            SFK_s,
+            rr,
+            strip_pos0,
+            p0,
+            ext_r,
+            tx,
+            0,
+        )
+        T.ptx_wait_group(0)
+        T.sync_threads()
+        rp = r >> 1
+        sub_want = r & 1
+        ks_p = SFK_s[0, warp * 16 + (lane & 15), 0]
+        tile_nan_s = T.alloc_var(
+            T.uint32,
+            init=q_any_nan
+            | T.warp_reduce_max(
+                ((ks_p ^ T.uint32(0xFFFFFFFF)) - T.uint32(0x01010101))
+                & ks_p
+                & T.uint32(0x80808080)
+            ),
+        )
+        T.mma_gemm_blockscaled(
+            K_s[0, :, :],
+            Q_s[rp, :, :],
+            acc,
+            SFK_s[0, :, :],
+            SFQ_s[rp, :, :],
+            transpose_B=True,
+            policy=T.GemmWarpPolicy.FullRow,
+            clear_accum=True,
+            k_start=0,
+            sf_a_granularity_k=SF_BLOCK,
+            sf_b_granularity_k=SF_BLOCK,
+        )
+        nan_bits_s = T.alloc_var(T.uint32, init=0)
+        if tile_nan_s != T.uint32(0):
+            for ni_n in (0, 1, 2, 3):
+                h0_n = ni_n * 8 + t_in_q * 2
+                a00 = acc[p_lo, h0_n]
+                a01 = acc[p_lo, h0_n + 1]
+                a10 = acc[p_hi, h0_n]
+                a11 = acc[p_hi, h0_n + 1]
+                a20 = acc[p_lo, 32 + h0_n]
+                a21 = acc[p_lo, 32 + h0_n + 1]
+                a30 = acc[p_hi, 32 + h0_n]
+                a31 = acc[p_hi, 32 + h0_n + 1]
+                if (
+                    (T.reinterpret(a00, T.uint32) & T.uint32(0x7FFFFFFF))
+                    > T.uint32(0x7F800000)
+                ) | (
+                    (T.reinterpret(a01, T.uint32) & T.uint32(0x7FFFFFFF))
+                    > T.uint32(0x7F800000)
+                ):
+                    nan_bits_s = nan_bits_s | T.uint32(1)
+                if (
+                    (T.reinterpret(a10, T.uint32) & T.uint32(0x7FFFFFFF))
+                    > T.uint32(0x7F800000)
+                ) | (
+                    (T.reinterpret(a11, T.uint32) & T.uint32(0x7FFFFFFF))
+                    > T.uint32(0x7F800000)
+                ):
+                    nan_bits_s = nan_bits_s | T.uint32(2)
+                if (
+                    (T.reinterpret(a20, T.uint32) & T.uint32(0x7FFFFFFF))
+                    > T.uint32(0x7F800000)
+                ) | (
+                    (T.reinterpret(a21, T.uint32) & T.uint32(0x7FFFFFFF))
+                    > T.uint32(0x7F800000)
+                ):
+                    nan_bits_s = nan_bits_s | T.uint32(4)
+                if (
+                    (T.reinterpret(a30, T.uint32) & T.uint32(0x7FFFFFFF))
+                    > T.uint32(0x7F800000)
+                ) | (
+                    (T.reinterpret(a31, T.uint32) & T.uint32(0x7FFFFFFF))
+                    > T.uint32(0x7F800000)
+                ):
+                    nan_bits_s = nan_bits_s | T.uint32(8)
+            nan_bits_s = nan_bits_s | T.shfl_xor(nan_bits_s, 1, 4)
+            nan_bits_s = nan_bits_s | T.shfl_xor(nan_bits_s, 2, 4)
+        s_s = T.alloc_var(T.float32, init=0.0)
+        for ni in (0, 1, 2, 3):
+            h0 = ni * 8 + t_in_q * 2
+            w2_0 = w_reg[rp, 0, ni]
+            w2_1 = w_reg[rp, 1, ni]
+            m0_s = T.call_extern(
+                "uint32",
+                "tl_relu_mul_bf16x2",
+                acc[p_lo, h0],
+                acc[p_lo, h0 + 1],
+                w2_0,
+            )
+            m1_s = T.call_extern(
+                "uint32",
+                "tl_relu_mul_bf16x2",
+                acc[p_hi, h0],
+                acc[p_hi, h0 + 1],
+                w2_0,
+            )
+            m2_s = T.call_extern(
+                "uint32",
+                "tl_relu_mul_bf16x2",
+                acc[p_lo, 32 + h0],
+                acc[p_lo, 32 + h0 + 1],
+                w2_1,
+            )
+            m3_s = T.call_extern(
+                "uint32",
+                "tl_relu_mul_bf16x2",
+                acc[p_hi, 32 + h0],
+                acc[p_hi, 32 + h0 + 1],
+                w2_1,
+            )
+            s_s = T.call_extern(
+                "float32",
+                "tl_xpose_shfl_sum",
+                s_s,
+                m0_s,
+                m1_s,
+                m2_s,
+                m3_s,
+                t_in_q,
+            )
+        bs_u16 = T.alloc_var(
+            T.uint32,
+            init=T.cast(
+                T.reinterpret(T.cast(s_s, T.bfloat16), T.uint16),
+                T.uint32,
+            ),
+        )
+        if tile_nan_s != T.uint32(0):
+            if ((nan_bits_s >> t_in_q) & T.uint32(1)) != T.uint32(0):
+                bs_u16 = T.uint32(0x7FC0)
+        gathered = T.shfl_sync(bs_u16, src_lane_pair, 32)
+        ok = T.alloc_var(T.uint32, init=0)
+        if sub_r == sub_want:
+            j = p0 + warp * 16 + p_in_w
+            if (j < ext_r) & (j < strip_width):
+                ScoresStrip[rr, j] = T.reinterpret(
+                    T.cast(gathered, T.uint16),
+                    T.bfloat16,
+                )
+                ok = T.Select(
+                    gathered >= 0x8000,
+                    gathered ^ 0xFFFF,
+                    gathered | 0x8000,
+                )
+        mx = T.warp_reduce_max(ok)
+        if lane == 0:
+            bmax_smem[r, st * 4 + warp] = T.cast(mx, T.uint16)
+
+    @T.macro
+    def score_chunk_partial_v2(
+        KPool,
+        KScale,
+        PageTable,
+        K_s,
+        SFK_s,
+        Q_s,
+        SFQ_s,
+        w_reg,
+        acc,
+        ScoresStrip,
+        bmax_smem,
+        exts_s,
+        row0,
+        strip_pos0,
+        t_chunk0,
+        n_st,
+        q_any_nan,
+        tx,
+        lane,
+        warp,
+        t_in_q,
+        src_lane_pair,
+        sub_r,
+        p_in_w,
+        p_lo,
+        p_hi,
+    ):
+        for st in T.serial(n_st):
+            p0 = (t_chunk0 + st) * 64
+            for r in T.unroll(R):
+                rr = row0 + r
+                ext_r = exts_s[r]
+                if (rr < rows) & (p0 < ext_r):
+                    score_single_partial_row_tile_v2(
+                        KPool,
+                        KScale,
+                        PageTable,
+                        K_s,
+                        SFK_s,
+                        Q_s,
+                        SFQ_s,
+                        w_reg,
+                        acc,
+                        ScoresStrip,
+                        bmax_smem,
+                        r,
+                        rr,
+                        ext_r,
+                        strip_pos0,
+                        p0,
+                        st,
+                        q_any_nan,
+                        tx,
+                        lane,
+                        warp,
+                        t_in_q,
+                        src_lane_pair,
+                        sub_r,
+                        p_in_w,
+                        p_lo,
+                        p_hi,
+                    )
+
+    @T.macro
+    def flush_chunk_bmax_v2(
+        bmax_smem, exts_s, g_exts_s, BlockMaxStrip, row0, strip_pos0, t_chunk0, tx
+    ):
+        T.sync_threads()
+        for it_f in T.serial(T.ceildiv(R * chunk_b, 128)):
+            idx = it_f * 128 + tx
+            if idx < R * chunk_b:
+                fr = idx // chunk_b
+                fb = idx % chunk_b
+                frow = row0 + fr
+                blk_id = t_chunk0 * 2 + fb
+                ext_r = exts_s[fr]
+                g_ext_r = g_exts_s[fr]
+                if (frow < rows) & (blk_id < ((ext_r + 31) >> 5)):
+                    mx = T.alloc_var(
+                        T.uint32,
+                        init=T.max(
+                            T.cast(bmax_smem[fr, fb * 2], T.uint32),
+                            T.cast(bmax_smem[fr, fb * 2 + 1], T.uint32),
+                        ),
+                    )
+                    if force_last_block:
+                        g_blk_id = (strip_pos0 >> 5) + blk_id
+                        if (
+                            (g_ext_r > 0)
+                            & (g_blk_id == ((g_ext_r - 1) >> 5))
+                            & (mx < 0xFF80)
+                        ):
+                            mx = T.uint32(0xFF80)
+                    mb = T.cast(
+                        T.Select(mx >= 0x8000, mx ^ 0x8000, mx ^ 0xFFFF),
+                        T.uint16,
+                    )
+                    BlockMaxStrip[frow, blk_id] = T.reinterpret(mb, T.bfloat16)
+        T.sync_threads()
+
+    @T.macro
+    def select_row_group1_v2(
+        ScoresStrip,
+        BlockMaxStrip,
+        WorkEntries,
+        WorkValues,
+        keys,
+        hist,
+        warp_sums,
+        params,
+        scan_total,
+        sel_sb,
+        sel_idx,
+        sel_key,
+        row,
+        strip_pos0,
+        out_base,
+        local_ext,
+        tx,
+    ):
+        n_sb = T.ceildiv(local_ext, super_size)
+        n_super = T.alloc_var(T.int32, init=0)
+        if n_sb <= topk:
+            for i_s in T.serial(T.ceildiv(topk, 128)):
+                s_i = i_s * 128 + tx
+                if s_i < topk:
+                    sel_sb[s_i] = T.if_then_else(s_i < n_sb, s_i, -1)
+            n_super = n_sb
+            T.sync_threads()
+        else:
+            T.call_extern(
+                "handle",
+                "__tl_load_keys16<128>",
+                T.address_of(BlockMaxStrip[row, 0]),
+                T.address_of(keys[0]),
+                0,
+                n_sb,
+            )
+            T.sync_threads()
+            n_super = T.call_extern(
+                "int32",
+                f"__tl_radix_select_128<{topk}>",
+                T.address_of(keys[0]),
+                n_sb,
+                T.address_of(hist[0]),
+                T.address_of(warp_sums[0]),
+                T.address_of(params[0]),
+                T.address_of(scan_total[0]),
+                T.address_of(sel_sb[0]),
+                T.address_of(sel_key[0]),
+                tx,
+            )
+        n_active = n_super * super_size
+        T.call_extern(
+            "handle",
+            "__tl_load_gather32_group1<128>",
+            T.address_of(ScoresStrip[row, 0]),
+            T.address_of(sel_sb[0]),
+            T.address_of(keys[0]),
+            n_super,
+            local_ext,
+            strip_width,
+        )
+        T.sync_threads()
+        total = T.alloc_var(
+            T.int32,
+            init=T.call_extern(
+                "int32",
+                f"__tl_radix_select_128<{topk}>",
+                T.address_of(keys[0]),
+                n_active,
+                T.address_of(hist[0]),
+                T.address_of(warp_sums[0]),
+                T.address_of(params[0]),
+                T.address_of(scan_total[0]),
+                T.address_of(sel_idx[0]),
+                T.address_of(sel_key[0]),
+                tx,
+            ),
+        )
+        for i_o in T.serial(T.ceildiv(topk, 128)):
+            s_o = i_o * 128 + tx
+            if s_o < topk:
+                if s_o < total:
+                    j_w = sel_idx[s_o]
+                    sb_w = sel_sb[j_w // super_size]
+                    pos_w = (
+                        strip_pos0
+                        + sb_w * super_size
+                        + (j_w % super_size)
+                    )
+                    WorkEntries[row, out_base + s_o] = pos_w
+                    WorkValues[row, out_base + s_o] = _value16(
+                        T.cast(sel_key[s_o], T.int32)
+                    )
+                else:
+                    WorkEntries[row, out_base + s_o] = -1
+                    WorkValues[row, out_base + s_o] = -T.infinity(T.bfloat16)
+        T.sync_threads()
+
+    @T.macro
+    def select_row_grouped_v2(
+        ScoresStrip,
+        WorkEntries,
+        WorkValues,
+        WorkBlockScores,
+        keys,
+        hist,
+        warp_sums,
+        params,
+        scan_total,
+        sel_idx,
+        sel_key,
+        row,
+        strip_pos0,
+        out_base,
+        g_ext,
+        local_ext,
+        tx,
+    ):
+        n_blks = T.ceildiv(local_ext, group)
+        strip_blk0 = strip_pos0 // group
+        g_last_blk = (g_ext - 1) // group
+        for i_b in T.serial(T.ceildiv(n_blks, 128)):
+            j_b = i_b * 128 + tx
+            if j_b < n_blks:
+                g_blk = strip_blk0 + j_b
+                base_p = j_b * group
+                best = T.alloc_var(T.int32, init=0)
+                if g_blk == g_last_blk:
+                    best = 0xFF80
+                else:
+                    for o in T.unroll(group):
+                        if base_p + o < local_ext:
+                            best = T.max(
+                                best,
+                                _key16(
+                                    ScoresStrip[
+                                        row,
+                                        T.min(base_p + o, strip_width - 1),
+                                    ]
+                                ),
+                            )
+                keys[_swizzle_key_idx(j_b, True)] = T.cast(best, T.uint16)
+        T.sync_threads()
+        total_b = T.alloc_var(
+            T.int32,
+            init=T.call_extern(
+                "int32",
+                f"__tl_radix_select_128<{topk}>",
+                T.address_of(keys[0]),
+                n_blks,
+                T.address_of(hist[0]),
+                T.address_of(warp_sums[0]),
+                T.address_of(params[0]),
+                T.address_of(scan_total[0]),
+                T.address_of(sel_idx[0]),
+                T.address_of(sel_key[0]),
+                tx,
+            ),
+        )
+        for i_o in T.serial(T.ceildiv(topk, 128)):
+            s_o = i_o * 128 + tx
+            if s_o < topk:
+                if s_o < total_b:
+                    lblk = sel_idx[s_o]
+                    WorkEntries[row, out_base + s_o] = strip_blk0 + lblk
+                    WorkValues[row, out_base + s_o] = _value16(
+                        T.cast(sel_key[s_o], T.int32)
+                    )
+                    T.call_extern(
+                        "handle",
+                        "__tl_copy_cand_block8_bf16",
+                        T.address_of(ScoresStrip[row, 0]),
+                        T.address_of(
+                            WorkBlockScores[row, out_base + s_o, 0]
+                        ),
+                        lblk,
+                        local_ext,
+                        strip_width,
+                    )
+                else:
+                    WorkEntries[row, out_base + s_o] = -1
+                    WorkValues[row, out_base + s_o] = -T.infinity(T.bfloat16)
+                    T.call_extern(
+                        "handle",
+                        "__tl_copy_cand_block8_bf16",
+                        T.address_of(ScoresStrip[row, 0]),
+                        T.address_of(
+                            WorkBlockScores[row, out_base + s_o, 0]
+                        ),
+                        -1,
+                        local_ext,
+                        strip_width,
+                    )
+        T.sync_threads()
+
+    @T.macro
+    def clear_zero_ext_row_strip0_v2(
+        WorkEntries, WorkValues, WorkBlockScores, ScoresStrip, row, tx
+    ):
+        for i_z in T.serial(T.ceildiv(topk, 128)):
+            s_z = i_z * 128 + tx
+            if s_z < topk:
+                WorkEntries[row, s_z] = -1
+                WorkValues[row, s_z] = -T.infinity(T.bfloat16)
+                if save_block_scores:
+                    T.call_extern(
+                        "handle",
+                        "__tl_copy_cand_block8_bf16",
+                        T.address_of(ScoresStrip[row, 0]),
+                        T.address_of(WorkBlockScores[row, s_z, 0]),
+                        -1,
+                        0,
+                        strip_width,
+                    )
+        T.sync_threads()
+
+    @T.macro
+    def score_strip_phase_a_v2(
+        Q,
+        QScale,
+        Weights,
+        KPool,
+        KScale,
+        PageTable,
+        Lengths,
+        ScoresStrip,
+        BlockMaxStrip,
+        K_s,
+        SFK_s,
+        Q_s,
+        SFQ_s,
+        W_s,
+        bmax_smem,
+        exts_s,
+        g_exts_s,
+        q_nan_s,
+        same_k_s,
+        w_reg,
+        acc,
+        strip_pos0,
+        act,
+        cta,
+        tx,
+        lane,
+        warp,
+        gid,
+        t_in_q,
+        src_lane_pair,
+        sub_r,
+        p_in_w,
+        p_lo,
+        p_hi,
+    ):
+        for rb in T.serial(row_blocks):
+            row0 = rb * R
+            max_ext = T.alloc_var(T.int32, init=0)
+            min_ext = T.alloc_var(T.int32, init=strip_width)
+            for r in range(R):
+                rr = row0 + r
+                g_e = T.alloc_var(T.int32, init=0)
+                e = T.alloc_var(T.int32, init=0)
+                if rr < rows:
+                    g_e = T.min(
+                        T.min(T.max(Lengths[rr], 0), act), full_width
+                    )
+                    e = T.min(T.max(g_e - strip_pos0, 0), strip_width)
+                    min_ext = T.min(min_ext, e)
+                max_ext = T.max(max_ext, e)
+                if tx == 0:
+                    exts_s[r] = e
+                    g_exts_s[r] = g_e
+            T.sync_threads()
+
+            total_tiles = T.alloc_var(T.int32, init=(max_ext + 63) >> 6)
+            total_chunks = T.alloc_var(
+                T.int32,
+                init=(total_tiles + chunk_t - 1) >> eff_chunk_shift,
+            )
+            num_chunks = T.alloc_var(
+                T.int32,
+                init=T.ceildiv(T.max(total_chunks - cta, 0), ctas),
+            )
+
+            if num_chunks > 0:
+                load_rowblock_q_and_weights_v2(
+                    Q,
+                    QScale,
+                    Weights,
+                    Q_s,
+                    SFQ_s,
+                    W_s,
+                    q_nan_s,
+                    w_reg,
+                    row0,
+                    tx,
+                    warp,
+                    lane,
+                    t_in_q,
+                )
+                q_any_nan = T.alloc_var(T.uint32, init=q_nan_s[0])
+
+                for ch in T.serial(num_chunks):
+                    t_chunk0 = (cta + ch * ctas) << eff_chunk_shift
+                    n_st = T.alloc_var(
+                        T.int32,
+                        init=T.min(chunk_t, total_tiles - t_chunk0),
+                    )
+                    check_chunk_same_k_v2(
+                        PageTable,
+                        same_k_s,
+                        row0,
+                        strip_pos0,
+                        t_chunk0,
+                        n_st,
+                        min_ext,
+                        q_any_nan,
+                        tx,
+                        warp,
+                        lane,
+                    )
+                    if same_k_s[0] != 0:
+                        score_chunk_same_k_v2(
+                            KPool,
+                            KScale,
+                            PageTable,
+                            K_s,
+                            SFK_s,
+                            Q_s,
+                            SFQ_s,
+                            w_reg,
+                            acc,
+                            ScoresStrip,
+                            bmax_smem,
+                            row0,
+                            strip_pos0,
+                            t_chunk0,
+                            n_st,
+                            tx,
+                            lane,
+                            warp,
+                            gid,
+                            t_in_q,
+                            src_lane_pair,
+                            sub_r,
+                            p_in_w,
+                        )
+                    else:
+                        score_chunk_partial_v2(
+                            KPool,
+                            KScale,
+                            PageTable,
+                            K_s,
+                            SFK_s,
+                            Q_s,
+                            SFQ_s,
+                            w_reg,
+                            acc,
+                            ScoresStrip,
+                            bmax_smem,
+                            exts_s,
+                            row0,
+                            strip_pos0,
+                            t_chunk0,
+                            n_st,
+                            q_any_nan,
+                            tx,
+                            lane,
+                            warp,
+                            t_in_q,
+                            src_lane_pair,
+                            sub_r,
+                            p_in_w,
+                            p_lo,
+                            p_hi,
+                        )
+                    flush_chunk_bmax_v2(
+                        bmax_smem,
+                        exts_s,
+                        g_exts_s,
+                        BlockMaxStrip,
+                        row0,
+                        strip_pos0,
+                        t_chunk0,
+                        tx,
+                    )
+
+    @T.macro
+    def select_strip_phase_b_v2(
+        Lengths,
+        ScoresStrip,
+        BlockMaxStrip,
+        WorkEntries,
+        WorkValues,
+        WorkBlockScores,
+        keys,
+        hist,
+        warp_sums,
+        params,
+        scan_total,
+        sel_sb,
+        sel_idx,
+        sel_key,
+        s_idx,
+        strip_pos0,
+        act,
+        cta,
+        tx,
+    ):
+        out_base = s_idx * topk
+        for row_it in T.serial(T.ceildiv(rows, ctas)):
+            row = row_it * ctas + cta
+            if row < rows:
+                g_ext = T.min(T.min(T.max(Lengths[row], 0), act), full_width)
+                local_ext = T.min(T.max(g_ext - strip_pos0, 0), strip_width)
+                if local_ext > 0:
+                    if group == 1:
+                        select_row_group1_v2(
+                            ScoresStrip,
+                            BlockMaxStrip,
+                            WorkEntries,
+                            WorkValues,
+                            keys,
+                            hist,
+                            warp_sums,
+                            params,
+                            scan_total,
+                            sel_sb,
+                            sel_idx,
+                            sel_key,
+                            row,
+                            strip_pos0,
+                            out_base,
+                            local_ext,
+                            tx,
+                        )
+                    else:
+                        select_row_grouped_v2(
+                            ScoresStrip,
+                            WorkEntries,
+                            WorkValues,
+                            WorkBlockScores,
+                            keys,
+                            hist,
+                            warp_sums,
+                            params,
+                            scan_total,
+                            sel_idx,
+                            sel_key,
+                            row,
+                            strip_pos0,
+                            out_base,
+                            g_ext,
+                            local_ext,
+                            tx,
+                        )
+                elif s_idx == 0:
+                    clear_zero_ext_row_strip0_v2(
+                        WorkEntries,
+                        WorkValues,
+                        WorkBlockScores,
+                        ScoresStrip,
+                        row,
+                        tx,
+                    )
+
+    @T.macro
+    def persistent_body(
+        Q,
+        QScale,
+        Weights,
+        KPool,
+        KScale,
+        PageTable,
+        Lengths,
+        Active,
+        ScoresStrip,
+        BlockMaxStrip,
+        WorkValues,
+        WorkEntries,
+        WorkBlockScores,
+        Ctrl,
+        probe_only,
+    ):
+        with T.Kernel(ctas, threads=128) as cta:
+            T.import_source(
+                _BF16X2_EPILOGUE_HEADER
+                + "\n"
+                + _KEY_LOAD_HEADER
+                + "\n"
+                + _GATHER_LOAD_HEADER
+                + "\n"
+                + _V080_STRIP_DEVICE_HELPERS_HEADER
+                + "\n"
+                + _V080_COOP_LAUNCH_HEADER
+            )
+            T.annotate_min_blocks_per_sm(1)
+            pdl.chain()
+            tx = T.get_thread_binding()
+            lane = tx & 31
+            warp = tx >> 5
+            t_in_q = tx & 3
+            gid = lane >> 2
+
+            coop_ok = T.alloc_var(
+                T.int32,
+                init=T.call_extern(
+                    "int32",
+                    "tl_idx_probe_coop_grid",
+                    T.address_of(Ctrl[2]),
+                    probe_only,
+                ),
+            )
+            if coop_ok != 0:
+                K_s = T.alloc_shared([2, 64, D], fp4)
+                SFK_s = T.alloc_shared([2, 64, 1], T.uint32)
+                Q_s = T.alloc_shared([R // 2, 64, D], fp4)
+                SFQ_s = T.alloc_shared([R // 2, 64, 1], T.uint32)
+                W_s = T.alloc_shared([R // 2, 64], T.bfloat16)
+                bmax_smem = T.alloc_shared([R, chunk_w], T.uint16)
+                exts_s = T.alloc_shared([R], T.int32)
+                g_exts_s = T.alloc_shared([R], T.int32)
+                q_nan_s = T.alloc_shared([1], T.uint32)
+                same_k_s = T.alloc_shared([1], T.int32)
+                row_max_s = T.alloc_shared([128], T.int32)
+
+                keys = T.alloc_shared([max_keys], T.uint16)
+                hist = T.alloc_shared([257], T.int32)
+                warp_sums = T.alloc_shared([32], T.int32)
+                params = T.alloc_shared([4], T.int32)
+                scan_total = T.alloc_shared([4], T.int32)
+                sel_idx = T.alloc_shared([topk], T.int32)
+                sel_key = T.alloc_shared([topk], T.uint16)
+                sel_sb = None
+                if group == 1:
+                    sel_sb = T.alloc_shared([topk], T.int32)
+
+                acc = T.alloc_fragment([64, 64], T.float32)
+                T.annotate_layout({acc: _score_layout_64x64()})
+                w_reg = T.alloc_local([R // 2, 2, 4], T.uint32)
+
+                act = T.alloc_var(T.int32, init=T.max(Active[0], 0))
+                my_rmax = T.alloc_var(T.int32, init=0)
+                for r_it in T.serial(T.ceildiv(rows, 128)):
+                    rr_m = r_it * 128 + tx
+                    if rr_m < rows:
+                        my_rmax = T.max(
+                            my_rmax,
+                            T.min(T.min(T.max(Lengths[rr_m], 0), act), full_width),
+                        )
+                row_max_s[tx] = my_rmax
+                T.sync_threads()
+                for r_off in (64, 32, 16, 8, 4, 2, 1):
+                    if tx < r_off:
+                        row_max_s[tx] = T.max(row_max_s[tx], row_max_s[tx + r_off])
+                    T.sync_threads()
+                g_max_ext = T.alloc_var(T.int32, init=row_max_s[0])
+                live_strips = T.alloc_var(
+                    T.int32,
+                    init=T.min(num_strips, T.ceildiv(g_max_ext, strip_width)),
+                )
+
+                if live_strips <= 0:
+                    clear_empty_rows_v2(
+                        WorkEntries,
+                        WorkValues,
+                        WorkBlockScores,
+                        ScoresStrip,
+                        cta,
+                        tx,
+                    )
+                else:
+                    src_lane_pair = (
+                        ((lane & 7) << 2) | ((lane >> 4) << 1) | ((lane >> 3) & 1)
+                    )
+                    sub_r = lane >> 4
+                    p_in_w = lane & 15
+                    p_lo = warp * 16 + gid
+                    p_hi = warp * 16 + 8 + gid
+
+                    for s_idx in T.serial(live_strips):
+                        strip_pos0 = s_idx * strip_width
+
+                        # Phase A: Score strip `s_idx` into L2-resident `ScoresStrip` & `BlockMaxStrip`
+                        score_strip_phase_a_v2(
+                            Q,
+                            QScale,
+                            Weights,
+                            KPool,
+                            KScale,
+                            PageTable,
+                            Lengths,
+                            ScoresStrip,
+                            BlockMaxStrip,
+                            K_s,
+                            SFK_s,
+                            Q_s,
+                            SFQ_s,
+                            W_s,
+                            bmax_smem,
+                            exts_s,
+                            g_exts_s,
+                            q_nan_s,
+                            same_k_s,
+                            w_reg,
+                            acc,
+                            strip_pos0,
+                            act,
+                            cta,
+                            tx,
+                            lane,
+                            warp,
+                            gid,
+                            t_in_q,
+                            src_lane_pair,
+                            sub_r,
+                            p_in_w,
+                            p_lo,
+                            p_hi,
+                        )
+
+                        # Fence 1: score(s_idx) -> select(s_idx) across all 48 co-resident CTAs
+                        T.call_extern(
+                            "handle",
+                            "tl_idx_coop_grid_barrier_u64",
+                            T.address_of(Ctrl[0]),
+                            T.int32(ctas),
+                        )
+
+                        # Phase B: Select strip `s_idx` directly from L2-resident `ScoresStrip`
+                        select_strip_phase_b_v2(
+                            Lengths,
+                            ScoresStrip,
+                            BlockMaxStrip,
+                            WorkEntries,
+                            WorkValues,
+                            WorkBlockScores,
+                            keys,
+                            hist,
+                            warp_sums,
+                            params,
+                            scan_total,
+                            sel_sb,
+                            sel_idx,
+                            sel_key,
+                            s_idx,
+                            strip_pos0,
+                            act,
+                            cta,
+                            tx,
+                        )
+
+                        # Fence 2: score-ring reuse fence before `s_idx + 1` overwrites `ScoresStrip`
+                        if s_idx + 1 < live_strips:
+                            T.call_extern(
+                                "handle",
+                                "tl_idx_coop_grid_barrier_u64",
+                                T.address_of(Ctrl[0]),
+                                T.int32(ctas),
+                            )
+
+    if save_block_scores:
+
+        @T.prim_func
+        def indexer_strip_persistent_v2(
+            Q: T.Tensor([rows, heads, D], fp4),
+            QScale: T.Tensor([rows, heads], T.uint32),
+            Weights: T.Tensor([rows, heads], T.bfloat16),
+            KPool: T.StridedTensor(
+                [pool_pages, page_words * 8], [pool_stride, 1], fp4
+            ),
+            KScale: T.StridedTensor(
+                [pool_pages, page_words], [scale_stride, 1], T.uint32
+            ),
+            PageTable: T.Tensor([rows, table_width], T.int32),
+            Lengths: T.Tensor([rows], T.int32),
+            Active: T.Tensor([1], T.int32),
+            ScoresStrip: T.Tensor([rows, strip_width], T.bfloat16),
+            BlockMaxStrip: T.Tensor([rows, n_blocks], T.bfloat16),
+            WorkValues: T.Tensor([rows, num_strips * topk], T.bfloat16),
+            WorkEntries: T.Tensor([rows, num_strips * topk], T.int32),
+            WorkBlockScores: T.Tensor(
+                [rows, num_strips * topk, CANDIDATE_BLOCK], T.bfloat16
+            ),
+            Ctrl: T.Tensor([4], T.int64),
+            probe_only: T.int32,
+        ):
+            persistent_body(
+                Q,
+                QScale,
+                Weights,
+                KPool,
+                KScale,
+                PageTable,
+                Lengths,
+                Active,
+                ScoresStrip,
+                BlockMaxStrip,
+                WorkValues,
+                WorkEntries,
+                WorkBlockScores,
+                Ctrl,
+                probe_only,
+            )
+
+        return indexer_strip_persistent_v2
+
+    @T.prim_func
+    def indexer_strip_persistent_v2(
+        Q: T.Tensor([rows, heads, D], fp4),
+        QScale: T.Tensor([rows, heads], T.uint32),
+        Weights: T.Tensor([rows, heads], T.bfloat16),
+        KPool: T.StridedTensor([pool_pages, page_words * 8], [pool_stride, 1], fp4),
+        KScale: T.StridedTensor(
+            [pool_pages, page_words], [scale_stride, 1], T.uint32
+        ),
+        PageTable: T.Tensor([rows, table_width], T.int32),
+        Lengths: T.Tensor([rows], T.int32),
+        Active: T.Tensor([1], T.int32),
+        ScoresStrip: T.Tensor([rows, strip_width], T.bfloat16),
+        BlockMaxStrip: T.Tensor([rows, n_blocks], T.bfloat16),
+        WorkValues: T.Tensor([rows, num_strips * topk], T.bfloat16),
+        WorkEntries: T.Tensor([rows, num_strips * topk], T.int32),
+        Ctrl: T.Tensor([4], T.int64),
+        probe_only: T.int32,
+    ):
+        persistent_body(
+            Q,
+            QScale,
+            Weights,
+            KPool,
+            KScale,
+            PageTable,
+            Lengths,
+            Active,
+            ScoresStrip,
+            BlockMaxStrip,
+            WorkValues,
+            WorkEntries,
+            None,
+            Ctrl,
+            probe_only,
+        )
+
+    return indexer_strip_persistent_v2
+
+
+def _get_v080_strip_coop_ctrl(device: torch.device) -> torch.Tensor:
+    dev_idx = 0 if device.index is None else int(device.index)
+    ctrl = _V080_STRIP_COOP_CTRL.get(dev_idx)
+    if ctrl is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "INDEX_STRIP_V2 cooperative control buffer must be allocated before capture"
+            )
+        ctrl = torch.zeros((4,), dtype=torch.int64, device=device)
+        _V080_STRIP_COOP_CTRL[dev_idx] = ctrl
+    return ctrl
+
+
+def _negotiate_v080_strip_tp_unanimity(local_ok: bool) -> bool:
+    """Negotiate unanimous cooperative strip readiness across TP ranks when distributed."""
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_world_size,
+            get_tp_group,
+            model_parallel_is_initialized,
+        )
+
+        if not model_parallel_is_initialized():
+            return bool(local_ok)
+        world = int(get_tensor_model_parallel_world_size() or 1)
+        if world <= 1:
+            return bool(local_ok)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            tp_group = get_tp_group()
+            cpu_grp = getattr(tp_group, "cpu_group", None) or getattr(
+                tp_group, "device_group", None
+            )
+            gathered: list[int] = [0] * world
+            torch.distributed.all_gather_object(
+                gathered, 1 if local_ok else 0, group=cpu_grp
+            )
+            return all(int(x) == 1 for x in gathered)
+    except Exception:
+        return False
+    return False
+
+
+def _verify_v080_strip_coop_proof_tag(tag: int, needed_ctas: int) -> bool:
+    """Require positive 64-bit launcher-level cooperative execution evidence
+    `(0xC009A57A << 32) | (cap << 16) | needed_ctas` (rejecting gridDim-only stamps)."""
+    u = int(tag) & 0xFFFFFFFFFFFFFFFF
+    magic = (u >> 32) & 0xFFFFFFFF
+    cap = (u >> 16) & 0xFFFF
+    launched = u & 0xFFFF
+    exp = min(int(needed_ctas), 65535)
+    return magic == _V080_COOP_PROOF_MAGIC and cap >= exp and launched == exp
+
+
+def _probe_v080_strip_coop_ready(
+    device: torch.device,
+    bm_group: int,
+    persist_kernel,
+    *,
+    page_size: int,
+    strip_width: int,
+    num_strips: int,
+    bm_topk: int,
+    full_width: int = 0,
+    allow_lazy_probe: bool = False,
+) -> bool:
+    """Purely LOCAL occupancy & cooperative-launcher proof check for the EXACT
+    compiled `persist_kernel` specialization.
+
+    P0-3: NEVER invokes any TP collective inside this function so early returns
+    (cached specialization, `<48` SMs, stream capture, or compile errors) can
+    never desynchronize TP collectives across ranks!
+    """
+    if persist_kernel is None:
+        return False
+    dev_idx = 0 if device.index is None else int(device.index)
+    eff_full_width = int(full_width or (int(strip_width) * int(num_strips)))
+    key = (
+        dev_idx,
+        int(strip_width),
+        eff_full_width,
+        int(num_strips),
+        int(page_size),
+        int(bm_topk),
+        int(bm_group),
+        id(persist_kernel),
+    )
+    cached = _V080_STRIP_COOP_READY.get(key)
+    if cached is not None:
+        return cached
+    if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return False
+    if not allow_lazy_probe:
+        try:
+            from vllm.distributed import (
+                get_tensor_model_parallel_world_size,
+                model_parallel_is_initialized,
+            )
+
+            if (
+                model_parallel_is_initialized()
+                and int(get_tensor_model_parallel_world_size() or 1) > 1
+            ):
+                return False
+        except Exception:
+            pass
+    try:
+        sms = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+        if sms < _V080_STRIP_COOP_CTAS:
+            _V080_STRIP_COOP_READY[key] = False
+            return False
+        ctrl = _get_v080_strip_coop_ctrl(device)
+        ctrl[2].zero_()
+        nbytes = page_bytes(page_size)
+        q_d = torch.zeros((1, INDEX_HEADS, INDEX_DIM // 2), dtype=torch.int8, device=device)
+        qs_d = torch.zeros((1, INDEX_HEADS), dtype=torch.uint32, device=device)
+        w_d = torch.zeros((1, INDEX_HEADS), dtype=torch.bfloat16, device=device)
+        pool_d = torch.zeros((1, nbytes), dtype=torch.uint8, device=device)
+        pt_d = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        len_d = torch.zeros((1,), dtype=torch.int32, device=device)
+        act_d = torch.zeros((1,), dtype=torch.int32, device=device)
+        sc_d = torch.zeros((1, strip_width), dtype=torch.bfloat16, device=device)
+        bm_d = torch.zeros(
+            (1, strip_width // _BLOCKMAX_BLOCK), dtype=torch.bfloat16, device=device
+        )
+        wv_d = torch.zeros((1, num_strips * bm_topk), dtype=torch.bfloat16, device=device)
+        we_d = torch.zeros((1, num_strips * bm_topk), dtype=torch.int32, device=device)
+        if bm_group == CANDIDATE_BLOCK:
+            wbs_d = torch.zeros(
+                (1, num_strips * bm_topk, CANDIDATE_BLOCK),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            persist_kernel(
+                q_d,
+                qs_d,
+                w_d,
+                pool_d.view(torch.int8),
+                pool_d.view(torch.uint32),
+                pt_d,
+                len_d,
+                act_d,
+                sc_d,
+                bm_d,
+                wv_d,
+                we_d,
+                wbs_d,
+                ctrl,
+                1,
+            )
+        else:
+            persist_kernel(
+                q_d,
+                qs_d,
+                w_d,
+                pool_d.view(torch.int8),
+                pool_d.view(torch.uint32),
+                pt_d,
+                len_d,
+                act_d,
+                sc_d,
+                bm_d,
+                wv_d,
+                we_d,
+                ctrl,
+                1,
+            )
+        tag = int(ctrl[2].item())
+        ok = _verify_v080_strip_coop_proof_tag(tag, _V080_STRIP_COOP_CTAS)
+    except Exception:
+        ok = False
+    _V080_STRIP_COOP_READY[key] = ok
+    return ok
+
+
+def _bind_and_negotiate_v080_strip_coop(
+    *,
+    strip_width: int,
+    full_width: int,
+    num_strips: int,
+    page_size: int,
+    bm_topk: int,
+    bm_group: int,
+    make_persist_fn,
+) -> tuple[object | None, bool]:
+    """Compile, locally probe (or read cached readiness), and ALWAYS execute
+    `_negotiate_v080_strip_tp_unanimity` exactly once per deterministic bind spec —
+    including cached hits, `<48` SM unsupported devices, and single-rank compile failures."""
+    persist_kern = None
+    local_ok = False
+    dev_idx = 0
+    try:
+        persist_kern = make_persist_fn()
+        if (
+            persist_kern is not None
+            and torch.cuda.is_available()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            dev = torch.device("cuda", torch.cuda.current_device())
+            dev_idx = 0 if dev.index is None else int(dev.index)
+            local_ok = _probe_v080_strip_coop_ready(
+                dev,
+                bm_group,
+                persist_kern,
+                page_size=page_size,
+                strip_width=strip_width,
+                num_strips=num_strips,
+                bm_topk=bm_topk,
+                full_width=full_width,
+                allow_lazy_probe=True,
+            )
+    except Exception:
+        persist_kern = None
+        local_ok = False
+    unanimous_ok = _negotiate_v080_strip_tp_unanimity(bool(local_ok))
+    if persist_kern is not None:
+        key = (
+            dev_idx,
+            int(strip_width),
+            int(full_width),
+            int(num_strips),
+            int(page_size),
+            int(bm_topk),
+            int(bm_group),
+            id(persist_kern),
+        )
+        _V080_STRIP_COOP_READY[key] = bool(unanimous_ok)
+    return (persist_kern if unanimous_ok else None), bool(unanimous_ok)
+
+
 def _merge_keys(topk: int) -> int:
     return _LONG_MERGE_KEYS if topk <= _LONG_TOPK_MAX else _MERGE_KEYS
 
@@ -6161,6 +8746,11 @@ class IndexerV41Plan:
     call needs, which a caller can borrow from a shared workspace.
     """
 
+    _index_strip_v2: bool = False
+    _strip_persist_v2 = None
+    _strip_select_v2 = None
+    _strip_merge_levels_v2_cand: tuple = ()
+
     @staticmethod
     def _gather_from_blocks(width, topk, candidate_blocks) -> bool:
         return (
@@ -6202,16 +8792,54 @@ class IndexerV41Plan:
         )
 
     @classmethod
-    def _use_index_strip(
+    def _use_index_strip_v2(
         cls, width, page_size, topk, candidates, candidate_blocks
     ) -> bool:
         return (
-            _v070_index_strip_enabled()
+            _v080_index_strip_v2_enabled()
             and cls._use_blockmax(width, page_size, topk, candidates, candidate_blocks)
             and width > _V070_STRIP_WIDTH
             and width % _V070_STRIP_WIDTH == 0
             and _V070_STRIP_WIDTH % page_size == 0
         )
+
+    @classmethod
+    def _use_index_strip(
+        cls, width, page_size, topk, candidates, candidate_blocks
+    ) -> bool:
+        return (
+            (_v070_index_strip_enabled() or _v080_index_strip_v2_enabled())
+            and cls._use_blockmax(width, page_size, topk, candidates, candidate_blocks)
+            and width > _V070_STRIP_WIDTH
+            and width % _V070_STRIP_WIDTH == 0
+            and _V070_STRIP_WIDTH % page_size == 0
+        )
+
+    @classmethod
+    def _strip_merge_v2_cand_routes(
+        cls, width: int, bm_topk: int, bm_group: int
+    ) -> list[tuple[object, int, int]]:
+        num_strips = width // _V070_STRIP_WIDTH
+        span = _V070_STRIP_WIDTH // bm_group
+        fan_in = max(2, _merge_keys(bm_topk) // bm_topk)
+        lists = num_strips
+        levels = []
+        while True:
+            outputs = tilelang.cdiv(lists, fan_in)
+            kernel = prepare.call(
+                indexer_topk_merge_cand_scores_v41,
+                width,
+                bm_topk,
+                bm_group,
+                lists,
+                span,
+                fan_in,
+            )
+            levels.append((kernel, lists, outputs))
+            if outputs == 1:
+                break
+            lists, span = outputs, span * fan_in
+        return levels
 
     @classmethod
     def _strip_merge_routes(
@@ -6292,9 +8920,14 @@ class IndexerV41Plan:
         self._blockmax = self._use_blockmax(
             width, page_size, topk, candidates, candidate_blocks
         )
+        self._index_strip_v2 = self._use_index_strip_v2(
+            width, page_size, topk, candidates, candidate_blocks
+        )
         self._index_strip = self._use_index_strip(
             width, page_size, topk, candidates, candidate_blocks
         )
+        self._strip_persist_v2 = None
+        self._strip_select_v2 = None
         if self._blockmax:
             bm_topk = CANDIDATE_BLOCKS if candidate_blocks else topk
             bm_group = CANDIDATE_BLOCK if candidate_blocks else 1
@@ -6303,7 +8936,11 @@ class IndexerV41Plan:
             if self._index_strip:
                 self._num_strips = width // _V070_STRIP_WIDTH
                 self._strip_sub_rows = (
-                    _V070_STRIP_ROWS_CAND
+                    (
+                        _V080_STRIP_V2_ROWS_CAND
+                        if self._index_strip_v2
+                        else _V070_STRIP_ROWS_CAND
+                    )
                     if candidate_blocks
                     else _V070_STRIP_ROWS_DENSE
                 )
@@ -6335,20 +8972,69 @@ class IndexerV41Plan:
                         bm_group,
                     )
                 )
-                self._strip_merge_levels = [
-                    (_make(k), l_in, l_out)
-                    for k, l_in, l_out in self._strip_merge_routes(
-                        width, bm_topk, bm_group
+                if self._index_strip_v2:
+                    self._strip_persist_v2, _ = _bind_and_negotiate_v080_strip_coop(
+                        strip_width=_V070_STRIP_WIDTH,
+                        full_width=width,
+                        num_strips=self._num_strips,
+                        page_size=page_size,
+                        bm_topk=bm_topk,
+                        bm_group=bm_group,
+                        make_persist_fn=lambda: _make(
+                            prepare.call(
+                                indexer_strip_persistent_v2_v41,
+                                _V070_STRIP_WIDTH,
+                                width,
+                                self._num_strips,
+                                page_size,
+                                bm_topk,
+                                bm_group,
+                            )
+                        ),
                     )
-                ]
+                    if candidate_blocks:
+                        self._strip_select_v2 = _make(
+                            prepare.call(
+                                indexer_strip_select_v2_v41,
+                                _V070_STRIP_WIDTH,
+                                width,
+                                self._num_strips,
+                                bm_topk,
+                                bm_group,
+                            )
+                        )
+                        self._strip_merge_levels = [
+                            (_make(k), l_in, l_out)
+                            for k, l_in, l_out in self._strip_merge_v2_cand_routes(
+                                width, bm_topk, bm_group
+                            )
+                        ]
+                    else:
+                        self._strip_merge_levels = [
+                            (_make(k), l_in, l_out)
+                            for k, l_in, l_out in self._strip_merge_routes(
+                                width, bm_topk, bm_group
+                            )
+                        ]
+                else:
+                    self._strip_merge_levels = [
+                        (_make(k), l_in, l_out)
+                        for k, l_in, l_out in self._strip_merge_routes(
+                            width, bm_topk, bm_group
+                        )
+                    ]
                 if candidate_blocks:
                     cand_w = CANDIDATE_BLOCKS * CANDIDATE_BLOCK
-                    self._strip_cand_score = _make(
-                        _score_call(cand_w, page_size, True)
-                    )
-                    self._strip_cand_score_decode = _make(
-                        _score_decode_call(cand_w, page_size, True)
-                    )
+                    if self._index_strip_v2:
+                        self._strip_cand_score = None
+                        self._strip_cand_score_decode = None
+                    else:
+                        self._strip_cand_score = _make(
+                            _score_call(cand_w, page_size, True)
+                        )
+                        self._strip_cand_score_decode = _make(
+                            _score_decode_call(cand_w, page_size, True)
+                        )
                     self._strip_cand_select = IndexerTopK(cand_w, topk, 1, True)
                 else:
                     self._strip_cand_score = None
@@ -6464,6 +9150,9 @@ class IndexerV41Plan:
                 width, page_size, topk, candidates, candidate_blocks
             ):
                 num_strips = width // _V070_STRIP_WIDTH
+                is_v2 = IndexerV41Plan._use_index_strip_v2(
+                    width, page_size, topk, candidates, candidate_blocks
+                )
                 calls.extend(
                     [
                         _blockmax_strip_score_call(
@@ -6488,23 +9177,61 @@ class IndexerV41Plan:
                             bm_topk,
                             bm_group,
                         ),
-                        *(
+                    ]
+                )
+                if is_v2:
+                    calls.append(
+                        prepare.call(
+                            indexer_strip_persistent_v2_v41,
+                            _V070_STRIP_WIDTH,
+                            width,
+                            num_strips,
+                            page_size,
+                            bm_topk,
+                            bm_group,
+                        )
+                    )
+                    if candidate_blocks:
+                        calls.append(
+                            prepare.call(
+                                indexer_strip_select_v2_v41,
+                                _V070_STRIP_WIDTH,
+                                width,
+                                num_strips,
+                                bm_topk,
+                                bm_group,
+                            )
+                        )
+                        calls.extend(
+                            k
+                            for k, _, _ in IndexerV41Plan._strip_merge_v2_cand_routes(
+                                width, bm_topk, bm_group
+                            )
+                        )
+                    else:
+                        calls.extend(
                             k
                             for k, _, _ in IndexerV41Plan._strip_merge_routes(
                                 width, bm_topk, bm_group
                             )
-                        ),
-                    ]
-                )
+                        )
+                else:
+                    calls.extend(
+                        k
+                        for k, _, _ in IndexerV41Plan._strip_merge_routes(
+                            width, bm_topk, bm_group
+                        )
+                    )
                 if candidate_blocks:
                     cand_w = CANDIDATE_BLOCKS * CANDIDATE_BLOCK
-                    calls.extend(
-                        [
-                            _score_call(cand_w, page_size, True),
-                            _score_decode_call(cand_w, page_size, True),
-                            *IndexerTopK.calls(cand_w, topk, 1, True),
-                        ]
-                    )
+                    if not is_v2:
+                        calls.extend(
+                            [
+                                _score_call(cand_w, page_size, True),
+                                _score_decode_call(cand_w, page_size, True),
+                            ]
+                        )
+                    calls.extend(IndexerTopK.calls(cand_w, topk, 1, True))
             else:
                 calls.extend(
                     [
@@ -6583,6 +9310,17 @@ class IndexerV41Plan:
                     cand_w = CANDIDATE_BLOCKS * CANDIDATE_BLOCK
                     specs.append(((sub_r, CANDIDATE_BLOCKS), torch.bfloat16))
                     specs.append(((sub_r, cand_w), torch.bfloat16))
+                    if getattr(self, "_index_strip_v2", False):
+                        specs.append(
+                            ((sub_r, w0_cols, CANDIDATE_BLOCK), torch.bfloat16)
+                        )
+                        if len(self._strip_merge_levels) > 1:
+                            w1_cols = (
+                                self._strip_merge_levels[0][2] * self._bm_topk
+                            )
+                            specs.append(
+                                ((sub_r, w1_cols, CANDIDATE_BLOCK), torch.bfloat16)
+                            )
                     assert self._strip_cand_select is not None
                     specs.extend(self._strip_cand_select.scratch_specs(sub_r))
                 return tuple(specs)
@@ -6656,6 +9394,9 @@ class IndexerV41Plan:
         )
         if self._should_use_blockmax(rows):
             if self._index_strip:
+                strip_v2 = bool(getattr(self, "_index_strip_v2", False))
+                strip_persist_v2 = getattr(self, "_strip_persist_v2", None)
+                strip_select_v2 = getattr(self, "_strip_select_v2", None)
                 scores_strip = buffers[0]
                 values_strip = buffers[1]
                 block_max_strip = buffers[2]
@@ -6670,17 +9411,51 @@ class IndexerV41Plan:
                 if self.select_blocks is not None:
                     block_values_strip = buffers[buf_cursor]
                     cand_scores_strip = buffers[buf_cursor + 1]
-                    cand_sel_scratch = buffers[buf_cursor + 2 :]
+                    if strip_v2:
+                        work_bs0 = buffers[buf_cursor + 2]
+                        if len(self._strip_merge_levels) > 1:
+                            work_bs1 = buffers[buf_cursor + 3]
+                            cand_sel_scratch = buffers[buf_cursor + 4 :]
+                        else:
+                            work_bs1 = work_bs0
+                            cand_sel_scratch = buffers[buf_cursor + 3 :]
+                    else:
+                        work_bs0 = None
+                        work_bs1 = None
+                        cand_sel_scratch = buffers[buf_cursor + 2 :]
                 else:
                     block_values_strip = None
                     cand_scores_strip = None
+                    work_bs0 = None
+                    work_bs1 = None
                     cand_sel_scratch = ()
+                ping_pong_bs = ((work_bs0,), (work_bs1,))
 
                 q_i8_all = q_packed.view(torch.int8)
                 qs_u32_all = q_scales.view(torch.uint32).reshape(rows, -1)
                 kpool_i8 = pool.view(torch.int8)[:, :nbytes]
                 kscale_u32 = pool.view(torch.uint32)[:, : nbytes // 4]
                 step_r = max(1, int(self._strip_sub_rows))
+                use_coop_v2 = (
+                    strip_v2
+                    and strip_persist_v2 is not None
+                    and _probe_v080_strip_coop_ready(
+                        q_packed.device,
+                        self._bm_group,
+                        strip_persist_v2,
+                        page_size=self.page_size,
+                        strip_width=_V070_STRIP_WIDTH,
+                        num_strips=self._num_strips,
+                        bm_topk=self._bm_topk,
+                        full_width=self.width,
+                        allow_lazy_probe=False,
+                    )
+                )
+                coop_ctrl = (
+                    _get_v080_strip_coop_ctrl(q_packed.device)
+                    if use_coop_v2
+                    else None
+                )
 
                 for r0 in range(0, rows, step_r):
                     r1 = min(rows, r0 + step_r)
@@ -6694,6 +9469,9 @@ class IndexerV41Plan:
                     we_init = work_e0[: sr * self._num_strips * self._bm_topk].view(
                         sr, self._num_strips * self._bm_topk
                     )
+                    wbs_init = (
+                        work_bs0[:sr] if work_bs0 is not None else None
+                    )
                     sub_args = (
                         q_i8_all[r0:r1],
                         qs_u32_all[r0:r1],
@@ -6704,27 +9482,69 @@ class IndexerV41Plan:
                         lengths[r0:r1],
                         active,
                     )
-                    score_kern = (
-                        self._strip_score_small
-                        if sr <= _BLOCKMAX_SMALL_MAX_ROWS
-                        else self._strip_score
-                    )
-                    for s_idx in range(self._num_strips):
-                        score_kern(
-                            *sub_args,
-                            sc_sub,
-                            bmax_sub,
-                            s_idx * _V070_STRIP_WIDTH,
+                    if use_coop_v2:
+                        assert coop_ctrl is not None
+                        if self.select_blocks is not None:
+                            assert wbs_init is not None
+                            strip_persist_v2(
+                                *sub_args,
+                                sc_sub,
+                                bmax_sub,
+                                wv_init,
+                                we_init,
+                                wbs_init,
+                                coop_ctrl,
+                                0,
+                            )
+                        else:
+                            strip_persist_v2(
+                                *sub_args,
+                                sc_sub,
+                                bmax_sub,
+                                wv_init,
+                                we_init,
+                                coop_ctrl,
+                                0,
+                            )
+                    else:
+                        score_kern = (
+                            self._strip_score_small
+                            if sr <= _BLOCKMAX_SMALL_MAX_ROWS
+                            else self._strip_score
                         )
-                        self._strip_select(
-                            sc_sub,
-                            bmax_sub,
-                            lengths[r0:r1],
-                            active,
-                            wv_init,
-                            we_init,
-                            s_idx,
-                        )
+                        for s_idx in range(self._num_strips):
+                            score_kern(
+                                *sub_args,
+                                sc_sub,
+                                bmax_sub,
+                                s_idx * _V070_STRIP_WIDTH,
+                            )
+                            if (
+                                strip_v2
+                                and self.select_blocks is not None
+                                and strip_select_v2 is not None
+                            ):
+                                assert wbs_init is not None
+                                strip_select_v2(
+                                    sc_sub,
+                                    bmax_sub,
+                                    lengths[r0:r1],
+                                    active,
+                                    wv_init,
+                                    we_init,
+                                    wbs_init,
+                                    s_idx,
+                                )
+                            else:
+                                self._strip_select(
+                                    sc_sub,
+                                    bmax_sub,
+                                    lengths[r0:r1],
+                                    active,
+                                    wv_init,
+                                    we_init,
+                                    s_idx,
+                                )
 
                     for lvl, (m_kern, l_in, l_out) in enumerate(
                         self._strip_merge_levels
@@ -6739,15 +9559,35 @@ class IndexerV41Plan:
                         if l_out == 1:
                             if self.select_blocks is not None:
                                 assert block_values_strip is not None
-                                m_kern(
-                                    in_v,
-                                    in_e,
-                                    lengths[r0:r1],
-                                    active,
-                                    candidate_out[r0:r1],
-                                    block_values_strip[:sr],
-                                    candidate_out_lengths[r0:r1],
-                                )
+                                if strip_v2:
+                                    assert cand_scores_strip is not None
+                                    src_bs = ping_pong_bs[lvl % 2][0]
+                                    assert src_bs is not None
+                                    in_bs = src_bs[:sr, : l_in * self._bm_topk, :]
+                                    out_bs = cand_scores_strip[:sr].view(
+                                        sr, CANDIDATE_BLOCKS, CANDIDATE_BLOCK
+                                    )
+                                    m_kern(
+                                        in_v,
+                                        in_e,
+                                        in_bs,
+                                        lengths[r0:r1],
+                                        active,
+                                        candidate_out[r0:r1],
+                                        block_values_strip[:sr],
+                                        candidate_out_lengths[r0:r1],
+                                        out_bs,
+                                    )
+                                else:
+                                    m_kern(
+                                        in_v,
+                                        in_e,
+                                        lengths[r0:r1],
+                                        active,
+                                        candidate_out[r0:r1],
+                                        block_values_strip[:sr],
+                                        candidate_out_lengths[r0:r1],
+                                    )
                             else:
                                 m_kern(
                                     in_v,
@@ -6765,14 +9605,29 @@ class IndexerV41Plan:
                             out_e = dst_e[: sr * l_out * self._bm_topk].view(
                                 sr, l_out * self._bm_topk
                             )
-                            m_kern(
-                                in_v,
-                                in_e,
-                                lengths[r0:r1],
-                                active,
-                                out_v,
-                                out_e,
-                            )
+                            if strip_v2 and self.select_blocks is not None:
+                                src_bs = ping_pong_bs[lvl % 2][0]
+                                dst_bs = ping_pong_bs[(lvl + 1) % 2][0]
+                                assert src_bs is not None and dst_bs is not None
+                                m_kern(
+                                    in_v,
+                                    in_e,
+                                    src_bs[:sr, : l_in * self._bm_topk, :],
+                                    lengths[r0:r1],
+                                    active,
+                                    out_v,
+                                    out_e,
+                                    dst_bs[:sr, : l_out * self._bm_topk, :],
+                                )
+                            else:
+                                m_kern(
+                                    in_v,
+                                    in_e,
+                                    lengths[r0:r1],
+                                    active,
+                                    out_v,
+                                    out_e,
+                                )
 
                     if self.select_blocks is not None:
                         assert (
@@ -6780,20 +9635,21 @@ class IndexerV41Plan:
                             and self._strip_cand_select is not None
                         )
                         cand_sc_sub = cand_scores_strip[:sr]
-                        if sr <= _DECODE_SCORE_MAX_ROWS:
-                            self._strip_cand_score_decode(
-                                *sub_args,
-                                candidate_out[r0:r1],
-                                candidate_out_lengths[r0:r1],
-                                cand_sc_sub,
-                            )
-                        else:
-                            self._strip_cand_score(
-                                *sub_args,
-                                candidate_out[r0:r1],
-                                candidate_out_lengths[r0:r1],
-                                cand_sc_sub,
-                            )
+                        if not strip_v2:
+                            if sr <= _DECODE_SCORE_MAX_ROWS:
+                                self._strip_cand_score_decode(
+                                    *sub_args,
+                                    candidate_out[r0:r1],
+                                    candidate_out_lengths[r0:r1],
+                                    cand_sc_sub,
+                                )
+                            else:
+                                self._strip_cand_score(
+                                    *sub_args,
+                                    candidate_out[r0:r1],
+                                    candidate_out_lengths[r0:r1],
+                                    cand_sc_sub,
+                                )
                         sub_sel_specs = self._strip_cand_select.scratch_specs(sr)
                         sub_sel_bufs = [
                             b[: shape[0]]

@@ -138,6 +138,17 @@ _DENSE_SCAN_LIMIT = 32768
 _RECENT_WINDOW = 16384
 
 _SPARK_V070_TILELANG_COPY_OVERLAY = True
+_SPARK_V080_COPY_V3_OVERLAY = True
+V080_FAST_RAMP_RUN_DOUBLE2 = 16
+V080_FAST_RAMP_RUN_DOUBLE3 = 32
+V080_FAST_RAMP_MIN_EST = 0.85
+
+
+def _v080_copy_v3_enabled() -> bool:
+    raw = os.environ.get("SPARK_V080_COPY_V3", "0")
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() not in ("0", "false", "no", "off")
 COPY_524K_STRIDE = 2
 COPY_524K_GRAM = 6
 COPY_524K_POS_BITS = 18
@@ -742,6 +753,7 @@ def copy_alloc_kernel(
     block: int,
     initial: int,
     idx_dtype: str,
+    fast_ramp: bool = False,
 ):
     """See the module docstring: the copy state's update and the choice."""
     num_reqs = T.dynamic("num_reqs")
@@ -805,10 +817,13 @@ def copy_alloc_kernel(
                     pending = int_state[slot, 1]
                     hits = T.alloc_var(T.float32, init=float_state[slot, 0])
                     trials = T.alloc_var(T.float32, init=float_state[slot, 1])
+                    just_rejected = T.alloc_var(T.int32, init=0)
                     if pending > 0 and num_sampled[r] > 0:
                         live = T.min(pending, T.min(verified[r], cut[r]))
                         if live > 0:
                             accepted = T.min(num_sampled[r] - 1, live)
+                            if accepted < live:
+                                just_rejected = 1
                             doublings = T.if_then_else(
                                 accepted >= live,
                                 T.min(doublings + 1, MAX_DOUBLINGS),
@@ -822,8 +837,38 @@ def copy_alloc_kernel(
                             trials = trials * DECAY + T.cast(
                                 T.min(accepted + 1, live), T.float32
                             )
-                    is_full_copy = source >= 0 and best_run >= min_match
-                    is_splice = source >= 0 and best_run < min_match
+                    est_now = (hits + PRIOR_HITS) / (trials + PRIOR_TRIALS)
+                    is_full_copy = (
+                        source >= 0
+                        and source < length
+                        and best_run >= min_match
+                    )
+                    if fast_ramp:
+                        # v0.8.0-S2 (SPARK_V080_COPY_V3=1): apply verified-run fast-ramp
+                        # BEFORE cap computation using updated acceptance estimate (>= 0.85),
+                        # minimum run evidence (16 -> d>=2, 32 -> d>=3), complete-match bounds
+                        # (source >= best_run), non-rejection check, and positive slot generation.
+                        if (
+                            is_full_copy
+                            and source >= best_run
+                            and indexed_upto[slot, 1] > 0
+                            and just_rejected == 0
+                            and est_now >= T.float32(V080_FAST_RAMP_MIN_EST)
+                        ):
+                            ramp_d = T.if_then_else(
+                                best_run >= T.int32(V080_FAST_RAMP_RUN_DOUBLE3),
+                                T.int32(3),
+                                T.if_then_else(
+                                    best_run >= T.int32(V080_FAST_RAMP_RUN_DOUBLE2),
+                                    T.int32(2),
+                                    doublings,
+                                ),
+                            )
+                            doublings = T.min(
+                                T.max(doublings, ramp_d),
+                                T.int32(MAX_DOUBLINGS),
+                            )
+                    is_splice = source >= 0 and source < length and best_run < min_match
                     cap = T.min(T.int32(initial) << doublings, lookahead)
                     distance = length - source
                     offered = T.if_then_else(is_full_copy, T.min(cap, distance), 0)
@@ -846,7 +891,7 @@ def copy_alloc_kernel(
                         is_splice, -splice_avail, offered
                     )
                     chosen[r, 2] = after
-                    estimates[r] = (hits + PRIOR_HITS) / (trials + PRIOR_TRIALS)
+                    estimates[r] = est_now
                     alloc[r] = T.max(after, block)
 
     return copy_alloc
@@ -1006,8 +1051,16 @@ def copy_match_key(
 
 
 def copy_alloc_key(
-    min_match: int, lookahead: int, block: int, initial: int, idx_dtype: torch.dtype
+    min_match: int,
+    lookahead: int,
+    block: int,
+    initial: int,
+    idx_dtype: torch.dtype,
+    *,
+    fast_ramp: bool = False,
 ) -> tuple:
+    if fast_ramp:
+        return (min_match, lookahead, block, initial, _DTYPES[idx_dtype], True)
     return (min_match, lookahead, block, initial, _DTYPES[idx_dtype])
 
 
@@ -1083,7 +1136,14 @@ def copy_alloc(
     num_reqs = idx_mapping.shape[0]
     if not num_reqs:
         return
-    key = copy_alloc_key(min_match, lookahead, block, initial, idx_mapping.dtype)
+    key = copy_alloc_key(
+        min_match,
+        lookahead,
+        block,
+        initial,
+        idx_mapping.dtype,
+        fast_ramp=_v080_copy_v3_enabled(),
+    )
     if num_sampled.dtype != torch.int32:
         num_sampled = num_sampled.to(torch.int32)
     if verified.dtype != torch.int32:
@@ -1096,6 +1156,7 @@ def copy_alloc(
             dtype=torch.int32,
             device=total_len.device,
         )
+        indexed_upto[:, 1] = 1
     _kernel(copy_alloc_kernel, *key)(
         idx_mapping,
         total_len,
@@ -1165,7 +1226,14 @@ def copy_calls(
         _call(copy_match_kernel, *copy_match_key(match_min, lookahead, idx)),
         _call(
             copy_alloc_kernel,
-            *copy_alloc_key(min_match, lookahead, block, initial, idx),
+            *copy_alloc_key(
+                min_match,
+                lookahead,
+                block,
+                initial,
+                idx,
+                fast_ramp=_v080_copy_v3_enabled(),
+            ),
         ),
         _call(copy_apply_kernel, *copy_apply_key(lookahead, block, idx)),
     ]

@@ -1,0 +1,31 @@
+{
+  "version": "v0.8.0",
+  "track": "spec",
+  "base_image": "deepseek-v41-1214-spark:v0.7.0",
+  "base_image_digest": "sha256:4e013212",
+  "files": [
+    {
+      "source": "patches/v070_upstream/adaptive_verification.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/spec_decode/adaptive_verification.py",
+      "base_v070_sha256": "7815ff568e0cfbe14982ccce9e9384479ee096bbae74a3e953e09101f8d32c5c",
+      "feature_flags": [
+        "SPARK_V070_ADAPTIVE_TAU",
+        "SPARK_V070_C1_DINKELBACH_RC_SCALE",
+        "SPARK_V070_ROW_PRICE",
+        "SPARK_V070_ROW_PRICE_BONUS",
+        "SPARK_V080_SPEC_EWMA"
+      ],
+      "description": "v0.8.0-S1a SPARK_V080_SPEC_EWMA=1: Rank-0 TP=2-broadcast online EWMA q=5<->7 speculation controller piggybacked on _confidence_buffer metadata row (1.015x hysteresis retreat, c<=2 wide cap, c>=5 k<=5 cap independent of profitable CopyDrafter runs, retaining v0.7.0 S2a/S2b parity)"
+    },
+    {
+      "source": "patches/v070_upstream/tilelang_copy.py",
+      "container_dest": "/usr/local/lib/python3.12/dist-packages/spark_ds41/sampling/tilelang_copy.py",
+      "base_v070_sha256": "d11dd6a6830ef00607e24850bc80649acf1f800ef7c74b7db820eb928b1a2074",
+      "feature_flags": [
+        "SPARK_V070_COPY_524K",
+        "SPARK_V080_COPY_V3"
+      ],
+      "description": "v0.8.0-S2 SPARK_V080_COPY_V3=1: verified-run CopyDrafter v3 fast-ramp (best_run>=16 -> d>=2, best_run>=32 -> d>=3) applied before cap computation with updated acceptance estimate >=0.85, complete-match bounds, positive slot generation, and non-rejection guard"
+    }
+  ]
+}
